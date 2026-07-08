@@ -678,6 +678,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    #[ignore = "depends on hardcoded local files (/home/linux/output.mp4)"]
     fn test_streaming() -> anyhow::Result<()> {
         let video_file = "/home/linux/output.mp4";
         let file = std::fs::File::open(&video_file)
