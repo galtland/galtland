@@ -15,7 +15,7 @@ use galtcore::protocols::delegated_streaming::{
     self, DelegatedStreamingRequest, DelegatedStreamingResponse, WebRtcStream, WebRtcTrack,
 };
 use galtcore::protocols::media_streaming::{MyRTCPFeedback, MyRTCRtpCodecCapability, StreamingKey};
-use galtcore::protocols::webrtc_signaling::{self, SignalingRequestOrResponse};
+use galtcore::protocols::webrtc_signaling::{self, IceCandidateWire, SignalingRequestOrResponse};
 use galtcore::protocols::NodeIdentity;
 use galtcore::utils::ArcMutex;
 use galtcore::{bincode, utils};
@@ -468,9 +468,9 @@ async fn process_ice_candidates(
     for candidate in ice_candidates {
         let candidate = match candidate {
             Some(candidate) => {
-                let candidate: RTCIceCandidateInit = bincode::deserialize(candidate)
+                let candidate = bincode::deserialize(candidate)
                     .context("deserializing rtc ice candidate init")?;
-                candidate
+                ice_candidate_from_wire(candidate)
             }
             None => Default::default(),
         };
@@ -529,8 +529,8 @@ async fn track_receiver_loop(
 ) -> anyhow::Result<()> {
     while let Some(t) = track_receiver.recv().await {
         let k = WebRtcTrack {
-            stream_id: WebRtcStream(t.stream_id().await),
-            track_id: t.id().await,
+            stream_id: WebRtcStream(t.stream_id()),
+            track_id: t.id(),
         };
         log::info!("Received track: {t:?} indexing by {k:?}");
         let mut publishing_state = peer_state.publishing_state.lock().await;
@@ -645,11 +645,65 @@ async fn ice_candidate_receiver_loop(
 async fn serialize_ice_candidate(i: Option<RTCIceCandidate>) -> anyhow::Result<Option<Vec<u8>>> {
     match i {
         Some(i) => {
-            let init = i.to_json().await?;
-            bincode::serialize(&init)
+            let candidate = ice_candidate_to_wire(i.to_json()?);
+            bincode::serialize(&candidate)
                 .context("serializing ice candidate init")
                 .map(Some)
         }
         None => Ok(None),
+    }
+}
+
+
+fn ice_candidate_from_wire(candidate: IceCandidateWire) -> RTCIceCandidateInit {
+    RTCIceCandidateInit {
+        candidate: candidate.candidate,
+        sdp_mid: Some(candidate.sdp_mid),
+        sdp_mline_index: Some(candidate.sdp_mline_index),
+        username_fragment: Some(candidate.username_fragment),
+    }
+}
+
+fn ice_candidate_to_wire(candidate: RTCIceCandidateInit) -> IceCandidateWire {
+    IceCandidateWire {
+        candidate: candidate.candidate,
+        sdp_mid: candidate.sdp_mid.unwrap_or_default(),
+        sdp_mline_index: candidate.sdp_mline_index.unwrap_or_default(),
+        username_fragment: candidate.username_fragment.unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ice_candidate_roundtrips_with_legacy_browser() -> anyhow::Result<()> {
+        // The original browser struct encoded these four fields in order.
+        type LegacyBrowserCandidate = (String, String, u16, String);
+        let legacy = (
+            "candidate:legacy".to_owned(),
+            "video".to_owned(),
+            2u16,
+            "abcd".to_owned(),
+        );
+        let browser_bytes = bincode::serialize(&legacy)?;
+        let native = ice_candidate_from_wire(bincode::deserialize(&browser_bytes)?);
+        assert_eq!(native.sdp_mid.as_deref(), Some("video"));
+        assert_eq!(native.sdp_mline_index, Some(2));
+        assert_eq!(native.username_fragment.as_deref(), Some("abcd"));
+
+        let native_bytes = bincode::serialize(&ice_candidate_to_wire(native))?;
+        assert_eq!(native_bytes, browser_bytes);
+        assert_eq!(
+            bincode::deserialize::<LegacyBrowserCandidate>(&native_bytes)?,
+            legacy
+        );
+
+        let defaults = ice_candidate_to_wire(RTCIceCandidateInit::default());
+        let defaults: LegacyBrowserCandidate =
+            bincode::deserialize(&bincode::serialize(&defaults)?)?;
+        assert_eq!(defaults, (String::new(), String::new(), 0, String::new()));
+        Ok(())
     }
 }

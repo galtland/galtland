@@ -3,7 +3,7 @@
 // TODO: add gossip again after https://github.com/libp2p/rust-libp2p/issues/2497 has been solved
 // use libp2p::gossipsub::{GossipsubEvent, IdentTopic, Topic};
 
-use libp2p::floodsub::{FloodsubEvent, Topic};
+use libp2p::floodsub::{Event, Topic};
 use libp2p::Swarm;
 
 use super::ComposedBehaviour;
@@ -47,10 +47,10 @@ pub(crate) fn streaming_keys_gossip() -> Topic {
     Topic::new("new_media_streaming_keys")
 }
 
-pub(crate) fn handle_gossip(event: FloodsubEvent, swarm: &mut Swarm<ComposedBehaviour>) {
+pub(crate) fn handle_gossip(event: Event, swarm: &mut Swarm<ComposedBehaviour>) {
     match event {
-        FloodsubEvent::Message(message) => {
-            log::debug!("FloodsubEvent::Message {message:?}");
+        Event::Message(message) => {
+            log::debug!("Event::Message {message:?}");
             if let Err(e) = swarm
                 .behaviour_mut()
                 .broadcast_event_sender
@@ -59,11 +59,11 @@ pub(crate) fn handle_gossip(event: FloodsubEvent, swarm: &mut Swarm<ComposedBeha
                 log::warn!("Error sending ReceivedGossip: {}", e);
             }
         }
-        FloodsubEvent::Subscribed { peer_id, topic } => {
-            log::debug!("FloodsubEvent::Subscribed {peer_id} {topic:?}")
+        Event::Subscribed { peer_id, topic } => {
+            log::debug!("Event::Subscribed {peer_id} {topic:?}")
         }
-        FloodsubEvent::Unsubscribed { peer_id, topic } => {
-            log::debug!("FloodsubEvent::Unsubscribed {peer_id} {topic:?}")
+        Event::Unsubscribed { peer_id, topic } => {
+            log::debug!("Event::Unsubscribed {peer_id} {topic:?}")
         }
     }
 }

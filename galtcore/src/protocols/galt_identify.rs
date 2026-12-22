@@ -4,14 +4,10 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{io, AsyncRead, AsyncWrite};
-use libp2p::core::upgrade::{read_length_prefixed, read_varint};
-use libp2p::core::{ProtocolName, PublicKey};
-use libp2p::request_response::{
-    RequestResponseCodec, RequestResponseEvent, RequestResponseMessage, ResponseChannel,
-};
+use libp2p::identity::PublicKey;
+use libp2p::request_response::{Codec, Event, Message, ResponseChannel};
 use libp2p::{multiaddr, Multiaddr, PeerId, Swarm};
 use log::warn;
 
@@ -19,6 +15,7 @@ use super::ComposedBehaviour;
 use crate::configuration::Configuration;
 use crate::daemons::internal_network_events::InternalNetworkEvent;
 use crate::utils;
+use crate::utils::{read_length_prefixed, read_varint};
 
 #[derive(Clone)]
 pub struct GaltIdentifyProtocol();
@@ -30,7 +27,7 @@ pub const MAX_SHARED_ADDRESSES_PER_PEER: usize = 100;
 
 #[derive(Clone, Eq)]
 pub struct GaltOrganization {
-    public_key: Arc<libp2p::core::PublicKey>,
+    public_key: Arc<libp2p::identity::PublicKey>,
     public_key_bytes: Bytes,
 }
 
@@ -55,12 +52,12 @@ impl std::hash::Hash for GaltOrganization {
 }
 
 impl GaltOrganization {
-    pub fn new(public_key: libp2p::core::PublicKey) -> Self {
-        let public_key_bytes = public_key.to_protobuf_encoding();
+    pub fn new(public_key: libp2p::identity::PublicKey) -> Self {
+        let public_key_bytes = public_key.encode_protobuf();
         Self::new_private(public_key, public_key_bytes)
     }
 
-    fn new_private(public_key: libp2p::core::PublicKey, public_key_bytes: Vec<u8>) -> Self {
+    fn new_private(public_key: libp2p::identity::PublicKey, public_key_bytes: Vec<u8>) -> Self {
         Self {
             public_key: Arc::new(public_key),
             public_key_bytes: public_key_bytes.into(),
@@ -120,9 +117,9 @@ pub struct RequestEvent {
 
 pub type GaltIdentifyResponseResult = Result<GaltIdentifyResponse, String>;
 
-impl ProtocolName for GaltIdentifyProtocol {
-    fn protocol_name(&self) -> &[u8] {
-        "/galt-identify/1".as_bytes()
+impl AsRef<str> for GaltIdentifyProtocol {
+    fn as_ref(&self) -> &str {
+        "/galt-identify/1"
     }
 }
 
@@ -232,7 +229,7 @@ async fn deserialize_known_peers<T: AsyncRead + Unpin + Send>(
 
 async fn deserialize_info<T: AsyncRead + Unpin + Send>(io: &mut T) -> io::Result<GaltIdentifyInfo> {
     let org_public_key_bytes = read_length_prefixed(io, MAX_SIZE).await?;
-    let org_public_key = PublicKey::from_protobuf_encoding(&org_public_key_bytes).map_err(|e| {
+    let org_public_key = PublicKey::try_decode_protobuf(&org_public_key_bytes).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("Invalid org public key: {e:?}"),
@@ -268,8 +265,7 @@ async fn serialize_info<T: AsyncWrite + Unpin + Send>(
 }
 
 
-#[async_trait]
-impl RequestResponseCodec for GaltIdentifyCodec {
+impl Codec for GaltIdentifyCodec {
     type Protocol = GaltIdentifyProtocol;
     type Request = GaltIdentifyRequest;
     type Response = GaltIdentifyResponseResult;
@@ -359,18 +355,18 @@ impl RequestResponseCodec for GaltIdentifyCodec {
 
 
 pub(crate) fn handle_event(
-    event: RequestResponseEvent<GaltIdentifyRequest, GaltIdentifyResponseResult>,
+    event: Event<GaltIdentifyRequest, GaltIdentifyResponseResult>,
     opt: &Configuration,
     swarm: &mut Swarm<ComposedBehaviour>,
 ) {
     match event {
-        RequestResponseEvent::Message { peer, message } => match message {
-            RequestResponseMessage::Request {
+        Event::Message { peer, message, .. } => match message {
+            Message::Request {
                 request_id,
                 request,
                 channel,
             } => {
-                log::debug!("RequestResponseMessage::Request {} {}", request_id, peer,);
+                log::debug!("Message::Request {} {}", request_id, peer,);
                 if let Some(state) = swarm.behaviour_mut().state.rendezvous_peers.get_mut(&peer) {
                     let addresses = match &request {
                         GaltIdentifyRequest::OfferInfo(i) => utils::canonicalize_addresses(
@@ -416,11 +412,11 @@ pub(crate) fn handle_event(
                     log::warn!("Error sending event: {e}")
                 }
             }
-            RequestResponseMessage::Response {
+            Message::Response {
                 request_id,
                 response,
             } => {
-                log::debug!("RequestResponseMessage::Response {} {}", request_id, peer);
+                log::debug!("Message::Response {} {}", request_id, peer);
                 if swarm
                     .behaviour_mut()
                     .state
@@ -434,15 +430,13 @@ pub(crate) fn handle_event(
                 }
             }
         },
-        RequestResponseEvent::OutboundFailure {
+        Event::OutboundFailure {
             peer,
             request_id,
             error,
+            ..
         } => {
-            warn!(
-                "RequestResponseEvent::OutboundFailure {} {}: {}",
-                peer, request_id, error
-            );
+            warn!("Event::OutboundFailure {} {}: {}", peer, request_id, error);
             if swarm
                 .behaviour_mut()
                 .state
@@ -455,18 +449,14 @@ pub(crate) fn handle_event(
                 warn!("Receiver dropped while trying to send galt identify error")
             };
         }
-        RequestResponseEvent::InboundFailure {
+        Event::InboundFailure {
             peer,
             request_id,
             error,
-        } => warn!(
-            "RequestResponseEvent::InboundFailure {} {}: {}",
-            peer, request_id, error
-        ),
-        RequestResponseEvent::ResponseSent { peer, request_id } => log::debug!(
-            "RequestResponseEvent::ResponseSent {}: {}",
-            peer,
-            request_id
-        ),
+            ..
+        } => warn!("Event::InboundFailure {} {}: {}", peer, request_id, error),
+        Event::ResponseSent {
+            peer, request_id, ..
+        } => log::debug!("Event::ResponseSent {}: {}", peer, request_id),
     }
 }

@@ -90,7 +90,7 @@ pub async fn publish(
         );
         let mut ticker = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 60)); //FIXME: get from file
         let reader = std::io::BufReader::new(file);
-        let mut h264 = H264Reader::new(reader);
+        let mut h264 = H264Reader::new(reader, 1_048_576);
         move || {
             loop {
                 Handle::current().block_on(ticker.tick());
@@ -110,13 +110,12 @@ pub async fn publish(
                     nal.data.len()
                 );
                 let payload = nal.data.freeze();
-                let packets = Handle::current()
-                    .block_on(webrtc::rtp::packetizer::Packetizer::packetize(
-                        &mut packetizer,
-                        &payload,
-                        samples,
-                    ))
-                    .context("video packetize")?;
+                let packets = webrtc::rtp::packetizer::Packetizer::packetize(
+                    &mut packetizer,
+                    &payload,
+                    samples,
+                )
+                .context("video packetize")?;
                 let streaming_data = from_to_streaming_data_packets(
                     packets,
                     &metadata,
@@ -175,13 +174,12 @@ pub async fn publish(
                 let samples = (sample_duration.as_secs_f64() * clock_rate as f64) as u32; // TODO: double check this
 
                 let payload = page_data.freeze();
-                let packets = Handle::current()
-                    .block_on(webrtc::rtp::packetizer::Packetizer::packetize(
-                        &mut packetizer,
-                        &payload,
-                        samples,
-                    ))
-                    .context("audio packetize")?;
+                let packets = webrtc::rtp::packetizer::Packetizer::packetize(
+                    &mut packetizer,
+                    &payload,
+                    samples,
+                )
+                .context("audio packetize")?;
                 let streaming_data = from_to_streaming_data_packets(
                     packets,
                     &metadata,

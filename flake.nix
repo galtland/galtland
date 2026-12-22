@@ -15,9 +15,7 @@
       overlays = [ (import rust-overlay) ];
       pkgs = import nixpkgs { inherit system overlays; };
 
-      # Pin an older Rust toolchain: this is 2022-era code (libp2p 0.44,
-      # slint 0.2, tonic 0.6) that does not survive on current nightly.
-      rustToolchain = pkgs.rust-bin.stable."1.75.0".default.override {
+      rustToolchain = pkgs.rust-bin.stable."1.96.0".default.override {
         targets = [ "wasm32-unknown-unknown" ];
       };
 

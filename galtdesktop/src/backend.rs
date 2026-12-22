@@ -10,9 +10,8 @@ use galtcore::configuration::Configuration;
 use galtcore::daemons::gossip_listener::GossipListenerClient;
 use galtcore::daemons::{self};
 use galtcore::libp2p::futures::StreamExt;
-use galtcore::libp2p::identity::{self, ed25519};
 use galtcore::libp2p::multiaddr::Protocol;
-use galtcore::libp2p::{self, Multiaddr};
+use galtcore::libp2p::{self, identity, Multiaddr};
 use galtcore::tokio::sync::{broadcast, mpsc};
 use galtcore::{networkbackendclient, protocols, tokio, utils};
 use log::{info, warn};
@@ -26,10 +25,9 @@ pub(crate) async fn start_command(opt: Cli) -> anyhow::Result<()> {
         Some(seed) => {
             let mut bytes: [u8; 32] = [0u8; 32];
             bytes[0] = seed;
-            let secret_key = ed25519::SecretKey::from_bytes(&mut bytes).context(
+            identity::Keypair::ed25519_from_bytes(&mut bytes).context(
                 "this returns `Err` only if the length is wrong; the length is correct; qed",
-            )?;
-            identity::Keypair::Ed25519(secret_key.into())
+            )?
         }
         None => db.get_or_create_org_keypair().await?,
     };

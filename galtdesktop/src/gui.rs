@@ -10,7 +10,7 @@ slint::include_modules!();
 
 
 pub(crate) fn run_gui(rtmp_listen_address: String) {
-    let app = App::new();
+    let app = App::new().expect("Failed to create Slint app");
 
     let mut underlay: Option<Rc<RefCell<VideoUnderlay>>> = None;
     let mut prev_is_paused = false;
@@ -34,7 +34,7 @@ pub(crate) fn run_gui(rtmp_listen_address: String) {
                     let (context, proc_addr) = match graphics_api {
                         slint::GraphicsAPI::NativeOpenGL { get_proc_address } => unsafe {
                             (
-                                glow::Context::from_loader_function(|s| get_proc_address(s)),
+                                glow::Context::from_loader_function_cstr(|s| get_proc_address(s)),
                                 get_proc_address,
                             )
                         },
@@ -104,5 +104,5 @@ pub(crate) fn run_gui(rtmp_listen_address: String) {
         std::process::exit(1);
     }
 
-    app.run();
+    app.run().expect("Failed to run Slint app");
 }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::mem::transmute;
 use std::os::raw::c_void;
 
 use glow::HasContext;
@@ -8,7 +7,8 @@ use libmpv::render::*;
 use libmpv::*;
 
 fn get_proc_address(ctx: &*mut c_void, proc: &str) -> *mut c_void {
-    unsafe { (*((*ctx) as *const &dyn Fn(&str) -> *mut c_void))(proc) as *mut c_void }
+    let cstr = std::ffi::CString::new(proc).expect("OpenGL proc name contains NUL");
+    unsafe { (*((*ctx) as *const &dyn Fn(&std::ffi::CStr) -> *const c_void))(&cstr) as *mut c_void }
 }
 
 pub struct VideoUnderlay {
@@ -135,7 +135,7 @@ impl VideoUnderlay {
                 0,
                 glow::RGB,
                 glow::UNSIGNED_BYTE,
-                None,
+                glow::PixelUnpackData::Slice(None),
             );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -251,7 +251,7 @@ impl VideoUnderlay {
                     0,
                     glow::RGB,
                     glow::UNSIGNED_BYTE,
-                    None,
+                    glow::PixelUnpackData::Slice(None),
                 );
                 gl.bind_texture(glow::TEXTURE_2D, None);
 
@@ -260,7 +260,7 @@ impl VideoUnderlay {
             }
 
             self.render_ctx
-                .render::<*mut c_void>(transmute(self.fbo), width as _, height as _, true)
+                .render::<*mut c_void>(self.fbo.0.get() as i32, width as _, height as _, true)
                 .expect("Failed to render");
 
             let _elapsed = self.start_time.elapsed().as_millis() as f32;

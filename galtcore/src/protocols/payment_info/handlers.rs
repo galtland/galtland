@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use libp2p::request_response::{RequestResponseEvent, RequestResponseMessage};
+use libp2p::request_response::{Event, Message};
 use libp2p::Swarm;
 use log::{debug, warn};
 
@@ -8,22 +8,17 @@ use super::{PaymentInfoRequest, PaymentInfoResponseResult};
 use crate::protocols::{ComposedBehaviour, InternalNetworkEvent};
 
 pub(crate) fn handle_event(
-    event: RequestResponseEvent<PaymentInfoRequest, PaymentInfoResponseResult>,
+    event: Event<PaymentInfoRequest, PaymentInfoResponseResult>,
     swarm: &mut Swarm<ComposedBehaviour>,
 ) {
     match event {
-        RequestResponseEvent::Message { peer, message } => match message {
-            RequestResponseMessage::Request {
+        Event::Message { peer, message, .. } => match message {
+            Message::Request {
                 request_id,
                 request,
                 channel,
             } => {
-                log::debug!(
-                    "RequestResponseMessage::Request {} {} {:?}",
-                    request_id,
-                    peer,
-                    request
-                );
+                log::debug!("Message::Request {} {} {:?}", request_id, peer, request);
                 if swarm
                     .behaviour_mut()
                     .event_sender
@@ -37,11 +32,11 @@ pub(crate) fn handle_event(
                     log::warn!("Event sender dropped while sending inbound payment info request")
                 };
             }
-            RequestResponseMessage::Response {
+            Message::Response {
                 request_id,
                 response,
             } => {
-                debug!("RequestResponseMessage::Response {} {}", request_id, peer);
+                debug!("Message::Response {} {}", request_id, peer);
                 swarm
                     .behaviour_mut()
                     .state
@@ -52,15 +47,13 @@ pub(crate) fn handle_event(
                     .expect("Receiver not to be dropped") // FIXME: this happened, handle gracefully
             }
         },
-        RequestResponseEvent::OutboundFailure {
+        Event::OutboundFailure {
             peer,
             request_id,
             error,
+            ..
         } => {
-            warn!(
-                "RequestResponseEvent::OutboundFailure {} {}: {}",
-                peer, request_id, error
-            );
+            warn!("Event::OutboundFailure {} {}: {}", peer, request_id, error);
             if let Err(e) = swarm
                 .behaviour_mut()
                 .state
@@ -72,18 +65,14 @@ pub(crate) fn handle_event(
                 log::warn!("Receiver dropped while trying to send: {e:?}")
             };
         }
-        RequestResponseEvent::InboundFailure {
+        Event::InboundFailure {
             peer,
             request_id,
             error,
-        } => warn!(
-            "RequestResponseEvent::InboundFailure {} {}: {}",
-            peer, request_id, error
-        ),
-        RequestResponseEvent::ResponseSent { peer, request_id } => log::debug!(
-            "RequestResponseEvent::ResponseSent {}: {}",
-            peer,
-            request_id
-        ),
+            ..
+        } => warn!("Event::InboundFailure {} {}: {}", peer, request_id, error),
+        Event::ResponseSent {
+            peer, request_id, ..
+        } => log::debug!("Event::ResponseSent {}: {}", peer, request_id),
     }
 }

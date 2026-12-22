@@ -129,19 +129,9 @@ pub(crate) async fn handle_establish_with_peer(
         let mut external_addresses = network_info
             .external_addresses
             .iter()
-            .filter_map(|e| {
-                utils::canonical_address_for_peer_id(e.addr.clone(), &identity.peer_id)
-                    .map(|addr| (e.score, addr))
-                    .ok() // remove bad addresses
-            })
-            .collect_vec();
-        // high score first
-        external_addresses.sort_by(|a, b| b.cmp(a));
-        let mut external_addresses = external_addresses
-            .into_iter()
-            .map(|(_, addr)| addr)
+            .filter_map(|e| utils::canonical_address_for_peer_id(e.clone(), &identity.peer_id).ok())
             .dedup()
-            .take(crate::protocols::galt_identify::MAX_SHARED_ADDRESSES_PER_PEER) // get best addresses
+            .take(crate::protocols::galt_identify::MAX_SHARED_ADDRESSES_PER_PEER)
             .collect_vec();
         if external_addresses.is_empty() {
             log::info!(

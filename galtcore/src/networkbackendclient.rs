@@ -2,9 +2,9 @@
 
 use std::collections::HashSet;
 
-use libp2p::kad::record::Key;
+use libp2p::kad::RecordKey as Key;
 use libp2p::request_response::ResponseChannel;
-use libp2p::swarm::{AddressRecord, DialError, NetworkInfo};
+use libp2p::swarm::{DialError, NetworkInfo};
 use libp2p::{floodsub, Multiaddr, PeerId};
 use tokio::sync::{mpsc, oneshot};
 
@@ -30,12 +30,12 @@ pub enum NetworkBackendCommand {
         sender: oneshot::Sender<Result<(), libp2p::kad::AddProviderError>>,
     },
     StartProvidingStreaming {
-        kad_key: libp2p::kad::record::Key,
+        kad_key: libp2p::kad::RecordKey,
         streaming_key: StreamingKey,
         sender: oneshot::Sender<Result<(), libp2p::kad::AddProviderError>>,
     },
     StopProviding {
-        kad_key: libp2p::kad::record::Key,
+        kad_key: libp2p::kad::RecordKey,
         sender: oneshot::Sender<()>,
     },
     GetProviders {
@@ -56,7 +56,7 @@ pub enum NetworkBackendCommand {
         sender: oneshot::Sender<anyhow::Result<()>>,
     },
     RemoveRecord {
-        kad_key: libp2p::kad::record::Key,
+        kad_key: libp2p::kad::RecordKey,
         sender: oneshot::Sender<()>,
     },
     PublishGossip {
@@ -137,7 +137,7 @@ pub enum NetworkBackendCommand {
 
 pub struct NetworkInfos {
     pub info: NetworkInfo,
-    pub external_addresses: Vec<AddressRecord>,
+    pub external_addresses: Vec<Multiaddr>,
     pub connected_peers: Vec<PeerId>,
     pub listen_addresses: Vec<Multiaddr>,
 }
@@ -179,7 +179,7 @@ impl NetworkBackendClient {
 
     pub async fn start_providing_streaming(
         &self,
-        kad_key: libp2p::kad::record::Key,
+        kad_key: libp2p::kad::RecordKey,
         streaming_key: StreamingKey,
     ) -> anyhow::Result<Result<(), libp2p::kad::AddProviderError>> {
         log::debug!("start_providing_streaming for {:?}", streaming_key);
@@ -196,7 +196,7 @@ impl NetworkBackendClient {
         Ok(receiver.await?)
     }
 
-    pub async fn stop_providing(&self, kad_key: libp2p::kad::record::Key) -> anyhow::Result<()> {
+    pub async fn stop_providing(&self, kad_key: libp2p::kad::RecordKey) -> anyhow::Result<()> {
         log::debug!("stop_providing {:?}", kad_key);
         let (sender, receiver) = oneshot::channel();
         self.sender
@@ -256,7 +256,7 @@ impl NetworkBackendClient {
         receiver.await?
     }
 
-    pub async fn remove_record(&self, kad_key: libp2p::kad::record::Key) -> anyhow::Result<()> {
+    pub async fn remove_record(&self, kad_key: libp2p::kad::RecordKey) -> anyhow::Result<()> {
         log::debug!("remove_record {:?}", kad_key);
         let (sender, receiver) = oneshot::channel();
         self.sender

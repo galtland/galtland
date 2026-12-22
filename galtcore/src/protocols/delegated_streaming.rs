@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 
-use async_trait::async_trait;
 use futures::{io, AsyncRead, AsyncWrite};
-use libp2p::core::upgrade::read_varint;
-use libp2p::core::ProtocolName;
-use libp2p::request_response::{
-    RequestResponseCodec, RequestResponseEvent, RequestResponseMessage, ResponseChannel,
-};
+use libp2p::request_response::{Codec, Event, Message, ResponseChannel};
 use libp2p::{PeerId, Swarm};
 use log::warn;
 
 use super::media_streaming::{self, StreamingKey};
 use super::ComposedBehaviour;
 use crate::utils;
+use crate::utils::read_varint;
 
 #[derive(Clone)]
 pub struct DelegatedStreamingProtocol();
@@ -60,16 +56,15 @@ pub struct RequestEvent {
 
 pub type DelegatedStreamingResponseResult = Result<DelegatedStreamingResponse, String>;
 
-impl ProtocolName for DelegatedStreamingProtocol {
-    fn protocol_name(&self) -> &[u8] {
-        "/delegated-streaming/1".as_bytes()
+impl AsRef<str> for DelegatedStreamingProtocol {
+    fn as_ref(&self) -> &str {
+        "/delegated-streaming/1"
     }
 }
 
 const MAX_SIZE: usize = 100_000;
 
-#[async_trait]
-impl RequestResponseCodec for DelegatedStreamingCodec {
+impl Codec for DelegatedStreamingCodec {
     type Protocol = DelegatedStreamingProtocol;
     type Request = DelegatedStreamingRequest;
     type Response = DelegatedStreamingResponseResult;
@@ -198,17 +193,17 @@ impl RequestResponseCodec for DelegatedStreamingCodec {
 }
 
 pub(crate) fn handle_event(
-    event: RequestResponseEvent<DelegatedStreamingRequest, DelegatedStreamingResponseResult>,
+    event: Event<DelegatedStreamingRequest, DelegatedStreamingResponseResult>,
     swarm: &mut Swarm<ComposedBehaviour>,
 ) {
     match event {
-        RequestResponseEvent::Message { peer, message } => match message {
-            RequestResponseMessage::Request {
+        Event::Message { peer, message, .. } => match message {
+            Message::Request {
                 request_id,
                 request,
                 channel,
             } => {
-                log::debug!("RequestResponseMessage::Request {} {}", request_id, peer,);
+                log::debug!("Message::Request {} {}", request_id, peer,);
                 if let Err(e) =
                     swarm
                         .behaviour_mut()
@@ -222,11 +217,11 @@ pub(crate) fn handle_event(
                     log::warn!("Error sending event: {e}")
                 }
             }
-            RequestResponseMessage::Response {
+            Message::Response {
                 request_id,
                 response,
             } => {
-                log::debug!("RequestResponseMessage::Response {} {}", request_id, peer);
+                log::debug!("Message::Response {} {}", request_id, peer);
                 if swarm
                     .behaviour_mut()
                     .state
@@ -240,15 +235,13 @@ pub(crate) fn handle_event(
                 }
             }
         },
-        RequestResponseEvent::OutboundFailure {
+        Event::OutboundFailure {
             peer,
             request_id,
             error,
+            ..
         } => {
-            warn!(
-                "RequestResponseEvent::OutboundFailure {} {}: {}",
-                peer, request_id, error
-            );
+            warn!("Event::OutboundFailure {} {}: {}", peer, request_id, error);
             if let Err(e) = swarm
                 .behaviour_mut()
                 .state
@@ -260,19 +253,15 @@ pub(crate) fn handle_event(
                 warn!("Receiver dropped while trying to send: {e:?}")
             };
         }
-        RequestResponseEvent::InboundFailure {
+        Event::InboundFailure {
             peer,
             request_id,
             error,
-        } => warn!(
-            "RequestResponseEvent::InboundFailure {} {}: {}",
-            peer, request_id, error
-        ),
-        RequestResponseEvent::ResponseSent { peer, request_id } => log::debug!(
-            "RequestResponseEvent::ResponseSent {}: {}",
-            peer,
-            request_id
-        ),
+            ..
+        } => warn!("Event::InboundFailure {} {}: {}", peer, request_id, error),
+        Event::ResponseSent {
+            peer, request_id, ..
+        } => log::debug!("Event::ResponseSent {}: {}", peer, request_id),
     }
 }
 

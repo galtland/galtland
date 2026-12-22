@@ -20,20 +20,19 @@ use bytes::Bytes;
 use itertools::Itertools;
 use kademlia_record::KademliaRecord;
 use libp2p::core::ConnectedPoint;
-use libp2p::identify::{Identify, IdentifyEvent};
 use libp2p::identity::Keypair;
-use libp2p::kad::record::Key;
 use libp2p::kad::store::{MemoryStore, RecordStore};
 use libp2p::kad::{
-    AddProviderOk, GetProvidersError, Kademlia, KademliaEvent, PutRecordError, PutRecordOk,
-    QueryResult,
+    self, AddProviderOk, GetProvidersError, PutRecordError, PutRecordOk, QueryResult,
+    RecordKey as Key,
 };
 // use libp2p::mdns::MdnsEvent;
 use libp2p::rendezvous::{self, Cookie, Namespace};
-use libp2p::request_response::{RequestResponse, RequestResponseEvent};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
-use libp2p::swarm::{AddressScore, DialError, SwarmEvent};
-use libp2p::{dcutr, floodsub, multiaddr, ping, Multiaddr, PeerId, Swarm};
+use libp2p::swarm::{DialError, SwarmEvent};
+use libp2p::{
+    dcutr, floodsub, identify, multiaddr, ping, request_response, Multiaddr, PeerId, Swarm,
+};
 use log::{debug, info, warn};
 use media_streaming::{StreamingRequest, WrappedStreamingResponseResult};
 use simple_file_exchange::{SimpleFileRequest, SimpleFileResponse};
@@ -79,96 +78,59 @@ pub const DEFAULT_RENDEZVOUS_NAMESPACE: &str = "d";
 //     }
 // }
 
-pub(crate) fn handle_kademlia_event(message: KademliaEvent, swarm: &mut Swarm<ComposedBehaviour>) {
+pub(crate) fn handle_kademlia_event(message: kad::Event, swarm: &mut Swarm<ComposedBehaviour>) {
     match message {
-        KademliaEvent::OutboundQueryCompleted { id, result, .. } => match result {
-            QueryResult::GetProviders(Ok(ok)) => {
-                if ok.providers.is_empty() {
-                    warn!("No providers for {:?}", ok.key);
+        kad::Event::OutboundQueryProgressed {
+            id, result, step, ..
+        } => match result {
+            QueryResult::GetProviders(Ok(libp2p::kad::GetProvidersOk::FoundProviders {
+                key,
+                providers,
+            })) => {
+                if providers.is_empty() {
+                    warn!("No providers for {:?}", key);
                 }
-                for peer in &ok.providers {
-                    debug!("Peer {} provides key {:?}", peer, ok.key);
+                for peer in &providers {
+                    debug!("Peer {} provides key {:?}", peer, key);
                 }
-                swarm
+                let b = swarm.behaviour_mut();
+                if let Some((acc, _)) = b.state.pending_get_providers.get_mut(&id) {
+                    acc.extend(providers);
+                }
+                if step.last {
+                    if let Some((acc, sender)) = b.state.pending_get_providers.remove(&id) {
+                        let _ = sender.send(Ok(acc));
+                    }
+                }
+            }
+            QueryResult::GetProviders(Ok(
+                libp2p::kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. },
+            )) => {
+                if let Some((acc, sender)) = swarm
                     .behaviour_mut()
                     .state
                     .pending_get_providers
                     .remove(&id)
-                    .expect("Completed query to be previously pending")
-                    .send(Ok(ok.providers))
-                    .expect("Receiver not to be dropped");
+                {
+                    let _ = sender.send(Ok(acc));
+                }
             }
             QueryResult::GetProviders(Err(error)) => {
                 warn!("Timeout getting providers on query {:?}", id);
-                swarm
+                if let Some((_, sender)) = swarm
                     .behaviour_mut()
                     .state
                     .pending_get_providers
                     .remove(&id)
-                    .expect("Completed query to be previously pending")
-                    .send(Err(error))
-                    .expect("Receiver not to be dropped");
-            }
-            QueryResult::GetRecord(Ok(ok)) if ok.records.is_empty() => {
-                log::warn!("Received empty ok records: {:?}", ok);
-            }
-            QueryResult::GetRecord(Ok(ok)) => {
-                log::trace!("QueryResult::GetRecord got {:?}", ok);
-                let b = swarm.behaviour_mut();
-                let len = ok.records.len();
-                let key = ok.records[0].record.key.clone();
-                let cached_record = b.state.cached_kademlia_records.remove(&key);
-                let record = cached_record.or_else(|| {
-                    ok.records.into_iter().find_map(|r| {
-                        let kr = (&r.record).try_into();
-                        if let Err(e) = &kr {
-                            log::warn!("Error converting record: {}", e);
-                        }
-                        kr.ok()
-                    })
-                });
-                if let Some(record) = record {
-                    log::debug!("QueryResult::GetRecord found valid {:?}", record);
-                    let senders = b.state.pending_get_records.remove(&key).unwrap_or_default();
-                    for sender in senders {
-                        if sender.send(Ok(record.clone())).is_err() {
-                            log::warn!("Failed to send response");
-                        };
-                    }
-                    b.state.cached_kademlia_records.insert(key, record);
-                } else {
-                    log::warn!("Received {} records and found zero valid", len);
-                    let senders = b.state.pending_get_records.remove(&key).unwrap_or_default();
-                    for sender in senders {
-                        if sender
-                            .send(Err(anyhow::anyhow!(
-                                "Received {} records and found zero valid",
-                                len
-                            )))
-                            .is_err()
-                        {
-                            log::warn!("Failed to send response");
-                        };
-                    }
+                {
+                    let _ = sender.send(Err(error));
                 }
             }
-            QueryResult::GetRecord(Err(err)) => {
-                warn!("Failed to get record: {:?}", err);
-                let key = err.key();
-                let senders = swarm
+            QueryResult::GetRecord(result) => {
+                swarm
                     .behaviour_mut()
                     .state
-                    .pending_get_records
-                    .remove(key)
-                    .unwrap_or_default();
-                for sender in senders {
-                    if sender
-                        .send(Err(anyhow::anyhow!("Failed to get record: {:?}", err)))
-                        .is_err()
-                    {
-                        log::warn!("Failed to send response");
-                    };
-                }
+                    .handle_get_record_result(id, result);
             }
             QueryResult::PutRecord(Ok(PutRecordOk { key })) => {
                 debug!("Successfully put record {:?}", key);
@@ -255,7 +217,7 @@ pub(crate) fn handle_kademlia_event(message: KademliaEvent, swarm: &mut Swarm<Co
                 log::debug!("QueryResult::RepublishRecord: {:?}", i);
             }
         },
-        KademliaEvent::InboundRequest { request } => match request {
+        kad::Event::InboundRequest { request } => match request {
             libp2p::kad::InboundRequest::FindNode { num_closer_peers } => {
                 log::debug!("InboundRequest::FindNode {}", num_closer_peers,);
             }
@@ -318,17 +280,20 @@ pub(crate) fn handle_kademlia_event(message: KademliaEvent, swarm: &mut Swarm<Co
                 log::error!("InboundRequest::PutRecord: configuration should be KademliaStoreInserts::FilterBoth which fills record")
             }
         },
-        i @ KademliaEvent::RoutingUpdated { .. } => {
-            log::debug!("KademliaEvent::RoutingUpdated: {:?}", i);
+        i @ kad::Event::RoutingUpdated { .. } => {
+            log::debug!("kad::Event::RoutingUpdated: {:?}", i);
         }
-        i @ KademliaEvent::UnroutablePeer { .. } => {
-            log::debug!("KademliaEvent::UnroutablePeer: {:?}", i);
+        i @ kad::Event::UnroutablePeer { .. } => {
+            log::debug!("kad::Event::UnroutablePeer: {:?}", i);
         }
-        i @ KademliaEvent::RoutablePeer { .. } => {
-            log::debug!("KademliaEvent::RoutablePeer: {:?}", i);
+        i @ kad::Event::RoutablePeer { .. } => {
+            log::debug!("kad::Event::RoutablePeer: {:?}", i);
         }
-        i @ KademliaEvent::PendingRoutablePeer { .. } => {
-            log::debug!("KademliaEvent::PendingRoutablePeer: {:?}", i);
+        i @ kad::Event::PendingRoutablePeer { .. } => {
+            log::debug!("kad::Event::PendingRoutablePeer: {:?}", i);
+        }
+        other => {
+            log::debug!("kad::Event: {:?}", other);
         }
     }
 }
@@ -459,8 +424,12 @@ pub(crate) fn handle_rendezvous_client(
         } => log::debug!(
             "rendezvous::client::Event::Registered for namespace '{namespace}' at rendezvous point {rendezvous_node} for the next {ttl} seconds",
         ),
-        rendezvous::client::Event::RegisterFailed(e) => {
-            warn!("rendezvous::client::Event::RegisterFailed: {e}")
+        rendezvous::client::Event::RegisterFailed {
+            rendezvous_node,
+            namespace,
+            error,
+        } => {
+            warn!("rendezvous::client::Event::RegisterFailed {rendezvous_node} {namespace}: {error:?}")
         }
         rendezvous::client::Event::Expired { peer } => {
             info!("rendezvous::client::Event::Expired {peer}")
@@ -468,11 +437,11 @@ pub(crate) fn handle_rendezvous_client(
     }
 }
 
-pub(crate) fn handle_identity(event: IdentifyEvent, swarm: &mut Swarm<ComposedBehaviour>) {
+pub(crate) fn handle_identity(event: identify::Event, swarm: &mut Swarm<ComposedBehaviour>) {
     match event {
-        IdentifyEvent::Received { peer_id, info } => {
+        identify::Event::Received { peer_id, info, .. } => {
             debug!(
-                "IdentifyEvent::Received from {peer_id} with {} addresses our address is {}",
+                "identify::Event::Received from {peer_id} with {} addresses our address is {}",
                 info.listen_addrs.len(),
                 info.observed_addr
             );
@@ -488,15 +457,17 @@ pub(crate) fn handle_identity(event: IdentifyEvent, swarm: &mut Swarm<ComposedBe
                 log::warn!("Error sending BroadcastableNetworkEvent::IdentifyInfo {{ {peer_id} }}");
             }
         }
-        IdentifyEvent::Sent { peer_id } => debug!("IdentifyEvent::Sent {}", peer_id),
-        IdentifyEvent::Pushed { peer_id } => debug!("IdentifyEvent::Pushed {}", peer_id),
-        IdentifyEvent::Error { peer_id, error: _ } => info!("IdentifyEvent::Error {}", peer_id),
+        identify::Event::Sent { peer_id, .. } => debug!("identify::Event::Sent {}", peer_id),
+        identify::Event::Pushed { peer_id, .. } => debug!("identify::Event::Pushed {}", peer_id),
+        identify::Event::Error {
+            peer_id, error: _, ..
+        } => info!("identify::Event::Error {}", peer_id),
     }
 }
 
 pub(crate) fn handle_ping(event: ping::Event, swarm: &mut Swarm<ComposedBehaviour>) {
     match event.result {
-        Ok(ping::Success::Ping { rtt }) => {
+        Ok(rtt) => {
             let peer = event.peer;
             log::debug!("Success ping {rtt:?} to {peer}");
             if swarm
@@ -511,7 +482,6 @@ pub(crate) fn handle_ping(event: ping::Event, swarm: &mut Swarm<ComposedBehaviou
                 log::warn!("Error sending BroadcastableNetworkEvent::PingInfo {{ {peer} }}");
             }
         }
-        Ok(ping::Success::Pong) => log::debug!("Success pong from {}", event.peer),
         Err(e) => {
             let peer = event.peer;
             log::info!("Ping failure {e} to {peer}");
@@ -537,7 +507,7 @@ pub fn handle_network_backend_command(
             filename,
             sender,
         } => {
-            let record_key = libp2p::kad::record::Key::new(&key);
+            let record_key = libp2p::kad::RecordKey::new(&key);
             let b = swarm.behaviour_mut();
             let query_id = b
                 .kademlia
@@ -553,7 +523,7 @@ pub fn handle_network_backend_command(
             streaming_key: _,
             sender,
         } => {
-            let record_key = libp2p::kad::record::Key::new(&kad_key);
+            let record_key = libp2p::kad::RecordKey::new(&kad_key);
             let b = swarm.behaviour_mut();
             let query_id = b
                 .kademlia
@@ -564,10 +534,12 @@ pub fn handle_network_backend_command(
                 .insert(query_id, StartProvidingAction::MediaStreaming { sender });
         }
         NetworkBackendCommand::GetProviders { key, sender } => {
-            let key = libp2p::kad::record::Key::new(&key);
+            let key = libp2p::kad::RecordKey::new(&key);
             let b = swarm.behaviour_mut();
             let query_id = b.kademlia.get_providers(key);
-            b.state.pending_get_providers.insert(query_id, sender);
+            b.state
+                .pending_get_providers
+                .insert(query_id, (HashSet::new(), sender));
         }
         NetworkBackendCommand::GetRecord { key, sender } => {
             let b = swarm.behaviour_mut();
@@ -576,21 +548,15 @@ pub fn handle_network_backend_command(
                 if sender.send(Ok(cached_record.clone())).is_err() {
                     log::warn!("Failed to send response");
                 };
+            } else if let Some(waiters) = b.state.pending_get_records.get_mut(&key) {
+                waiters.push(sender);
             } else {
-                log::debug!(
-                    "NetworkBackendCommand::GetRecord will request for {:?}",
-                    key
-                );
-                let kad_key = libp2p::kad::record::Key::new(&key);
-                b.kademlia.get_record(kad_key, libp2p::kad::Quorum::One);
-                match b.state.pending_get_records.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(sender);
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(vec![sender]);
-                    }
-                };
+                debug!("NetworkBackendCommand::GetRecord querying for {key:?}");
+                let query_id = b.kademlia.get_record(key.clone());
+                b.state
+                    .pending_get_record_keys
+                    .insert(query_id, key.clone());
+                b.state.pending_get_records.insert(key, vec![sender]);
             }
         }
         NetworkBackendCommand::PutRecord { record, sender } => match record.clone().into_record() {
@@ -632,7 +598,7 @@ pub fn handle_network_backend_command(
             }
         }
         NetworkBackendCommand::GetPublishedFileName { key, sender } => {
-            let key = libp2p::kad::record::Key::new(&key);
+            let key = libp2p::kad::RecordKey::new(&key);
             let filename = swarm
                 .behaviour_mut()
                 .state
@@ -789,22 +755,34 @@ pub fn handle_network_backend_command(
     Ok(())
 }
 
-pub fn handle_swarm_event<E: std::fmt::Debug>(
-    event: SwarmEvent<ComposedEvent, E>,
+pub fn handle_swarm_event(
+    event: SwarmEvent<ComposedEvent>,
     opt: &Configuration,
     swarm: &mut Swarm<ComposedBehaviour>,
 ) {
     match event {
         SwarmEvent::NewListenAddr { address, .. } => {
             info!("SwarmEvent::NewListenAddr {address}");
-            if address.iter().any(|p| p == multiaddr::Protocol::P2pCircuit) {
-                // Let relay address be available on next infos
-                swarm.add_external_address(address, AddressScore::Finite(1));
+            // Confirm bound interface addresses and relay reservations. Identify
+            // observations can describe a dialer's ephemeral port.
+            let is_direct = match address.iter().next() {
+                Some(multiaddr::Protocol::Ip4(ip)) => {
+                    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local()
+                }
+                Some(multiaddr::Protocol::Ip6(ip)) => {
+                    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_unicast_link_local()
+                }
+                _ => false,
+            };
+            let is_relay = address.iter().any(|p| p == multiaddr::Protocol::P2pCircuit);
+            if is_direct || is_relay {
+                swarm.add_external_address(address);
             }
         }
         SwarmEvent::IncomingConnection {
             local_addr,
             send_back_addr,
+            ..
         } => {
             info!("SwarmEvent::IncomingConnection {local_addr} {send_back_addr}");
         }
@@ -812,6 +790,7 @@ pub fn handle_swarm_event<E: std::fmt::Debug>(
             local_addr,
             send_back_addr,
             error,
+            ..
         } => {
             warn!(
                 "SwarmEvent::IncomingConnectionError {} {}: {}",
@@ -822,7 +801,7 @@ pub fn handle_swarm_event<E: std::fmt::Debug>(
             peer_id,
             endpoint,
             num_established,
-            concurrent_dial_errors: _,
+            ..
         } => {
             info!(
                 "SwarmEvent::ConnectionEstablished {peer_id} at {endpoint:?} (num_established: {num_established:?})"
@@ -831,6 +810,7 @@ pub fn handle_swarm_event<E: std::fmt::Debug>(
                 ConnectedPoint::Dialer {
                     address,
                     role_override: _,
+                    ..
                 } => match utils::canonical_address_for_peer_id(address.clone(), &peer_id) {
                     Ok(address) => {
                         swarm
@@ -891,13 +871,14 @@ pub fn handle_swarm_event<E: std::fmt::Debug>(
             endpoint,
             num_established,
             cause,
+            ..
         } => {
             info!(
                 "SwarmEvent::ConnectionClosed {} {:?} {} {:?}",
                 peer_id, endpoint, num_established, cause
             );
         }
-        SwarmEvent::OutgoingConnectionError { peer_id, error } => {
+        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
             info!(
                 "SwarmEvent::OutgoingConnectionError {:?}: {}",
                 peer_id, error
@@ -933,34 +914,38 @@ pub fn handle_swarm_event<E: std::fmt::Debug>(
             }
             ComposedEvent::GaltIdentify(event) => galt_identify::handle_event(event, opt, swarm),
         },
-        SwarmEvent::BannedPeer { peer_id, endpoint } => {
-            info!("SwarmEvent::BannedPeer {} at {:?}", peer_id, endpoint);
-        }
+
         SwarmEvent::ExpiredListenAddr {
             listener_id,
             address,
         } => {
-            info!(
-                "SwarmEvent::ExpiredListenAddr {:?} at {}",
-                listener_id, address
-            );
+            info!("SwarmEvent::ExpiredListenAddr {listener_id:?} at {address}");
+            remove_expired_listener_address(swarm, &address);
         }
         SwarmEvent::ListenerClosed {
             listener_id,
             addresses,
             reason,
         } => {
-            info!(
-                "SwarmEvent::ListenerClosed {:?} at {:?}: {:?}",
-                listener_id, addresses, reason
-            );
+            info!("SwarmEvent::ListenerClosed {listener_id:?} at {addresses:?}: {reason:?}");
+            for address in addresses {
+                remove_expired_listener_address(swarm, &address);
+            }
         }
         SwarmEvent::ListenerError { listener_id, error } => {
             warn!("SwarmEvent::ListenerError {:?}: {}", listener_id, error);
         }
-        SwarmEvent::Dialing(t) => {
-            debug!("SwarmEvent::Dialing {}", t);
+        SwarmEvent::Dialing { peer_id, .. } => {
+            debug!("SwarmEvent::Dialing {:?}", peer_id);
         }
+        _ => {}
+    }
+}
+
+fn remove_expired_listener_address(swarm: &mut Swarm<ComposedBehaviour>, address: &Multiaddr) {
+    if !swarm.listeners().any(|a| a == address) && swarm.external_addresses().any(|a| a == address)
+    {
+        swarm.remove_external_address(address);
     }
 }
 
@@ -979,11 +964,13 @@ pub fn handle_discover_tick(opt: &Configuration, swarm: &mut Swarm<ComposedBehav
                     "\thandle_discover_tick register {peer} {:?}",
                     swarm.external_addresses().collect_vec()
                 );
-                swarm.behaviour_mut().rendezvous_client.register(
+                if let Err(error) = swarm.behaviour_mut().rendezvous_client.register(
                     Namespace::from_static(DEFAULT_RENDEZVOUS_NAMESPACE),
                     peer,
                     Some(rendezvous::MIN_TTL),
-                );
+                ) {
+                    warn!("handle_discover_tick failed to register with {peer}: {error}");
+                }
             }
         } else {
             match swarm.dial(peer) {
@@ -1025,81 +1012,89 @@ pub enum StartProvidingAction {
 
 // #[derive(Debug)]
 pub enum ComposedEvent {
-    SimpleFile(RequestResponseEvent<SimpleFileRequest, Result<SimpleFileResponse, String>>),
-    MediaStreaming(RequestResponseEvent<StreamingRequest, WrappedStreamingResponseResult>),
-    PaymentInfo(RequestResponseEvent<PaymentInfoRequest, PaymentInfoResponseResult>),
+    SimpleFile(request_response::Event<SimpleFileRequest, Result<SimpleFileResponse, String>>),
+    MediaStreaming(request_response::Event<StreamingRequest, WrappedStreamingResponseResult>),
+    PaymentInfo(request_response::Event<PaymentInfoRequest, PaymentInfoResponseResult>),
     WebRtcSignaling(
-        RequestResponseEvent<SignalingRequestOrResponse, WebRtcSignalingResponseResult>,
+        request_response::Event<SignalingRequestOrResponse, WebRtcSignalingResponseResult>,
     ),
     DelegatedStreaming(
-        RequestResponseEvent<DelegatedStreamingRequest, DelegatedStreamingResponseResult>,
+        request_response::Event<DelegatedStreamingRequest, DelegatedStreamingResponseResult>,
     ),
-    GaltIdentify(RequestResponseEvent<GaltIdentifyRequest, GaltIdentifyResponseResult>),
-    Kademlia(KademliaEvent),
+    GaltIdentify(request_response::Event<GaltIdentifyRequest, GaltIdentifyResponseResult>),
+    Kademlia(kad::Event),
     // Mdns(MdnsEvent),
-    Identify(IdentifyEvent),
+    Identify(identify::Event),
     Ping(ping::Event),
     RendezvousServer(rendezvous::server::Event),
     RendezvousClient(rendezvous::client::Event),
     // Gossip(gossipsub::GossipsubEvent),
-    Gossip(floodsub::FloodsubEvent),
-    RelayServer(libp2p::relay::v2::relay::Event),
-    RelayClient(libp2p::relay::v2::client::Event),
-    Dcutr(dcutr::behaviour::Event),
+    Gossip(floodsub::Event),
+    RelayServer(libp2p::relay::Event),
+    RelayClient(libp2p::relay::client::Event),
+    Dcutr(dcutr::Event),
 }
 
-impl From<RequestResponseEvent<SimpleFileRequest, Result<SimpleFileResponse, String>>>
+impl From<request_response::Event<SimpleFileRequest, Result<SimpleFileResponse, String>>>
     for ComposedEvent
 {
     fn from(
-        event: RequestResponseEvent<SimpleFileRequest, Result<SimpleFileResponse, String>>,
+        event: request_response::Event<SimpleFileRequest, Result<SimpleFileResponse, String>>,
     ) -> Self {
         ComposedEvent::SimpleFile(event)
     }
 }
 
-impl From<RequestResponseEvent<StreamingRequest, WrappedStreamingResponseResult>>
+impl From<request_response::Event<StreamingRequest, WrappedStreamingResponseResult>>
     for ComposedEvent
 {
-    fn from(event: RequestResponseEvent<StreamingRequest, WrappedStreamingResponseResult>) -> Self {
+    fn from(
+        event: request_response::Event<StreamingRequest, WrappedStreamingResponseResult>,
+    ) -> Self {
         ComposedEvent::MediaStreaming(event)
     }
 }
 
-impl From<RequestResponseEvent<PaymentInfoRequest, PaymentInfoResponseResult>> for ComposedEvent {
-    fn from(event: RequestResponseEvent<PaymentInfoRequest, PaymentInfoResponseResult>) -> Self {
+impl From<request_response::Event<PaymentInfoRequest, PaymentInfoResponseResult>>
+    for ComposedEvent
+{
+    fn from(event: request_response::Event<PaymentInfoRequest, PaymentInfoResponseResult>) -> Self {
         ComposedEvent::PaymentInfo(event)
     }
 }
 
-impl From<RequestResponseEvent<SignalingRequestOrResponse, WebRtcSignalingResponseResult>>
+impl From<request_response::Event<SignalingRequestOrResponse, WebRtcSignalingResponseResult>>
     for ComposedEvent
 {
     fn from(
-        event: RequestResponseEvent<SignalingRequestOrResponse, WebRtcSignalingResponseResult>,
+        event: request_response::Event<SignalingRequestOrResponse, WebRtcSignalingResponseResult>,
     ) -> Self {
         ComposedEvent::WebRtcSignaling(event)
     }
 }
 
-impl From<RequestResponseEvent<DelegatedStreamingRequest, DelegatedStreamingResponseResult>>
+impl From<request_response::Event<DelegatedStreamingRequest, DelegatedStreamingResponseResult>>
     for ComposedEvent
 {
     fn from(
-        event: RequestResponseEvent<DelegatedStreamingRequest, DelegatedStreamingResponseResult>,
+        event: request_response::Event<DelegatedStreamingRequest, DelegatedStreamingResponseResult>,
     ) -> Self {
         ComposedEvent::DelegatedStreaming(event)
     }
 }
 
-impl From<RequestResponseEvent<GaltIdentifyRequest, GaltIdentifyResponseResult>> for ComposedEvent {
-    fn from(event: RequestResponseEvent<GaltIdentifyRequest, GaltIdentifyResponseResult>) -> Self {
+impl From<request_response::Event<GaltIdentifyRequest, GaltIdentifyResponseResult>>
+    for ComposedEvent
+{
+    fn from(
+        event: request_response::Event<GaltIdentifyRequest, GaltIdentifyResponseResult>,
+    ) -> Self {
         ComposedEvent::GaltIdentify(event)
     }
 }
 
-impl From<KademliaEvent> for ComposedEvent {
-    fn from(event: KademliaEvent) -> Self {
+impl From<kad::Event> for ComposedEvent {
+    fn from(event: kad::Event) -> Self {
         ComposedEvent::Kademlia(event)
     }
 }
@@ -1122,8 +1117,8 @@ impl From<rendezvous::client::Event> for ComposedEvent {
     }
 }
 
-impl From<IdentifyEvent> for ComposedEvent {
-    fn from(event: IdentifyEvent) -> Self {
+impl From<identify::Event> for ComposedEvent {
+    fn from(event: identify::Event) -> Self {
         ComposedEvent::Identify(event)
     }
 }
@@ -1134,26 +1129,26 @@ impl From<ping::Event> for ComposedEvent {
     }
 }
 
-impl From<floodsub::FloodsubEvent> for ComposedEvent {
-    fn from(event: floodsub::FloodsubEvent) -> Self {
+impl From<floodsub::Event> for ComposedEvent {
+    fn from(event: floodsub::Event) -> Self {
         ComposedEvent::Gossip(event)
     }
 }
 
-impl From<libp2p::relay::v2::relay::Event> for ComposedEvent {
-    fn from(event: libp2p::relay::v2::relay::Event) -> Self {
+impl From<libp2p::relay::Event> for ComposedEvent {
+    fn from(event: libp2p::relay::Event) -> Self {
         ComposedEvent::RelayServer(event)
     }
 }
 
-impl From<libp2p::relay::v2::client::Event> for ComposedEvent {
-    fn from(event: libp2p::relay::v2::client::Event) -> Self {
+impl From<libp2p::relay::client::Event> for ComposedEvent {
+    fn from(event: libp2p::relay::client::Event) -> Self {
         ComposedEvent::RelayClient(event)
     }
 }
 
-impl From<dcutr::behaviour::Event> for ComposedEvent {
-    fn from(e: dcutr::behaviour::Event) -> Self {
+impl From<dcutr::Event> for ComposedEvent {
+    fn from(e: dcutr::Event) -> Self {
         ComposedEvent::Dcutr(e)
     }
 }
@@ -1169,81 +1164,177 @@ pub struct NetworkState {
     pending_start_providing: HashMap<libp2p::kad::QueryId, StartProvidingAction>,
     pending_get_providers: HashMap<
         libp2p::kad::QueryId,
-        oneshot::Sender<Result<HashSet<libp2p::PeerId>, GetProvidersError>>,
+        (
+            HashSet<libp2p::PeerId>,
+            oneshot::Sender<Result<HashSet<libp2p::PeerId>, GetProvidersError>>,
+        ),
     >,
+    pending_get_record_keys: HashMap<kad::QueryId, Key>,
     pending_get_records: HashMap<Key, Vec<oneshot::Sender<anyhow::Result<KademliaRecord>>>>,
     cached_kademlia_records: HashMap<Key, KademliaRecord>,
     pending_put_records:
         HashMap<libp2p::kad::QueryId, (KademliaRecord, oneshot::Sender<anyhow::Result<()>>)>,
     pending_simple_file_request: HashMap<
-        libp2p::request_response::RequestId,
+        libp2p::request_response::OutboundRequestId,
         oneshot::Sender<
             Result<Result<SimpleFileResponse, String>, libp2p::request_response::OutboundFailure>,
         >,
     >,
     pending_streaming_request: HashMap<
-        libp2p::request_response::RequestId,
+        libp2p::request_response::OutboundRequestId,
         oneshot::Sender<Result<StreamingResponseResult, libp2p::request_response::OutboundFailure>>,
     >,
     pending_payment_info_request: HashMap<
-        libp2p::request_response::RequestId,
+        libp2p::request_response::OutboundRequestId,
         oneshot::Sender<
             Result<PaymentInfoResponseResult, libp2p::request_response::OutboundFailure>,
         >,
     >,
     pending_webrtc_signaling_request: HashMap<
-        libp2p::request_response::RequestId,
+        libp2p::request_response::OutboundRequestId,
         oneshot::Sender<
             Result<WebRtcSignalingResponseResult, libp2p::request_response::OutboundFailure>,
         >,
     >,
     pending_delegated_streaming_request: HashMap<
-        libp2p::request_response::RequestId,
+        libp2p::request_response::OutboundRequestId,
         oneshot::Sender<
             Result<DelegatedStreamingResponseResult, libp2p::request_response::OutboundFailure>,
         >,
     >,
     pending_galt_identify_request: HashMap<
-        libp2p::request_response::RequestId,
+        libp2p::request_response::OutboundRequestId,
         oneshot::Sender<
             Result<GaltIdentifyResponseResult, libp2p::request_response::OutboundFailure>,
         >,
     >,
-    published_files_mapping: HashMap<libp2p::kad::record::Key, String>,
+    published_files_mapping: HashMap<libp2p::kad::RecordKey, String>,
     rendezvous_peers: HashMap<PeerId, RendezvousState>,
 }
 
 
-#[derive(libp2p::NetworkBehaviour)]
-#[behaviour(out_event = "ComposedEvent")]
+impl NetworkState {
+    fn handle_get_record_result(&mut self, id: kad::QueryId, result: kad::GetRecordResult) {
+        let Some(key) = self.pending_get_record_keys.get(&id) else {
+            return;
+        };
+        let result = match result {
+            Ok(kad::GetRecordOk::FoundRecord(peer_record)) => {
+                match KademliaRecord::try_from(&peer_record.record) {
+                    Ok(record) if record.key() == key => {
+                        self.cached_kademlia_records
+                            .insert(key.clone(), record.clone());
+                        Ok(record)
+                    }
+                    Ok(record) => {
+                        warn!(
+                            "QueryResult::GetRecord returned key {:?} for {key:?}",
+                            record.key()
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        warn!("QueryResult::GetRecord ignored invalid record for {key:?}: {error}");
+                        return;
+                    }
+                }
+            }
+            Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. }) => Err(format!(
+                "DHT lookup for {key:?} finished without a valid record"
+            )),
+            Err(error) => Err(format!("DHT lookup for {key:?} failed: {error}")),
+        };
+
+        for sender in self.pending_get_records.remove(key).unwrap_or_default() {
+            let response = match &result {
+                Ok(record) => Ok(record.clone()),
+                Err(error) => Err(anyhow::anyhow!("{error}")),
+            };
+            if sender.send(response).is_err() {
+                warn!("QueryResult::GetRecord receiver dropped for {key:?}");
+            }
+        }
+        self.pending_get_record_keys.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dht_lookup_without_valid_record_resolves_all_waiters() -> anyhow::Result<()> {
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+        let mut kad = kad::Behaviour::new(peer, MemoryStore::new(peer));
+        let key = Key::new(&b"lookup");
+        let id = kad.get_record(key.clone());
+        let (first_tx, mut first_rx) = oneshot::channel();
+        let (second_tx, mut second_rx) = oneshot::channel();
+        let mut state = NetworkState::default();
+        state.pending_get_record_keys.insert(id, key.clone());
+        state
+            .pending_get_records
+            .insert(key.clone(), vec![first_tx, second_tx]);
+
+        state.handle_get_record_result(
+            id,
+            Ok(kad::GetRecordOk::FoundRecord(kad::PeerRecord {
+                peer: None,
+                record: kad::Record::new(key.clone(), vec![0xff]),
+            })),
+        );
+        assert!(matches!(
+            first_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            second_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        state.handle_get_record_result(
+            id,
+            Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord {
+                cache_candidates: Default::default(),
+            }),
+        );
+        assert!(first_rx.try_recv()?.is_err());
+        assert!(second_rx.try_recv()?.is_err());
+        assert!(!state.pending_get_record_keys.contains_key(&id));
+        assert!(!state.pending_get_records.contains_key(&key));
+        Ok(())
+    }
+}
+
+#[derive(libp2p::swarm::NetworkBehaviour)]
+#[behaviour(to_swarm = "ComposedEvent")]
 pub struct ComposedBehaviour {
-    pub simple_file_exchange: RequestResponse<simple_file_exchange::SimpleFileExchangeCodec>,
-    pub media_streaming: RequestResponse<media_streaming::StreamingCodec>,
-    pub webrtc_signaling: RequestResponse<webrtc_signaling::WebRtcSignalingCodec>,
-    pub delegated_streaming: RequestResponse<delegated_streaming::DelegatedStreamingCodec>,
-    pub galt_identify: RequestResponse<galt_identify::GaltIdentifyCodec>,
-    pub payment_info: RequestResponse<payment_info::PaymentInfoCodec>,
-    pub kademlia: Kademlia<MemoryStore>,
+    pub simple_file_exchange:
+        request_response::Behaviour<simple_file_exchange::SimpleFileExchangeCodec>,
+    pub media_streaming: request_response::Behaviour<media_streaming::StreamingCodec>,
+    pub webrtc_signaling: request_response::Behaviour<webrtc_signaling::WebRtcSignalingCodec>,
+    pub delegated_streaming:
+        request_response::Behaviour<delegated_streaming::DelegatedStreamingCodec>,
+    pub galt_identify: request_response::Behaviour<galt_identify::GaltIdentifyCodec>,
+    pub payment_info: request_response::Behaviour<payment_info::PaymentInfoCodec>,
+    pub kademlia: kad::Behaviour<MemoryStore>,
     // mdns: Mdns,
-    pub identify: Identify,
-    pub ping: libp2p::ping::Ping,
+    pub identify: identify::Behaviour,
+    pub ping: libp2p::ping::Behaviour,
     pub rendezvous_server: rendezvous::server::Behaviour,
     pub rendezvous_client: rendezvous::client::Behaviour,
     // pub gossip: gossipsub::Gossipsub,
-    pub gossip: floodsub::Floodsub,
-    pub relay_server: libp2p::relay::v2::relay::Relay,
-    pub relay_client: libp2p::relay::v2::client::Client,
-    pub dcutr: dcutr::behaviour::Behaviour,
-    #[behaviour(ignore)]
-    pub state: NetworkState,
-    #[behaviour(ignore)]
-    pub event_sender: mpsc::UnboundedSender<InternalNetworkEvent>,
-    #[behaviour(ignore)]
-    pub broadcast_event_sender: broadcast::Sender<BroadcastableNetworkEvent>,
-    #[behaviour(ignore)]
-    pub webrtc_signaling_sender: mpsc::UnboundedSender<webrtc_signaling::RequestEvent>,
-    #[behaviour(ignore)]
-    pub delegated_streaming_sender: mpsc::UnboundedSender<delegated_streaming::RequestEvent>,
+    pub gossip: floodsub::Behaviour,
+    pub relay_server: libp2p::relay::Behaviour,
+    pub relay_client: libp2p::relay::client::Behaviour,
+    pub dcutr: dcutr::Behaviour,
+    pub state: NoopBehaviour<NetworkState>,
+    pub event_sender: NoopBehaviour<mpsc::UnboundedSender<InternalNetworkEvent>>,
+    pub broadcast_event_sender: NoopBehaviour<broadcast::Sender<BroadcastableNetworkEvent>>,
+    pub webrtc_signaling_sender:
+        NoopBehaviour<mpsc::UnboundedSender<webrtc_signaling::RequestEvent>>,
+    pub delegated_streaming_sender:
+        NoopBehaviour<mpsc::UnboundedSender<delegated_streaming::RequestEvent>>,
 }
 
 #[derive(Clone)]
@@ -1269,5 +1360,73 @@ impl NodeIdentity {
             peer_id,
             org_sig: org_sig.into(),
         })
+    }
+}
+
+
+#[derive(Default)]
+pub struct NoopBehaviour<T>(pub T);
+
+impl<T> std::ops::Deref for NoopBehaviour<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for NoopBehaviour<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T: 'static> libp2p::swarm::NetworkBehaviour for NoopBehaviour<T> {
+    type ConnectionHandler = libp2p::swarm::dummy::ConnectionHandler;
+    type ToSwarm = std::convert::Infallible;
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _peer: PeerId,
+        _local_addr: &Multiaddr,
+        _remote_addr: &Multiaddr,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _peer: PeerId,
+        _addr: &Multiaddr,
+        _role_override: libp2p::core::Endpoint,
+        _port_use: libp2p::core::transport::PortUse,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn on_swarm_event(&mut self, _event: libp2p::swarm::FromSwarm) {}
+
+    fn on_connection_handler_event(
+        &mut self,
+        _peer_id: PeerId,
+        _connection_id: libp2p::swarm::ConnectionId,
+        _event: libp2p::swarm::THandlerOutEvent<Self>,
+    ) {
+    }
+
+    fn poll(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<libp2p::swarm::ToSwarm<Self::ToSwarm, libp2p::swarm::THandlerInEvent<Self>>>
+    {
+        std::task::Poll::Pending
+    }
+}
+
+impl From<std::convert::Infallible> for ComposedEvent {
+    fn from(e: std::convert::Infallible) -> Self {
+        match e {}
     }
 }

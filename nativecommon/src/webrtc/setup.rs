@@ -60,110 +60,98 @@ pub async fn prepare_connection() -> Result<(
 
     // Allow us to receive 1 video track
     peer_connection
-        .add_transceiver_from_kind(RTPCodecType::Video, &[])
+        .add_transceiver_from_kind(RTPCodecType::Video, None)
         .await?;
 
     peer_connection
-        .add_transceiver_from_kind(RTPCodecType::Audio, &[])
+        .add_transceiver_from_kind(RTPCodecType::Audio, None)
         .await?;
 
     let (on_negotiation_needed_sender, on_negotiation_needed_receiver) = mpsc::unbounded_channel();
-    peer_connection
-        .on_negotiation_needed(Box::new(move || {
-            log::debug!("Negotiation needed");
-            if on_negotiation_needed_sender.send(()).is_err() {
-                log::warn!("Receiver closed while sending on_negotiation_needed event");
-            }
-            Box::pin(async {})
-        }))
-        .await;
+    peer_connection.on_negotiation_needed(Box::new(move || {
+        log::debug!("Negotiation needed");
+        if on_negotiation_needed_sender.send(()).is_err() {
+            log::warn!("Receiver closed while sending on_negotiation_needed event");
+        }
+        Box::pin(async {})
+    }));
 
     let (track_sender, track_receiver) = mpsc::unbounded_channel();
     let pc = Arc::downgrade(&peer_connection);
-    peer_connection
-        .on_track(Box::new(
-            move |track: Option<Arc<TrackRemote>>, _receiver: Option<Arc<RTCRtpReceiver>>| {
-                if let Some(track) = track {
-                    // Send a PLI on an interval so that the publisher is pushing a keyframe every rtcpPLIInterval
-                    // This is a temporary fix until we implement incoming RTCP events, then we would push a PLI only when a viewer requests it
-                    let media_ssrc = track.ssrc();
-                    let pc2 = pc.clone();
-                    tokio::spawn(async move {
-                        let mut result = Result::<usize>::Ok(0);
-                        while result.is_ok() {
-                            let timeout = tokio::time::sleep(Duration::from_secs(3));
-                            tokio::pin!(timeout);
-                            tokio::select! {
-                                _ = timeout.as_mut() => {
-                                    if let Some(pc) = pc2.upgrade() {
-                                        log::debug!("Writing PLI");
-                                        result = pc.write_rtcp(&[Box::new(PictureLossIndication {
-                                            sender_ssrc: 0,
-                                            media_ssrc,
-                                        })]).await.map_err(Into::into);
-                                    } else {
-                                        break;
-                                    }
+    peer_connection.on_track(Box::new(
+        move |track: Arc<TrackRemote>,
+              _receiver: Arc<RTCRtpReceiver>,
+              _transceiver: Arc<webrtc::rtp_transceiver::RTCRtpTransceiver>| {
+            {
+                // Send a PLI on an interval so that the publisher is pushing a keyframe every rtcpPLIInterval
+                // This is a temporary fix until we implement incoming RTCP events, then we would push a PLI only when a viewer requests it
+                let media_ssrc = track.ssrc();
+                let pc2 = pc.clone();
+                tokio::spawn(async move {
+                    let mut result = Result::<usize>::Ok(0);
+                    while result.is_ok() {
+                        let timeout = tokio::time::sleep(Duration::from_secs(3));
+                        tokio::pin!(timeout);
+                        tokio::select! {
+                            _ = timeout.as_mut() => {
+                                if let Some(pc) = pc2.upgrade() {
+                                    log::debug!("Writing PLI");
+                                    result = pc.write_rtcp(&[Box::new(PictureLossIndication {
+                                        sender_ssrc: 0,
+                                        media_ssrc,
+                                    })]).await.map_err(Into::into);
+                                } else {
+                                    break;
                                 }
-                            };
-                        }
-                    });
-                    if track_sender.send(track).is_err() {
-                        log::warn!("Dropped receiver while sending track")
+                            }
+                        };
                     }
+                });
+                if track_sender.send(track).is_err() {
+                    log::warn!("Dropped receiver while sending track")
                 }
-                Box::pin(async {})
-            },
-        ))
-        .await;
+            }
+            Box::pin(async {})
+        },
+    ));
 
     // Set the handler for Peer connection state
     // This will notify you when the peer has connected/disconnected
-    peer_connection
-        .on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
-            log::info!("Peer Connection State has changed: {}", s);
-            Box::pin(async {})
-        }))
-        .await;
+    peer_connection.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+        log::info!("Peer Connection State has changed: {}", s);
+        Box::pin(async {})
+    }));
 
-    peer_connection
-        .on_signaling_state_change(Box::new(|a| {
-            log::info!("on_signaling_state_change {a:?}");
-            Box::pin(async {})
-        }))
-        .await;
+    peer_connection.on_signaling_state_change(Box::new(|a| {
+        log::info!("on_signaling_state_change {a:?}");
+        Box::pin(async {})
+    }));
 
-    peer_connection
-        .on_ice_connection_state_change(Box::new(|a| {
-            log::info!("on_ice_connection_state_change {a:?}");
-            Box::pin(async {})
-        }))
-        .await;
+    peer_connection.on_ice_connection_state_change(Box::new(|a| {
+        log::info!("on_ice_connection_state_change {a:?}");
+        Box::pin(async {})
+    }));
 
-    peer_connection
-        .on_ice_gathering_state_change(Box::new(|a| {
-            log::info!("on_ice_gathering_state_change {a:?}");
-            Box::pin(async {})
-        }))
-        .await;
+    peer_connection.on_ice_gathering_state_change(Box::new(|a| {
+        log::info!("on_ice_gathering_state_change {a:?}");
+        Box::pin(async {})
+    }));
 
     let (ice_candidate_sender, ice_candidate_receiver) = mpsc::unbounded_channel();
-    peer_connection
-        .on_ice_candidate(Box::new(move |i: Option<RTCIceCandidate>| {
-            match &i {
-                Some(candidate) => {
-                    log::info!("On ICE Candidate: {candidate}");
-                }
-                None => {
-                    log::info!("On ICE Candidate: None");
-                }
+    peer_connection.on_ice_candidate(Box::new(move |i: Option<RTCIceCandidate>| {
+        match &i {
+            Some(candidate) => {
+                log::info!("On ICE Candidate: {candidate}");
             }
-            if ice_candidate_sender.send(i).is_err() {
-                log::warn!("Receiver dropped while sending ice candidate");
+            None => {
+                log::info!("On ICE Candidate: None");
             }
-            Box::pin(async {})
-        }))
-        .await;
+        }
+        if ice_candidate_sender.send(i).is_err() {
+            log::warn!("Receiver dropped while sending ice candidate");
+        }
+        Box::pin(async {})
+    }));
 
 
     Ok((

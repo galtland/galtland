@@ -15,44 +15,58 @@ pub struct Db {
 
 impl Db {
     pub async fn get() -> anyhow::Result<Self> {
-        let pool = {
-            //FIXME: create DB in HOME
-            let uri = env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:galt.db".to_string());
-            if !sqlx::any::Any::database_exists(&uri).await? {
-                sqlx::any::Any::create_database(&uri).await?;
-            }
-            let pool = SqlitePool::connect(&uri).await?;
-            MIGRATOR.run(&pool).await?;
-            pool
-        };
+        //FIXME: create DB in HOME
+        let uri = env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:galt.db".to_string());
+        Self::connect(&uri).await
+    }
+
+    pub async fn connect(uri: &str) -> anyhow::Result<Self> {
+        if !Sqlite::database_exists(uri).await? {
+            Sqlite::create_database(uri).await?;
+        }
+        let pool = SqlitePool::connect(uri).await?;
+        MIGRATOR.run(&pool).await?;
         Ok(Self { pool })
     }
 
     pub async fn get_or_create_org_keypair(&mut self) -> anyhow::Result<Keypair> {
         let mut c = self.pool.acquire().await?;
-        let r = sqlx::query!(
-            r#"
-                select keypair from keypairs
-                where name = 'org'
-            "#
-        )
-        .fetch_optional(&mut c)
-        .await?;
+        let r: Option<Vec<u8>> =
+            sqlx::query_scalar("select keypair from keypairs where name = 'org'")
+                .fetch_optional(&mut *c)
+                .await?;
         let k = match r {
-            Some(r) => identity::Keypair::from_protobuf_encoding(&r.keypair)?,
+            Some(keypair) => identity::Keypair::from_protobuf_encoding(&keypair)?,
             None => {
                 let k = identity::Keypair::generate_ed25519();
                 let blob = k.to_protobuf_encoding()?;
-                sqlx::query!(
-                    r#"insert into keypairs (keypair, name) values (?, 'org')"#,
-                    blob
-                )
-                .execute(&mut c)
-                .await?;
+                sqlx::query("insert into keypairs (keypair, name) values (?, 'org')")
+                    .bind(blob)
+                    .execute(&mut *c)
+                    .await?;
                 k
             }
         };
 
         Ok(k)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn org_keypair_persists() -> anyhow::Result<()> {
+        let rt = galtcore::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let mut db = Db::connect("sqlite::memory:").await?;
+            let first = db.get_or_create_org_keypair().await?;
+            let second = db.get_or_create_org_keypair().await?;
+            assert_eq!(first.public(), second.public());
+            Ok(())
+        })
     }
 }

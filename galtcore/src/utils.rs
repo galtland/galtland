@@ -83,11 +83,68 @@ pub async fn read_to_string<T: futures::AsyncRead + Unpin + Send>(
     max_size: usize,
     context: &str,
 ) -> Result<String, std::io::Error> {
-    let s = libp2p::core::upgrade::read_length_prefixed(io, max_size).await?;
+    let s = read_length_prefixed(io, max_size).await?;
     String::from_utf8(s).map_err(|e| crate::utils::utf8_error(e, context))
 }
 
-async fn write_length_prefixed(
+pub async fn read_varint(
+    socket: &mut (impl libp2p::futures::AsyncRead + Unpin),
+) -> Result<usize, io::Error> {
+    use libp2p::futures::AsyncReadExt;
+
+    let mut buffer = unsigned_varint::encode::usize_buffer();
+    let mut buffer_len = 0;
+
+    loop {
+        match socket.read(&mut buffer[buffer_len..buffer_len + 1]).await? {
+            0 => {
+                if buffer_len == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading varint",
+                    ));
+                }
+            }
+            n => debug_assert_eq!(n, 1),
+        }
+
+        buffer_len += 1;
+
+        match unsigned_varint::decode::usize(&buffer[..buffer_len]) {
+            Ok((len, _)) => return Ok(len),
+            Err(unsigned_varint::decode::Error::Insufficient) => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("varint decode error: {e}"),
+                ))
+            }
+        }
+    }
+}
+
+pub async fn read_length_prefixed(
+    socket: &mut (impl libp2p::futures::AsyncRead + Unpin),
+    max_size: usize,
+) -> Result<Vec<u8>, io::Error> {
+    use libp2p::futures::AsyncReadExt;
+
+    let len = read_varint(socket).await?;
+    if len > max_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Received data size ({len} bytes) exceeds maximum ({max_size} bytes)"),
+        ));
+    }
+
+    let mut buf = vec![0; len];
+    socket.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+pub async fn write_length_prefixed(
     socket: &mut (impl libp2p::futures::AsyncWrite + Unpin),
     data: impl AsRef<[u8]>,
 ) -> Result<usize, io::Error> {
@@ -167,8 +224,7 @@ pub fn canonical_address_for_peer_id(mut m: Multiaddr, p: &PeerId) -> anyhow::Re
         anyhow::bail!("Address is too short")
     }
 
-    Ok(m.with(last.unwrap())
-        .with(multiaddr::Protocol::P2p(*p.as_ref())))
+    Ok(m.with(last.unwrap()).with(multiaddr::Protocol::P2p(*p)))
 }
 
 
@@ -203,34 +259,32 @@ mod tests {
 
 
         assert_eq!(
-            base.clone().with(Protocol::P2p(*p1.as_ref())),
+            base.clone().with(Protocol::P2p(p1)),
             canonical_address_for_peer_id(base.clone(), &p1)?
         );
 
 
         assert_eq!(
-            base.clone().with(Protocol::P2p(*p2.as_ref())),
-            canonical_address_for_peer_id(base.clone().with(Protocol::P2p(*p1.as_ref())), &p2)?
+            base.clone().with(Protocol::P2p(p2)),
+            canonical_address_for_peer_id(base.clone().with(Protocol::P2p(p1)), &p2)?
         );
 
         assert_eq!(
-            base.clone().with(Protocol::P2p(*p3.as_ref())),
+            base.clone().with(Protocol::P2p(p3)),
             canonical_address_for_peer_id(
-                base.clone()
-                    .with(Protocol::P2p(*p1.as_ref()))
-                    .with(Protocol::P2p(*p2.as_ref())),
+                base.clone().with(Protocol::P2p(p1)).with(Protocol::P2p(p2)),
                 &p3
             )?
         );
 
         assert_eq!(
             base.clone()
-                .with(Protocol::P2p(*p1.as_ref()))
+                .with(Protocol::P2p(p1))
                 .with(Protocol::P2pCircuit)
-                .with(Protocol::P2p(*p2.as_ref())),
+                .with(Protocol::P2p(p2)),
             canonical_address_for_peer_id(
                 base.clone()
-                    .with(Protocol::P2p(*p1.as_ref()))
+                    .with(Protocol::P2p(p1))
                     .with(Protocol::P2pCircuit),
                 &p2
             )?
@@ -238,23 +292,52 @@ mod tests {
 
         assert_eq!(
             base.clone()
-                .with(Protocol::P2p(*p1.as_ref()))
+                .with(Protocol::P2p(p1))
                 .with(Protocol::P2pCircuit)
-                .with(Protocol::P2p(*p3.as_ref())),
+                .with(Protocol::P2p(p3)),
             canonical_address_for_peer_id(
-                base.with(Protocol::P2p(*p1.as_ref()))
+                base.with(Protocol::P2p(p1))
                     .with(Protocol::P2pCircuit)
-                    .with(Protocol::P2p(*p2.as_ref())),
+                    .with(Protocol::P2p(p2)),
                 &p3
             )?
         );
 
-        assert!(canonical_address_for_peer_id(
-            Multiaddr::empty().with(Protocol::P2p(*p1.as_ref())),
-            &p1
-        )
-        .is_err());
+        assert!(
+            canonical_address_for_peer_id(Multiaddr::empty().with(Protocol::P2p(p1)), &p1).is_err()
+        );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_varint_and_length_prefixed_roundtrip() -> anyhow::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let mut buf = Vec::new();
+            write_varint(&mut buf, 0).await?;
+            write_varint(&mut buf, 127).await?;
+            write_varint(&mut buf, 16_384).await?;
+            write_length_prefixed(&mut buf, b"galtland-wire-test").await?;
+
+            let mut cursor = futures::io::Cursor::new(buf);
+            assert_eq!(read_varint(&mut cursor).await?, 0);
+            assert_eq!(read_varint(&mut cursor).await?, 127);
+            assert_eq!(read_varint(&mut cursor).await?, 16_384);
+            assert_eq!(
+                read_length_prefixed(&mut cursor, 64).await?,
+                b"galtland-wire-test"
+            );
+
+            // Exceeding max_size must return InvalidData
+            let mut big = Vec::new();
+            write_length_prefixed(&mut big, b"0123456789").await?;
+            let mut cursor = futures::io::Cursor::new(big);
+            let err = read_length_prefixed(&mut cursor, 5).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            Ok(())
+        })
     }
 }

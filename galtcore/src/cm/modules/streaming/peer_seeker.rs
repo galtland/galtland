@@ -480,7 +480,10 @@ impl PeerSeeker {
                         instant::Instant::now() + Self::BLACKLIST_DURATION_ON_RECOVERABLE_ERROR,
                     )
                 }
-                Err(libp2p::request_response::OutboundFailure::Timeout) => {
+                Err(
+                    libp2p::request_response::OutboundFailure::Timeout
+                    | libp2p::request_response::OutboundFailure::Io(_),
+                ) => {
                     log::warn!(
                         "Got OutboundFailure::Timeout for peer {peer}, temporarily blacklisting..."
                     );
