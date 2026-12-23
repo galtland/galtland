@@ -47,10 +47,10 @@ async fn get_next_read(context: PacketReadContext) -> RemoteTrackReadResult {
     let mut b = vec![0u8; 4096];
     let now = instant::Instant::now();
     let result = match context.remote_track.read(&mut b).await {
-        Ok((packet_size, _attributes)) => {
-            b.truncate(packet_size);
-            Ok((context, b))
-        }
+        Ok((packet, _attributes)) => match webrtc_util::Marshal::marshal(&packet) {
+            Ok(bytes) => Ok((context, bytes.to_vec())),
+            Err(e) => Err((context, e.into())),
+        },
         Err(e) => Err((context, e)),
     };
     let took = now.elapsed();
@@ -114,7 +114,7 @@ pub(super) async fn publish(
             stream_id,
             track_id,
         };
-        let capability = super::from_codec_capability(remote_track.codec().await.capability);
+        let capability = super::from_codec_capability(remote_track.codec().capability);
         tracks.insert(
             stream_track.clone(),
             (capability.clone(), Arc::clone(remote_track)),

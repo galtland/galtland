@@ -5,6 +5,7 @@ use std::rc::Rc;
 use anyhow::Context;
 use galtcore::bincode;
 use galtcore::protocols::delegated_streaming::{WebRtcStream, WebRtcTrack};
+use galtcore::protocols::webrtc_signaling::IceCandidateWire;
 use galtcore::tokio::sync::mpsc;
 use js_sys::{Array, Object, Reflect};
 use log::info;
@@ -26,7 +27,7 @@ pub(super) fn webrtc_initialize(
     connection_status_update_sender: mpsc::UnboundedSender<ConnectionStatusUpdate>,
 ) -> (
     Rc<RtcPeerConnection>,
-    mpsc::UnboundedReceiver<Option<MyRTCIceCandidateInit>>,
+    mpsc::UnboundedReceiver<Option<IceCandidateWire>>,
     mpsc::UnboundedReceiver<()>,
     mpsc::UnboundedReceiver<RtcTrackEvent>,
 ) {
@@ -107,8 +108,8 @@ pub(super) fn webrtc_initialize(
             {
                 let callback: Closure<dyn FnMut(&RtcPeerConnectionIceEvent)> =
                     Closure::wrap(Box::new(move |e: &RtcPeerConnectionIceEvent| {
-                        let candidate: Option<MyRTCIceCandidateInit> =
-                            e.candidate().as_ref().map(Into::into);
+                        let candidate: Option<IceCandidateWire> =
+                            e.candidate().map(ice_candidate_to_wire);
                         log::info!("callback: on ice candidate {candidate:?}");
                         ice_candidates_sender.send(candidate);
                     }));
@@ -170,30 +171,12 @@ pub(super) fn webrtc_initialize(
     )
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct MyRtcPeerConnectionIceEvent {
-    pub candidate: Option<MyRTCIceCandidateInit>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct MyRTCIceCandidateInit {
-    pub candidate: String,
-    pub sdp_mid: String,
-    pub sdp_mline_index: u16,
-    pub username_fragment: String,
-}
-
-impl TryFrom<&MyRTCIceCandidateInit> for RtcIceCandidate {
-    type Error = anyhow::Error;
-
-    fn try_from(i: &MyRTCIceCandidateInit) -> Result<Self, Self::Error> {
-        let mut candidate = RtcIceCandidateInit::new(&i.candidate);
-        candidate.sdp_mid(Some(&i.sdp_mid));
-        candidate.sdp_m_line_index(Some(i.sdp_mline_index));
-        RtcIceCandidate::new(&candidate).map_err(|e| {
-            anyhow::anyhow!("Error building ice candidate from ice candidate init: {e:?}")
-        })
-    }
+fn ice_candidate_from_wire(i: &IceCandidateWire) -> anyhow::Result<RtcIceCandidate> {
+    let candidate = RtcIceCandidateInit::new(&i.candidate);
+    candidate.set_sdp_mid(Some(&i.sdp_mid));
+    candidate.set_sdp_m_line_index(Some(i.sdp_mline_index));
+    RtcIceCandidate::new(&candidate)
+        .map_err(|e| anyhow::anyhow!("Error building ice candidate from ice candidate init: {e:?}"))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -216,20 +199,21 @@ pub struct MySessionDescription {
     sdp: String,
 }
 
-impl From<&RtcIceCandidate> for MyRTCIceCandidateInit {
-    fn from(c: &RtcIceCandidate) -> Self {
-        MyRTCIceCandidateInit {
-            candidate: c.candidate(),
-            sdp_mid: c.sdp_mid().unwrap_or_default(),
-            sdp_mline_index: c.sdp_m_line_index().unwrap_or_default(),
-            username_fragment: "".to_string(),
-        }
+fn ice_candidate_to_wire(c: RtcIceCandidate) -> IceCandidateWire {
+    IceCandidateWire {
+        candidate: c.candidate(),
+        sdp_mid: c.sdp_mid().unwrap_or_default(),
+        sdp_mline_index: c.sdp_m_line_index().unwrap_or_default(),
+        username_fragment: String::new(),
     }
 }
+
 impl From<&MySessionDescription> for RtcSessionDescriptionInit {
     fn from(description: &MySessionDescription) -> Self {
         let t = match description.sdp_type {
-            RTCSdpType::Unspecified => RtcSdpType::__Nonexhaustive,
+            RTCSdpType::Unspecified => {
+                panic!("RTCSdpType::Unspecified cannot be converted to RtcSdpType")
+            }
             RTCSdpType::Offer => RtcSdpType::Offer,
             RTCSdpType::Pranswer => RtcSdpType::Pranswer,
             RTCSdpType::Answer => RtcSdpType::Answer,
@@ -244,11 +228,11 @@ impl From<&MySessionDescription> for RtcSessionDescriptionInit {
 impl From<&RtcSessionDescription> for MySessionDescription {
     fn from(description: &RtcSessionDescription) -> Self {
         let sdp_type = match description.type_() {
-            RtcSdpType::__Nonexhaustive => RTCSdpType::Unspecified,
             RtcSdpType::Offer => RTCSdpType::Offer,
             RtcSdpType::Pranswer => RTCSdpType::Pranswer,
             RtcSdpType::Answer => RTCSdpType::Answer,
             RtcSdpType::Rollback => RTCSdpType::Rollback,
+            _ => RTCSdpType::Unspecified,
         };
         MySessionDescription {
             sdp: description.sdp(),
@@ -256,7 +240,6 @@ impl From<&RtcSessionDescription> for MySessionDescription {
         }
     }
 }
-
 
 pub(super) async fn create_offer(
     connection: &RtcPeerConnection,
@@ -271,7 +254,11 @@ pub(super) async fn create_offer(
     let p = connection.create_offer_with_rtc_offer_options(&options);
     let offer = match JsFuture::from(p).await {
         Ok(v) => {
-            let description: MySessionDescription = v.into_serde()?;
+            let json = js_sys::JSON::stringify(&v)
+                .map_err(|e| anyhow::anyhow!("stringify offer error: {e:?}"))?
+                .as_string()
+                .ok_or_else(|| anyhow::anyhow!("stringify offer returned non-string"))?;
+            let description: MySessionDescription = serde_json::from_str(&json)?;
             description
         }
         Err(e) => {
@@ -291,7 +278,6 @@ pub(super) async fn create_offer(
     offer
 }
 
-
 pub(super) async fn receive_answer(
     connection: &RtcPeerConnection,
     description: &MySessionDescription,
@@ -303,15 +289,14 @@ pub(super) async fn receive_answer(
     Ok(())
 }
 
-
 pub(super) async fn add_ice_candidate(
     connection: &RtcPeerConnection,
-    ice_candidate: Option<MyRTCIceCandidateInit>,
+    ice_candidate: Option<IceCandidateWire>,
 ) -> anyhow::Result<()> {
-    let ice_candidate: Option<RtcIceCandidate> = match ice_candidate {
-        Some(i) => Some((&i).try_into()?),
-        None => None,
-    };
+    let ice_candidate = ice_candidate
+        .as_ref()
+        .map(ice_candidate_from_wire)
+        .transpose()?;
     let p = connection.add_ice_candidate_with_opt_rtc_ice_candidate(ice_candidate.as_ref());
     JsFuture::from(p)
         .await
@@ -334,7 +319,6 @@ pub(super) async fn get_display_media() -> anyhow::Result<MediaStream> {
         .into();
     Ok(display_media)
 }
-
 
 pub(super) async fn share_screen(
     display_media: &MediaStream,

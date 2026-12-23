@@ -12,16 +12,14 @@ use galtcore::cm::SharedGlobalState;
 use galtcore::configuration::Configuration;
 use galtcore::daemons::gossip_listener::GossipListenerClient;
 use galtcore::libp2p::futures::StreamExt;
-use galtcore::libp2p::identity::{self, ed25519};
 use galtcore::libp2p::multiaddr::Protocol;
-use galtcore::libp2p::{self, Multiaddr, PeerId};
+use galtcore::libp2p::{self, identity, Multiaddr, PeerId};
 use galtcore::protocols::media_streaming::StreamingKey;
 use galtcore::tokio::sync::{broadcast, mpsc};
 use galtcore::{daemons, networkbackendclient, protocols, tokio, utils};
 use log::{info, warn};
 use rand::Rng;
 use service::sm;
-use tonic::transport::Uri;
 
 pub mod service;
 
@@ -50,10 +48,9 @@ async fn start_command(
         Some(seed) => {
             let mut bytes: [u8; 32] = [0u8; 32];
             bytes[0] = seed;
-            let secret_key = ed25519::SecretKey::from_bytes(&mut bytes).context(
+            identity::Keypair::ed25519_from_bytes(&mut bytes).context(
                 "this returns `Err` only if the length is wrong; the length is correct; qed",
-            )?;
-            identity::Keypair::Ed25519(secret_key.into())
+            )?
         }
         None => db.get_or_create_org_keypair().await?,
     };
@@ -61,10 +58,9 @@ async fn start_command(
         Some(seed) => {
             let mut bytes: [u8; 32] = [0u8; 32];
             bytes[0] = seed;
-            let secret_key = ed25519::SecretKey::from_bytes(&mut bytes).context(
+            identity::Keypair::ed25519_from_bytes(&mut bytes).context(
                 "this returns `Err` only if the length is wrong; the length is correct; qed",
-            )?;
-            identity::Keypair::Ed25519(secret_key.into())
+            )?
         }
         None => identity::Keypair::generate_ed25519(),
     };
@@ -237,11 +233,7 @@ async fn get_service_client(
     api_listen_address: Option<std::net::SocketAddr>,
 ) -> anyhow::Result<service::sm::service_client::ServiceClient<tonic::transport::Channel>> {
     let dst = api_listen_address.unwrap_or(DEFAULT_API_ADDRESS.parse()?);
-    let dst = Uri::builder()
-        .scheme("http")
-        .authority(dst.to_string())
-        .path_and_query("")
-        .build()?;
+    let dst = format!("http://{dst}");
     service::sm::service_client::ServiceClient::connect(dst)
         .await
         .context("connecting to ")

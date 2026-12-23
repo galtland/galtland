@@ -7,8 +7,8 @@ license = "AGPL-3.0-only"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-galtcore = { path="../galtcore" }
+galtcore = { path = "../galtcore" }
 
-sqlx = { version = "0.5", features = [ "runtime-tokio-rustls", "sqlite" , "macros", "chrono", "offline", "any"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite-unbundled", "migrate", "chrono"] }
 
-anyhow = {version="1.0.52", features=["backtrace"]}
+anyhow = { version = "1.0", features = ["backtrace"] }

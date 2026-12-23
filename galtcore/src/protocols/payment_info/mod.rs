@@ -3,15 +3,13 @@
 pub mod handlers;
 pub mod models;
 
-use async_trait::async_trait;
 use futures::{io, AsyncRead, AsyncWrite};
-use libp2p::core::upgrade::{read_length_prefixed, read_varint};
-use libp2p::core::ProtocolName;
-use libp2p::request_response::RequestResponseCodec;
+use libp2p::request_response::Codec;
 use serde::{Deserialize, Serialize};
 
 use self::models::PaymentInfo;
 use crate::utils;
+use crate::utils::{read_length_prefixed, read_varint};
 
 #[derive(Debug, Clone)]
 pub struct PaymentInfoProtocol();
@@ -26,16 +24,15 @@ pub struct PaymentInfoResponse {
 
 pub type PaymentInfoResponseResult = Result<PaymentInfoResponse, String>;
 
-impl ProtocolName for PaymentInfoProtocol {
-    fn protocol_name(&self) -> &[u8] {
-        "/payment-info/1".as_bytes()
+impl AsRef<str> for PaymentInfoProtocol {
+    fn as_ref(&self) -> &str {
+        "/payment-info/1"
     }
 }
 
 const MAX_SIZE: usize = 1_000_000;
 
-#[async_trait]
-impl RequestResponseCodec for PaymentInfoCodec {
+impl Codec for PaymentInfoCodec {
     type Protocol = PaymentInfoProtocol;
     type Request = PaymentInfoRequest;
     type Response = PaymentInfoResponseResult;

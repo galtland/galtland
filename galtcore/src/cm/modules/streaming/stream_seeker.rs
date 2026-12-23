@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use libp2p::kad::record::Key;
+use libp2p::kad::RecordKey as Key;
 use libp2p::request_response::OutboundFailure;
 use rayon::prelude::*;
 use tokio::sync::oneshot;
@@ -265,7 +265,8 @@ async fn _stream_seeker_daemon(
                     Err(
                         e @ (OutboundFailure::ConnectionClosed
                         | OutboundFailure::DialFailure
-                        | OutboundFailure::Timeout),
+                        | OutboundFailure::Timeout
+                        | OutboundFailure::Io(_)),
                     ),
                 ) => {
                     log::info!("Received {e:?} from {peer}");

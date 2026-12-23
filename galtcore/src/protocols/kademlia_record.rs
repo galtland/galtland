@@ -2,9 +2,8 @@
 
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
-use libp2p::core::PublicKey;
-use libp2p::kad::record::Key;
-use libp2p::kad::Record;
+use libp2p::identity::PublicKey;
+use libp2p::kad::{Record, RecordKey as Key};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +49,7 @@ pub struct StreamingRecord {
 
 impl StreamingRecord {
     pub fn new(
-        keypair: &libp2p::core::identity::Keypair,
+        keypair: &libp2p::identity::Keypair,
         streaming_key: &StreamingKey,
         updated_at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Self> {
@@ -116,7 +115,7 @@ impl KademliaRecord {
             }) => {
                 let value = bincode::serialize(&SerializableKademliaRecord::StreamingRecord {
                     key: key.to_vec(),
-                    public_key: public_key.to_protobuf_encoding(),
+                    public_key: public_key.encode_protobuf(),
                     video_key: streaming_key.video_key,
                     channel_key: streaming_key.channel_key.to_bytes(),
                     updated_at_timestamp_seconds: updated_at.timestamp(),
@@ -177,7 +176,7 @@ impl TryFrom<&Record> for KademliaRecord {
                 if key.len() != STREAM_KEY_SIZE {
                     anyhow::bail!("Key length is {} instead of {}", key.len(), STREAM_KEY_SIZE);
                 }
-                let public_key = libp2p::core::PublicKey::from_protobuf_encoding(&public_key)?;
+                let public_key = libp2p::identity::PublicKey::try_decode_protobuf(&public_key)?;
                 let peer_id = public_key.to_peer_id();
 
                 let stream_key = match stream_key.try_into() {

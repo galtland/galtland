@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 [workspace]
+resolver = "2"
 members = [
     "galtcli",
     "galtdesktop",
@@ -9,9 +10,6 @@ members = [
     "appcommon",
     "nativecommon"
 ]
-
-[patch.crates-io]
-dtls = { package = "webrtc-dtls", git = "https://github.com/webrtc-rs/dtls" }
 
 [profile.release]
 # Tell `rustc` to optimize for small code size.

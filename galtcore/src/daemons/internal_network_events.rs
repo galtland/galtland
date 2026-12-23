@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use libp2p::floodsub::FloodsubMessage;
-use libp2p::identify::IdentifyInfo;
+use libp2p::identify::Info as IdentifyInfo;
 // use libp2p::gossipsub::GossipsubMessage;
 use libp2p::request_response::ResponseChannel;
 use libp2p::{Multiaddr, PeerId};

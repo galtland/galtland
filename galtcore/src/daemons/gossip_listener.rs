@@ -5,7 +5,7 @@ use std::time::Duration;
 
 // use libp2p::gossipsub::GossipsubMessage;
 use libp2p::floodsub::FloodsubMessage;
-use libp2p::kad::record::Key;
+use libp2p::kad::RecordKey as Key;
 
 use crate::networkbackendclient::NetworkBackendClient;
 use crate::protocols::kademlia_record::{KademliaRecord, StreamingRecord};
@@ -26,7 +26,7 @@ pub enum GossipedStreamingRecord {
 #[derive(Default)]
 struct State {
     recent_messages: VecDeque<SubMessage>,
-    found_streaming_records: HashMap<libp2p::kad::record::Key, GossipedStreamingRecord>,
+    found_streaming_records: HashMap<libp2p::kad::RecordKey, GossipedStreamingRecord>,
 }
 
 #[derive(Clone)]

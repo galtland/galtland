@@ -2,15 +2,10 @@
 
 
 use anyhow::Context;
-use async_trait::async_trait;
 use itertools::Itertools;
-use libp2p::core::upgrade::{read_length_prefixed, read_varint};
-use libp2p::core::ProtocolName;
 use libp2p::futures::{io, AsyncRead, AsyncWrite, AsyncWriteExt};
 use libp2p::identity::Keypair;
-use libp2p::request_response::{
-    RequestResponseCodec, RequestResponseEvent, RequestResponseMessage,
-};
+use libp2p::request_response::{Codec, Event, Message};
 use libp2p::{PeerId, Swarm};
 use log::warn;
 use serde::{Deserialize, Serialize};
@@ -19,6 +14,7 @@ use super::kademlia_record::StreamingRecord;
 use super::{ComposedBehaviour, InternalNetworkEvent};
 use crate::daemons::internal_network_events::BroadcastableNetworkEvent;
 use crate::utils;
+use crate::utils::{read_length_prefixed, read_varint};
 
 #[derive(Debug, Clone)]
 pub struct StreamingProtocol();
@@ -327,9 +323,9 @@ pub struct WrappedStreamingResponseResult {
 
 pub type StreamingResponseResult = Result<StreamingResponse, String>;
 
-impl ProtocolName for StreamingProtocol {
-    fn protocol_name(&self) -> &[u8] {
-        "/media-streaming/1".as_bytes()
+impl AsRef<str> for StreamingProtocol {
+    fn as_ref(&self) -> &str {
+        "/media-streaming/1"
     }
 }
 const MAX_SIZE: usize = 10_000_000;
@@ -378,8 +374,7 @@ pub(crate) async fn serialize_streaming_key<T: AsyncWrite + Unpin + Send>(
     Ok(n)
 }
 
-#[async_trait]
-impl RequestResponseCodec for StreamingCodec {
+impl Codec for StreamingCodec {
     type Protocol = StreamingProtocol;
     type Request = StreamingRequest;
     type Response = WrappedStreamingResponseResult;
@@ -645,22 +640,17 @@ impl RequestResponseCodec for StreamingCodec {
 }
 
 pub(crate) fn handle_event(
-    event: RequestResponseEvent<StreamingRequest, WrappedStreamingResponseResult>,
+    event: Event<StreamingRequest, WrappedStreamingResponseResult>,
     swarm: &mut Swarm<ComposedBehaviour>,
 ) {
     match event {
-        RequestResponseEvent::Message { peer, message } => match message {
-            RequestResponseMessage::Request {
+        Event::Message { peer, message, .. } => match message {
+            Message::Request {
                 request_id,
                 request,
                 channel,
             } => {
-                log::debug!(
-                    "RequestResponseMessage::Request {} {} {:?}",
-                    request_id,
-                    peer,
-                    request
-                );
+                log::debug!("Message::Request {} {} {:?}", request_id, peer, request);
                 if swarm
                     .behaviour_mut()
                     .event_sender
@@ -674,11 +664,11 @@ pub(crate) fn handle_event(
                     log::warn!("Event sender dropped while sending inbound streaming data request")
                 };
             }
-            RequestResponseMessage::Response {
+            Message::Response {
                 request_id,
                 response,
             } => {
-                log::debug!("RequestResponseMessage::Response {} {}", request_id, peer);
+                log::debug!("Message::Response {} {}", request_id, peer);
                 if swarm
                     .behaviour_mut()
                     .state
@@ -692,15 +682,13 @@ pub(crate) fn handle_event(
                 }
             }
         },
-        RequestResponseEvent::OutboundFailure {
+        Event::OutboundFailure {
             peer,
             request_id,
             error,
+            ..
         } => {
-            warn!(
-                "RequestResponseEvent::OutboundFailure {} {}: {}",
-                peer, request_id, error
-            );
+            warn!("Event::OutboundFailure {} {}: {}", peer, request_id, error);
             if let Err(e) = swarm
                 .behaviour_mut()
                 .state
@@ -712,19 +700,15 @@ pub(crate) fn handle_event(
                 log::warn!("Receiver dropped while trying to send: {e:?}")
             };
         }
-        RequestResponseEvent::InboundFailure {
+        Event::InboundFailure {
             peer,
             request_id,
             error,
-        } => warn!(
-            "RequestResponseEvent::InboundFailure {} {}: {}",
-            peer, request_id, error
-        ),
-        RequestResponseEvent::ResponseSent { peer, request_id } => log::debug!(
-            "RequestResponseEvent::ResponseSent {}: {}",
-            peer,
-            request_id
-        ),
+            ..
+        } => warn!("Event::InboundFailure {} {}: {}", peer, request_id, error),
+        Event::ResponseSent {
+            peer, request_id, ..
+        } => log::debug!("Event::ResponseSent {}: {}", peer, request_id),
     }
 }
 

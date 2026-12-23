@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-
-use galtcore::libp2p::identity::{self};
-use galtcore::libp2p::PeerId;
-
+use galtcore::libp2p::{identity, PeerId};
 
 pub(crate) fn our_transport(
     keypair: &identity::Keypair,
@@ -12,33 +9,27 @@ pub(crate) fn our_transport(
         PeerId,
         galtcore::libp2p::core::muxing::StreamMuxerBox,
     )>,
-    galtcore::libp2p::relay::v2::client::Client,
+    galtcore::libp2p::relay::client::Behaviour,
 )> {
-    use libp2p::{wasm_ext, Transport};
+    use libp2p::Transport;
 
-    let transport = wasm_ext::ExtTransport::new(wasm_ext::ffi::websocket_transport());
+    #[cfg(target_arch = "wasm32")]
+    let transport = libp2p::websocket_websys::Transport::default();
 
-    let noise_keys = galtcore::libp2p::noise::Keypair::<libp2p::noise::X25519Spec>::new()
-        .into_authentic(keypair)
-        .expect("Signing libp2p-noise static DH keypair failed.");
+    #[cfg(not(target_arch = "wasm32"))]
+    let transport = libp2p::core::transport::MemoryTransport::default();
 
-    // let mplex_config = {
-    //     let mut m = galtcore::libp2p::mplex::MplexConfig::default();
-    //     m.set_max_buffer_size(128);
-    //     m
-    // };
-
-    let yamux = galtcore::libp2p::yamux::YamuxConfig::default();
+    let yamux = galtcore::libp2p::yamux::Config::default();
 
     let (relay_transport, relay_client) =
-        galtcore::libp2p::relay::v2::client::Client::new_transport_and_behaviour(
-            keypair.public().to_peer_id(),
-        );
+        galtcore::libp2p::relay::client::new(keypair.public().to_peer_id());
+
+    let noise = galtcore::libp2p::noise::Config::new(keypair)
+        .expect("Signing libp2p-noise static DH keypair failed.");
 
     let transport = galtcore::libp2p::core::transport::OrTransport::new(relay_transport, transport)
         .upgrade(galtcore::libp2p::core::upgrade::Version::V1)
-        .authenticate(galtcore::libp2p::noise::NoiseConfig::xx(noise_keys).into_authenticated())
-        // .multiplex(mplex_config)
+        .authenticate(noise)
         .multiplex(yamux)
         .timeout(std::time::Duration::from_secs(20))
         .boxed();

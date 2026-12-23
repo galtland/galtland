@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use async_trait::async_trait;
-use libp2p::core::upgrade::{
-    read_length_prefixed, read_varint, write_length_prefixed, write_varint,
-};
-use libp2p::core::ProtocolName;
 use libp2p::futures::{io, AsyncRead, AsyncWrite};
-use libp2p::request_response::{
-    RequestResponseCodec, RequestResponseEvent, RequestResponseMessage,
-};
+use libp2p::request_response::{Codec, Event, Message};
 use libp2p::Swarm;
 use log::warn;
 
 use super::ComposedBehaviour;
 use crate::protocols::InternalNetworkEvent;
 use crate::utils;
+use crate::utils::{read_length_prefixed, read_varint, write_length_prefixed, write_varint};
 
 // Simple file exchange protocol
 #[derive(Debug, Clone)]
@@ -32,14 +26,13 @@ pub struct SimpleFileResponse {
     pub data: Vec<u8>,
 }
 
-impl ProtocolName for SimpleFileExchangeProtocol {
-    fn protocol_name(&self) -> &[u8] {
-        "/simple-file-exchange/1".as_bytes()
+impl AsRef<str> for SimpleFileExchangeProtocol {
+    fn as_ref(&self) -> &str {
+        "/simple-file-exchange/1"
     }
 }
 
-#[async_trait]
-impl RequestResponseCodec for SimpleFileExchangeCodec {
+impl Codec for SimpleFileExchangeCodec {
     type Protocol = SimpleFileExchangeProtocol;
     type Request = SimpleFileRequest;
     type Response = Result<SimpleFileResponse, String>;
@@ -123,25 +116,20 @@ impl RequestResponseCodec for SimpleFileExchangeCodec {
 }
 
 pub(crate) fn handle_event(
-    event: RequestResponseEvent<SimpleFileRequest, Result<SimpleFileResponse, String>>,
+    event: Event<SimpleFileRequest, Result<SimpleFileResponse, String>>,
     swarm: &mut Swarm<ComposedBehaviour>,
 ) {
     match event {
-        RequestResponseEvent::Message { peer, message } => match message {
-            RequestResponseMessage::Request {
+        Event::Message { peer, message, .. } => match message {
+            Message::Request {
                 request_id,
                 request,
                 channel,
             } => {
-                log::debug!(
-                    "RequestResponseMessage::Request {} {} {:?}",
-                    request_id,
-                    peer,
-                    request
-                );
+                log::debug!("Message::Request {} {} {:?}", request_id, peer, request);
 
                 let b = swarm.behaviour_mut();
-                let key = libp2p::kad::record::Key::new(&request.key);
+                let key = libp2p::kad::RecordKey::new(&request.key);
 
                 match b.state.published_files_mapping.get(&key).cloned() {
                     Some(filename) => {
@@ -163,11 +151,11 @@ pub(crate) fn handle_event(
                     ),
                 };
             }
-            RequestResponseMessage::Response {
+            Message::Response {
                 request_id,
                 response,
             } => {
-                log::debug!("RequestResponseMessage::Response {} {}", request_id, peer);
+                log::debug!("Message::Response {} {}", request_id, peer);
                 swarm
                     .behaviour_mut()
                     .state
@@ -178,15 +166,13 @@ pub(crate) fn handle_event(
                     .expect("Receiver not to be dropped")
             }
         },
-        RequestResponseEvent::OutboundFailure {
+        Event::OutboundFailure {
             peer,
             request_id,
             error,
+            ..
         } => {
-            warn!(
-                "RequestResponseEvent::OutboundFailure {} {}: {}",
-                peer, request_id, error
-            );
+            warn!("Event::OutboundFailure {} {}: {}", peer, request_id, error);
             swarm
                 .behaviour_mut()
                 .state
@@ -196,18 +182,14 @@ pub(crate) fn handle_event(
                 .send(Err(error))
                 .expect("Receiver not to be dropped");
         }
-        RequestResponseEvent::InboundFailure {
+        Event::InboundFailure {
             peer,
             request_id,
             error,
-        } => warn!(
-            "RequestResponseEvent::InboundFailure {} {}: {}",
-            peer, request_id, error
-        ),
-        RequestResponseEvent::ResponseSent { peer, request_id } => log::debug!(
-            "RequestResponseEvent::ResponseSent {}: {}",
-            peer,
-            request_id
-        ),
+            ..
+        } => warn!("Event::InboundFailure {} {}: {}", peer, request_id, error),
+        Event::ResponseSent {
+            peer, request_id, ..
+        } => log::debug!("Event::ResponseSent {}: {}", peer, request_id),
     }
 }

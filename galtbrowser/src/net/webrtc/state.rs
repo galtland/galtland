@@ -12,7 +12,7 @@ use galtcore::protocols::delegated_streaming::{
     self, DelegatedStreamingRequest, PlayStreamNewTrackInfo, WebRtcStream,
 };
 use galtcore::protocols::media_streaming::StreamingKey;
-use galtcore::protocols::webrtc_signaling::{self, SignalingRequestOrResponse};
+use galtcore::protocols::webrtc_signaling::{self, IceCandidateWire, SignalingRequestOrResponse};
 use galtcore::tokio::sync::{broadcast, mpsc, Mutex};
 use galtcore::utils::ArcMutex;
 use galtcore::{bincode, tokio};
@@ -20,7 +20,7 @@ use libp2p::{Multiaddr, PeerId};
 use rand::Rng;
 use web_sys::{MediaStream, MediaStreamTrack, RtcPeerConnection};
 
-use super::setup::{self, MyRTCIceCandidateInit};
+use super::setup;
 use crate::net::ConnectionStatusUpdate;
 
 
@@ -355,9 +355,8 @@ impl WebRtcState {
         for candidate in &event.request.ice_candidates {
             let my_ice_candidate = match candidate {
                 Some(candidate) => {
-                    let my_ice_candidate: MyRTCIceCandidateInit =
-                        bincode::deserialize(candidate)
-                            .context("deserializing ice candidate init")?;
+                    let my_ice_candidate: IceCandidateWire = bincode::deserialize(candidate)
+                        .context("deserializing ice candidate init")?;
                     Some(my_ice_candidate)
                 }
                 None => None,
@@ -377,7 +376,7 @@ impl WebRtcState {
         Ok(())
     }
 
-    fn serialize_ice_candidate(c: &MyRTCIceCandidateInit) -> anyhow::Result<Vec<u8>> {
+    fn serialize_ice_candidate(c: &IceCandidateWire) -> anyhow::Result<Vec<u8>> {
         bincode::serialize(c).context("serializing rtc ice candidate")
     }
 
