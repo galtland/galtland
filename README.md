@@ -12,6 +12,9 @@ payment yet. The media is a generated test signal.
 - `galtcore`: identifiers, signing, wire format and per-peer checks. No I/O, and it builds for
   `wasm32-unknown-unknown`.
 - `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
+- `galtsim`: runs real `galt` processes on a simulated network and judges what they measured. It needs unprivileged
+  user namespaces, not root.
+- [docs/swarm.md](docs/swarm.md): the protocol, what it protects against, what it does not, and measured results.
 
 ## Try it
 
@@ -36,8 +39,14 @@ Everything runs in the Nix dev shell:
 
 ```sh
 nix develop
-scripts/ci-local.sh   # formatting, clippy, tests and the wasm check
+scripts/ci-local.sh        # formatting, clippy, tests and the wasm check
+scripts/sim.sh links       # do the simulated links limit rate, delay and loss?
+scripts/sim.sh control     # 50 viewers on one publisher: must fail to get the full stream
+scripts/sim.sh small       # 2 viewers on one publisher: must get it in time
 ```
+
+A scenario takes about 80 seconds, prints a verdict and writes its measurements to `results/` as JSON. Run one at a
+time on a quiet machine: a run is invalid if the simulator itself fell behind.
 
 ## The 2022 code
 
