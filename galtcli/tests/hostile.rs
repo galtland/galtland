@@ -586,7 +586,12 @@ async fn frames_held_back_by_a_parent_are_not_passed_on() -> anyhow::Result<()> 
         group.read_exact(&mut header).await?;
         let published = u64::from_be_bytes(header[17..25].try_into()?);
         let age = now_us() - published;
-        assert!(age < FORWARD_AGE_US, "a frame {age} us old was passed on");
+        // The child's clock may be ahead of the publisher's, and this node's behind it.
+        let seen_by_child = age + 2 * CLOCK_SKEW_US;
+        assert!(
+            seen_by_child < MAX_AGE_US + CLOCK_SKEW_US,
+            "the child may bar the node for a frame {age} us old"
+        );
         Ok(())
     })
     .await
