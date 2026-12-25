@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
-use crate::frame::{FRAME_HEADER_LEN, Header, MAX_FRAMES_PER_GROUP, MAX_PAYLOAD, VerifiedHeader};
+use crate::frame::{
+    FRAME_HEADER_LEN, Header, MAX_FRAMES_PER_GROUP, MAX_PAYLOAD, Position, VerifiedHeader,
+};
 use crate::id::Track;
 
 /// How far any node's clock may be from the publisher's.
@@ -124,29 +126,52 @@ impl GroupWindow {
 /// frames; they must not be played twice.
 #[derive(Default)]
 pub struct Timeline {
-    next_frame: BTreeMap<u64, u32>,
+    groups: BTreeMap<u64, Progress>,
+}
+
+#[derive(Default)]
+struct Progress {
+    next_frame: u32,
+    ended: bool,
 }
 
 impl Timeline {
     /// Records a verified frame. Returns whether it is new.
-    pub fn insert(&mut self, group: u64, frame: u32) -> bool {
-        let newest = self.newest().map_or(group, |newest| newest.max(group));
+    pub fn insert(&mut self, position: Position) -> bool {
+        let Position {
+            group,
+            frame,
+            flags,
+            ..
+        } = position;
+        let newest = self
+            .groups
+            .last_key_value()
+            .map_or(group, |(newest, _)| group.max(*newest));
         if newest - group >= GROUP_WINDOW {
             return false;
         }
-        let next = self.next_frame.entry(group).or_default();
-        let new = frame >= *next;
-        if new {
-            *next = frame + 1;
+        let progress = self.groups.entry(group).or_default();
+        let is_new = frame >= progress.next_frame;
+        if is_new {
+            *progress = Progress {
+                next_frame: frame + 1,
+                ended: flags.ends_group(),
+            };
         }
-        self.next_frame
-            .retain(|group, _| newest - group < GROUP_WINDOW);
-        new
+        self.groups.retain(|group, _| newest - group < GROUP_WINDOW);
+        is_new
     }
 
-    /// The newest group with a verified frame.
-    pub fn newest(&self) -> Option<u64> {
-        self.next_frame.last_key_value().map(|(group, _)| *group)
+    /// The first group that is not complete, counting from the first one received. `None` before any frame.
+    pub fn first_incomplete(&self) -> Option<u64> {
+        let (first, _) = self.groups.first_key_value()?;
+        let complete = |group: &u64| {
+            self.groups
+                .get(group)
+                .is_some_and(|progress| progress.ended)
+        };
+        (*first..=u64::MAX).find(|group| !complete(group))
     }
 }
 
@@ -155,7 +180,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::frame::{Flags, Frame, Position};
+    use crate::frame::{Flags, Frame};
     use crate::id::{BroadcastId, ChannelKey};
 
     const NOW: u64 = 1_800_000_000_000_000;
@@ -361,14 +386,27 @@ mod tests {
     }
 
     #[test]
-    fn repeated_frames_play_once() {
+    fn repeated_frames_play_once_and_gaps_are_known() {
+        let at = |group, frame| Position {
+            group,
+            ..position(frame)
+        };
+        let last = |group, frame| Position {
+            flags: Flags::END_OF_GROUP,
+            ..at(group, frame)
+        };
         let mut timeline = Timeline::default();
-        assert!(timeline.insert(5, 0));
-        assert!(timeline.insert(5, 1));
-        assert!(!timeline.insert(5, 0));
-        assert!(timeline.insert(4, 0));
-        assert!(timeline.insert(5 + GROUP_WINDOW, 0));
-        assert!(!timeline.insert(5, 2));
-        assert_eq!(timeline.newest(), Some(5 + GROUP_WINDOW));
+        assert_eq!(timeline.first_incomplete(), None);
+        assert!(timeline.insert(at(5, 0)));
+        assert!(!timeline.insert(at(5, 0)));
+        assert_eq!(timeline.first_incomplete(), Some(5));
+        assert!(timeline.insert(last(5, 1)));
+        assert_eq!(timeline.first_incomplete(), Some(6));
+        assert!(timeline.insert(last(7, 0)));
+        assert_eq!(timeline.first_incomplete(), Some(6));
+        assert!(timeline.insert(last(6, 0)));
+        assert_eq!(timeline.first_incomplete(), Some(8));
+        assert!(timeline.insert(at(5 + GROUP_WINDOW, 0)));
+        assert!(!timeline.insert(at(5, 2)));
     }
 }

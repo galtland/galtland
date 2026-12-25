@@ -11,6 +11,24 @@ payment yet. The media is a generated test signal.
 
 - `galtcore`: identifiers, signing, wire format and per-peer checks. No I/O, and it builds for
   `wasm32-unknown-unknown`.
+- `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
+
+## Try it
+
+Publish a generated 4 Mbit/s test signal. The first line printed is a link:
+
+```sh
+nix develop
+cargo run --release --bin galt -- publish
+```
+
+Watch it from another terminal, or from another machine that can reach the publisher directly:
+
+```sh
+cargo run --release --bin galt -- watch 'galt:...'
+```
+
+The link contains the publisher's IP addresses, and a publisher sees the address of every viewer.
 
 ## Development
 
