@@ -509,16 +509,10 @@ async fn a_stalled_child_delays_nobody() -> anyhow::Result<()> {
             }
         }
         tokio::time::sleep(Duration::from_micros(FORWARD_AGE_US)).await;
-        let oldest = conn
-            .accept_uni()
-            .await?
-            .read_to_end(4 * MAX_PAYLOAD as usize)
-            .await;
-        assert!(
-            matches!(oldest, Err(ReadToEndError::Read(ReadError::Reset(_)))),
-            "got {:?} bytes",
-            oldest.map(|all| all.len())
-        );
+        // Without reading it, which would let the parent go on.
+        let mut oldest = conn.accept_uni().await?;
+        let reset = timeout(Duration::from_secs(1), oldest.received_reset()).await;
+        assert_eq!(reset.context("the parent holds on")??, Some(CLOSE_DONE));
         push(GROUPS, 0, Flags::END_OF_BROADCAST);
         conn.close(CLOSE_DONE, b"");
         anyhow::Ok(())
@@ -601,8 +595,12 @@ async fn frames_are_played_in_order_and_not_after_a_hole() -> anyhow::Result<()>
         let _headless = send(&conn, &part(2, PART_FRAMES, Flags::END_OF_GROUP)).await?;
         tokio::time::sleep(Duration::from_millis(200)).await;
         cut.reset(CLOSE_DONE)?;
-        // The viewer says that it does not want the rest.
-        assert_eq!(useless.stopped().await?, Some(CLOSE_DONE));
+        // The viewer says at once that it does not want the rest.
+        let stopped = timeout(Duration::from_millis(300), useless.stopped()).await;
+        assert_eq!(
+            stopped.context("the viewer waits in vain")??,
+            Some(CLOSE_DONE)
+        );
         let last = encode(&frame(3, 0, Flags::END_OF_BROADCAST));
         send(&conn, &stream(0, 3, &[last])).await?.finish()?;
         anyhow::Ok(conn.closed().await)
@@ -667,6 +665,32 @@ async fn every_part_has_its_own_deadline() -> anyhow::Result<()> {
         cache.push(frame(1, 1, Flags::END_OF_GROUP));
         cache.push(frame(2, 0, Flags::END_OF_GROUP));
         assert_eq!(read_frames(conn.accept_uni().await?).await?, [0]);
+        Ok(())
+    })
+    .await
+}
+
+/// A child asks for a group whose first frame is too old by now, and whose last is not. The old one may get the node
+/// barred, and the others are of no use without it.
+#[tokio::test]
+async fn a_child_is_sent_nothing_that_is_too_old() -> anyhow::Result<()> {
+    with_child(async |cache, publisher| {
+        let child = endpoint().await?;
+        cache.push(frame_at(
+            now_us() - FORWARD_AGE_US + 200_000,
+            0,
+            0,
+            Flags::NONE,
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cache.push(frame(0, 1, Flags::END_OF_GROUP));
+        cache.push(frame(1, 0, Flags::END_OF_GROUP));
+        let mut request = Request::decode(&subscribe()).context("no request")?;
+        request.resume = Some((0, 0));
+        let (conn, _control, _) = ask(&child, &publisher, request.encode()).await?;
+        let mut header = [0; 13];
+        conn.accept_uni().await?.read_exact(&mut header).await?;
+        assert_eq!(header, encode_group_header(0, 1, 0));
         Ok(())
     })
     .await
