@@ -14,10 +14,11 @@ use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::host::HostProbe;
+use crate::limits::{Cgroups, Limited, Usage};
 use crate::measure::{DEADLINE_US, NodeLog};
-use crate::network::{Access, Link, Network, sent_bytes, silence};
+use crate::network::{Access, Link, Network, Traffic, silence, traffic};
 use crate::relay::Relay;
-use crate::report::{Observations, Relayed, Silenced, judge};
+use crate::report::{Observations, Relayed, Roamed, Silenced, judge};
 use crate::{Verdict, now_us};
 
 pub const FRAMES_PER_SECOND: u32 = 30;
@@ -31,6 +32,15 @@ const PUBLISHER: Link = Link {
 const VIEWER_UP_KBIT: u32 = 10_000;
 /// Enough to acknowledge what a leech receives, and nothing else.
 const LEECH_UP_KBIT: u32 = 1_000;
+/// A phone on a mobile network, which shares nothing.
+const PHONE: Link = Link {
+    up_kbit: 5_000,
+    down_kbit: 20_000,
+    delay_ms: 60,
+    loss_pct: 1.0,
+};
+const PHONE_CPU_PERCENT: u32 = 25;
+const PHONE_MEMORY_MB: u64 = 128;
 const JOIN_WITHIN: Duration = Duration::from_secs(10);
 const BEHAVIOURS: [&str; 5] = ["alter", "reorder", "replay", "forge", "stall"];
 
@@ -64,6 +74,10 @@ pub struct Scenario {
     silence: &'static [(u64, Silence)],
     /// What viewers are behind. If there is anything, the publisher is behind a home router, and there are two relays.
     routers: &'static [(Access, usize)],
+    /// Whether viewers behind carrier-grade NAT are phones.
+    phones: bool,
+    /// How many seconds after the measured window opens one of the phones changes to another network.
+    roams_at: Option<u64>,
     /// Whether the full-stream check must fail instead.
     pub is_control: bool,
 }
@@ -108,6 +122,8 @@ impl Scenario {
             hostile_top: false,
             silence: &[],
             routers: &[],
+            phones: false,
+            roams_at: None,
             is_control: false,
         }
     }
@@ -130,6 +146,22 @@ impl Scenario {
                 (Access::Public, 2),
             ],
             ..Self::base()
+        }
+    }
+
+    /// `nat` with phones in place of the four viewers behind carrier-grade NAT and two of those at home.
+    pub fn phone() -> Self {
+        Self {
+            silence: &[],
+            routers: &[
+                (Access::Home, 10),
+                (Access::Carrier, 6),
+                (Access::Symmetric, 2),
+                (Access::Public, 2),
+            ],
+            phones: true,
+            roams_at: Some(66),
+            ..Self::nat()
         }
     }
 
@@ -173,8 +205,13 @@ pub struct Node {
     can_turn: bool,
     pub hostile: Option<&'static str>,
     pub started_us: u64,
-    /// Bytes its interface sent within the measured window.
-    pub sent_bytes: u64,
+    pub is_phone: bool,
+    /// If its process is limited, how that went.
+    pub limited: Option<Limited>,
+    /// What its interface carried and its process used within the measured window.
+    pub traffic: Traffic,
+    pub usage: Usage,
+    cgroup: Option<PathBuf>,
     device: Device,
     /// Where its files go, without an extension.
     path: PathBuf,
@@ -201,7 +238,11 @@ impl Node {
             can_turn: false,
             hostile: None,
             started_us: 0,
-            sent_bytes: 0,
+            is_phone: false,
+            limited: None,
+            traffic: Traffic::default(),
+            usage: Usage::default(),
+            cgroup: None,
             device,
             path,
             stdout: Output::default(),
@@ -211,7 +252,17 @@ impl Node {
     }
 
     fn start(&mut self, program: &Path, args: &[&str]) -> anyhow::Result<()> {
-        let mut command = Command::new(program);
+        let mut command = match &self.cgroup {
+            None => Command::new(program),
+            Some(cgroup) => {
+                // It is limited before it begins.
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", r#"echo $$ > "$0" && exec "$@""#])
+                    .args([cgroup.join("cgroup.procs").as_path(), program]);
+                command
+            }
+        };
         command
             .args(args)
             .arg("--no-offload")
@@ -256,6 +307,35 @@ impl Node {
 
     fn has_frames(&self) -> bool {
         self.stdout.contains(b"\nframe,")
+    }
+
+    /// Begins to count what it uses.
+    fn start_counting(&mut self) -> anyhow::Result<()> {
+        self.traffic = traffic(&self.device)?;
+        self.usage = self.used()?;
+        Ok(())
+    }
+
+    fn stop_counting(&mut self) -> anyhow::Result<()> {
+        let (before, now) = (self.traffic, traffic(&self.device)?);
+        self.traffic = Traffic {
+            received: now.received - before.received,
+            sent: now.sent - before.sent,
+        };
+        let (before, now) = (self.usage, self.used()?);
+        self.usage = Usage {
+            cpu_ms: now.cpu_ms - before.cpu_ms,
+            wakeups: now.wakeups.saturating_sub(before.wakeups),
+            ..now
+        };
+        self.limited = self.cgroup.as_deref().map(Limited::read).transpose()?;
+        Ok(())
+    }
+
+    fn used(&self) -> anyhow::Result<Usage> {
+        let process = self.process.as_ref().and_then(Child::id);
+        let process = process.with_context(|| format!("{} has stopped", self.name))?;
+        Usage::read(process)
     }
 
     /// How often a relay connected it to another node.
@@ -357,9 +437,20 @@ pub async fn run(
     let mut publisher = Node::new(&network, "publisher".into(), PUBLISHER, access, dir).await?;
     let mut viewers = Vec::new();
     let links = viewer_links(scenario, &mut random);
+    let cgroups = scenario.phones.then(Cgroups::new).transpose();
+    let cgroups = cgroups.context("could not limit a process from outside")?;
     for (index, link) in links.into_iter().enumerate() {
         let access = routers.get(index).copied().unwrap_or(Access::Public);
-        viewers.push(Node::new(&network, format!("viewer{index:02}"), link, access, dir).await?);
+        let is_phone = scenario.phones && access == Access::Carrier;
+        let link = if is_phone { PHONE } else { link };
+        let name = format!("viewer{index:02}");
+        let mut viewer = Node::new(&network, name, link, access, dir).await?;
+        viewer.is_phone = is_phone;
+        if let Some(cgroups) = cgroups.as_ref().filter(|_| is_phone) {
+            let cgroup = cgroups.limited(&viewer.name, PHONE_CPU_PERCENT, PHONE_MEMORY_MB)?;
+            viewer.cgroup = Some(cgroup);
+        }
+        viewers.push(viewer);
     }
     let mut order: Vec<usize> = (0..scenario.viewers).collect();
     random.shuffle(&mut order);
@@ -404,7 +495,7 @@ pub async fn run(
     let hostile_program = std::env::current_exe()?.with_file_name("galtsim-hostile");
     for (viewer, join) in viewers.iter_mut().zip(joins) {
         sleep_until(start + join).await;
-        let serves = scenario.viewers_serve && viewer.link.up_kbit != LEECH_UP_KBIT;
+        let serves = scenario.viewers_serve && viewer.link.up_kbit == VIEWER_UP_KBIT;
         let claim = if serves { VIEWER_UP_KBIT } else { 0 }.to_string();
         let mut args = vec![link.as_str(), "--upload-kbit", &claim];
         if viewer.can_turn {
@@ -427,32 +518,47 @@ pub async fn run(
     .await;
 
     // Everyone who joined owes every frame from now on.
-    let mut upload = vec![(now_us(), sent_bytes(&publisher.device)?)];
+    let mut upload = vec![(now_us(), traffic(&publisher.device)?.sent)];
     for viewer in &mut viewers {
-        viewer.sent_bytes = sent_bytes(&viewer.device)?;
+        viewer.start_counting()?;
     }
     let relayed = || relays.iter().map(Relay::relayed_bytes).sum::<u64>();
-    let relayed_before = relayed();
-    let mut relayed_in_window = 0;
+    let mut relayed_so_far = vec![relayed()];
     let measuring = Instant::now();
     let mut silenced: Vec<Silenced> = Vec::new();
     let mut plans = scenario.silence.iter();
     let mut plan = plans.next();
-    let last_silence = scenario.silence.last().map_or(0, |(at, _)| at + RECOVERY_S);
-    for second in 1..=scenario.measure_s.max(last_silence) {
+    let mut roamed = None;
+    let troubles = scenario.silence.iter().map(|(at, _)| *at);
+    let last_trouble = troubles.chain(scenario.roams_at).max();
+    let last_trouble = last_trouble.map_or(0, |at| at + RECOVERY_S);
+    for second in 1..=scenario.measure_s.max(last_trouble) {
         sleep_until(measuring + Duration::from_secs(second)).await;
         if second <= scenario.measure_s {
-            upload.push((now_us(), sent_bytes(&publisher.device)?));
+            upload.push((now_us(), traffic(&publisher.device)?.sent));
         }
+        relayed_so_far.push(relayed());
         if second == scenario.measure_s {
-            relayed_in_window = relayed() - relayed_before;
             for viewer in &mut viewers {
-                viewer.sent_bytes = sent_bytes(&viewer.device)? - viewer.sent_bytes;
+                viewer.stop_counting()?;
             }
         }
         if let Some((_, which)) = plan.filter(|(at, _)| *at <= second) {
             silenced.push(silence_parents(&viewers, &silenced, *which, &mut random).await?);
             plan = plans.next();
+        }
+        if scenario.roams_at == Some(second) {
+            let phones = (0..viewers.len()).filter(|index| viewers[*index].is_phone);
+            let phones: Vec<usize> = phones.collect();
+            let index = phones[random.below(phones.len() as u64) as usize];
+            let phone = &viewers[index];
+            roamed = Some(Roamed {
+                at_us: now_us(),
+                index,
+            });
+            network
+                .move_behind(&phone.name, &phone.device, phone.link, phone.access)
+                .await?;
         }
         if scenario.hostile && second == TURN_AT {
             let top = scenario.hostile_top.then(|| publisher.log());
@@ -478,8 +584,13 @@ pub async fn run(
             viewers,
             upload,
             silenced,
+            roamed,
             relayed: (!relays.is_empty()).then_some(Relayed {
-                in_window_bytes: relayed_in_window,
+                peak_bytes_per_s: relayed_so_far
+                    .windows(2)
+                    .map(|pair| pair[1] - pair[0])
+                    .max()
+                    .unwrap_or(0),
                 total_bytes: relayed(),
                 introductions,
             }),

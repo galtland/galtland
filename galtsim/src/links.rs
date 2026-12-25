@@ -10,7 +10,7 @@ use tokio::net::UdpSocket;
 use tokio::time::{interval, sleep, timeout};
 
 use crate::measure::quantile;
-use crate::network::{Link, Network, PACKET_OVERHEAD, sent_bytes};
+use crate::network::{Link, Network, PACKET_OVERHEAD, traffic};
 use crate::{Verdict, now_us};
 
 #[derive(Debug, Serialize)]
@@ -141,7 +141,7 @@ async fn send(from: &Device, to: &Device, load: &Load) -> anyhow::Result<Receive
         packets_per_ms,
         duration,
     } = *load;
-    let counted_before = sent_bytes(from)?;
+    let counted_before = traffic(from)?.sent;
     let receiver = to
         .spawn(async |_| UdpSocket::bind(("0.0.0.0", 0)).await)?
         .await??;
@@ -196,6 +196,6 @@ async fn send(from: &Device, to: &Device, load: &Load) -> anyhow::Result<Receive
         packets: arrivals.len() as u64,
         kbit_per_s: bits as f64 / elapsed_us * 1000.0,
         median_delay_ms: quantile(&delays, 0.5).unwrap_or(u64::MAX) as f64 / 1000.0,
-        counted_bytes: sent_bytes(from)? - counted_before,
+        counted_bytes: traffic(from)?.sent - counted_before,
     })
 }

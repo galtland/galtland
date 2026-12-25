@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::limits::OWN_CGROUP;
 use crate::measure::quantile;
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,6 +94,8 @@ fn load() -> String {
 fn throttled_us() -> Option<u64> {
     let cgroup = fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = cgroup.trim().strip_prefix("0::")?;
+    // The quota is above.
+    let path = path.strip_suffix(OWN_CGROUP).unwrap_or(path);
     let stat = fs::read_to_string(format!("/sys/fs/cgroup{path}/cpu.stat")).ok()?;
     stat.lines()
         .find_map(|line| line.strip_prefix("throttled_usec "))?

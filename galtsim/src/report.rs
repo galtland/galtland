@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::Verdict;
 use crate::host::HostReport;
+use crate::limits::Limited;
 use crate::measure::{Delays, Delivery, Entry, NodeLog, delivery, longest_hole_us};
 use crate::network::{Access, Link};
 use crate::swarm::{FRAMES_PER_SECOND, Node, Scenario};
@@ -16,8 +17,15 @@ use crate::swarm::{FRAMES_PER_SECOND, Node, Scenario};
 const MAX_DELAY_P95_US: u64 = 2_000_000;
 const MAX_UPLOAD_OVER_PAYLOAD: f64 = 3.0;
 const MAX_GAP_US: u64 = 2_000_000;
-/// What two nodes send through a relay to find a direct path: 17 to 23 kB without loss, measured without any media.
-const INTRODUCTION_BYTES: u64 = 30_000;
+const MAX_ROAMING_GAP_US: u64 = 3_000_000;
+/// What a viewer that shares nothing may receive and send, compared with the payload.
+const MAX_RECEIVED: f64 = 1.15;
+const MAX_SENT: f64 = 0.05;
+/// What a viewer without children may use.
+const MAX_CPU_PERCENT: f64 = 5.0;
+const MAX_MEMORY_MB: f64 = 64.0;
+/// What relays may carry of the payload that all viewers got. Finding a direct path takes 15 to 75 kB.
+const MAX_RELAYED: f64 = 0.01;
 
 pub struct Observations {
     pub host: HostReport,
@@ -26,14 +34,23 @@ pub struct Observations {
     /// Bytes on the publisher's interface over time.
     pub upload: Vec<(u64, u64)>,
     pub silenced: Vec<Silenced>,
+    pub roamed: Option<Roamed>,
     /// If there are relays.
     pub relayed: Option<Relayed>,
+}
+
+/// A viewer, by index, that changed to another network.
+#[derive(Clone, Copy)]
+pub struct Roamed {
+    pub at_us: u64,
+    pub index: usize,
 }
 
 /// What the relays carried from node to node, by their own count.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Relayed {
-    pub in_window_bytes: u64,
+    /// In the busiest second since the measured window opened. A stream through a relay would show here.
+    pub peak_bytes_per_s: u64,
     /// From the start of the run to its end.
     pub total_bytes: u64,
     /// How often two nodes connected through a relay, by the nodes' count.
@@ -61,6 +78,8 @@ struct Report {
     /// How many judged viewers were how many hops from the publisher when the window opened.
     depth: BTreeMap<usize, usize>,
     silenced: Vec<SilencedReport>,
+    /// The longest time without a new frame, or longest run of frames that never came, of the one that changed networks.
+    roaming_gap_us: Option<u64>,
     attacks: Vec<AttackReport>,
     relayed: Option<Relayed>,
     viewers: Vec<ViewerReport>,
@@ -97,10 +116,19 @@ struct ViewerReport {
     /// From starting the program to its first verified frame.
     startup_us: Option<u64>,
     depth: Option<usize>,
-    /// From interface counters.
-    upload_kbit_per_s: f64,
+    is_phone: bool,
+    limited: Option<Limited>,
+    /// From interface counters, compared with the payload the publisher sent.
+    received_over_payload: f64,
+    sent_over_payload: f64,
+    /// Of one core.
+    cpu_percent: f64,
+    wakeups_per_s: f64,
+    peak_memory_mb: f64,
     /// Changes of parent within the window.
     moves: usize,
+    /// How many others had their stream from it within the window, at some time.
+    children: usize,
     #[serde(flatten)]
     delivery: Delivery,
     delay: Delays,
@@ -146,6 +174,7 @@ pub fn judge(
         viewers,
         upload,
         silenced,
+        roamed,
         relayed,
     } = observations;
     let window_us = match &upload[..] {
@@ -164,6 +193,10 @@ pub fn judge(
     let judged: Vec<usize> = (0..viewers.len())
         .filter(|index| viewers[*index].hostile.is_none() && !was_silenced(*index))
         .collect();
+    let publisher = publisher_report(publisher.link, published, upload, &window_us);
+    let window_s = (window_us.end - window_us.start) as f64 / 1e6;
+    let over_payload =
+        |bytes| kbit_per_s(bytes, window_us.end - window_us.start) / publisher.payload_kbit_per_s;
     let reports: Vec<ViewerReport> = viewers
         .iter()
         .zip(&logs)
@@ -181,7 +214,17 @@ pub fn judge(
                 was_silenced: was_silenced(index),
                 startup_us: first.map(|first| first.logged_us - viewer.started_us),
                 depth: depth(&logs, &publisher_log.peer, index, window_us.start),
-                upload_kbit_per_s: kbit_per_s(viewer.sent_bytes, window_us.end - window_us.start),
+                is_phone: viewer.is_phone,
+                limited: viewer.limited.clone(),
+                received_over_payload: over_payload(viewer.traffic.received),
+                sent_over_payload: over_payload(viewer.traffic.sent),
+                cpu_percent: viewer.usage.cpu_ms as f64 / 10.0 / window_s,
+                wakeups_per_s: viewer.usage.wakeups as f64 / window_s,
+                peak_memory_mb: viewer.usage.peak_memory_kb as f64 / 1024.0,
+                children: logs
+                    .iter()
+                    .filter(|child| child.had_parent(&log.peer, &window_us))
+                    .count(),
                 moves: moves.count(),
                 delay: Delays::of(&delivery.delays_us),
                 delivery,
@@ -193,7 +236,6 @@ pub fn judge(
         .collect();
     let of_judged = || judged.iter().map(|index| &reports[*index]);
 
-    let publisher = publisher_report(publisher.link, published, upload, &window_us);
     let delay = Delays::of(of_judged().flat_map(|viewer| &viewer.delivery.delays_us));
     let startup: Vec<Option<u64>> = of_judged().map(|viewer| viewer.startup_us).collect();
     let mut depths = BTreeMap::new();
@@ -206,6 +248,10 @@ pub fn judge(
         .iter()
         .map(|event| silenced_report(event, viewers, &logs, published))
         .collect();
+    let roaming_gap_us =
+        roamed.map(|roamed| gap_after(roamed.at_us, &logs[roamed.index], published));
+    let phones = || reports.iter().filter(|viewer| viewer.is_phone);
+    let has_phones = phones().next().is_some();
     let attacks = viewers.iter().zip(&reports);
     let attacks = attacks
         .filter_map(|(viewer, report)| attack_report(viewer, &report.peer, &reports).transpose())
@@ -268,9 +314,34 @@ pub fn judge(
             has_silence,
         ),
         check(
+            "gap of 3 s at most after changing networks",
+            roaming_gap_us.is_none_or(|gap| gap <= MAX_ROAMING_GAP_US),
+            roamed.is_some(),
+        ),
+        check(
+            "a viewer that shares nothing receives at most 1.15 times the payload and sends 5% of it",
+            phones().all(|phone| {
+                phone.received_over_payload <= MAX_RECEIVED && phone.sent_over_payload <= MAX_SENT
+            }),
+            has_phones,
+        ),
+        check(
+            "a viewer without children takes at most 5% of a core and 64 MB",
+            of_judged()
+                .filter(|viewer| viewer.children == 0)
+                .all(|viewer| {
+                    viewer.cpu_percent <= MAX_CPU_PERCENT && viewer.peak_memory_mb <= MAX_MEMORY_MB
+                }),
+            has_phones,
+        ),
+        check(
             "no media went through a relay",
             relayed.is_none_or(|relayed| {
-                relayed.total_bytes <= relayed.introductions as u64 * INTRODUCTION_BYTES
+                let stream = publisher.payload_kbit_per_s * 1000.0 / 8.0;
+                let frames = logs.iter().flat_map(|log| &log.frames);
+                let received: u64 = frames.map(|frame| frame.payload).sum();
+                (relayed.peak_bytes_per_s as f64) < stream
+                    && (relayed.total_bytes as f64) < received as f64 * MAX_RELAYED
             }),
             relayed.is_some(),
         ),
@@ -323,6 +394,7 @@ pub fn judge(
         startup: Delays::of(&startup),
         depth: depths,
         silenced,
+        roaming_gap_us,
         attacks,
         relayed: *relayed,
         viewers: reports,
@@ -344,6 +416,12 @@ pub fn judge(
             event.gap
         );
     }
+    if let Some(gap) = report.roaming_gap_us {
+        println!("changed networks: gap {gap} us");
+    }
+    if has_phones {
+        print_usage(&report.viewers);
+    }
     if let Some(relayed) = &report.relayed {
         println!("{relayed:?}");
     }
@@ -351,6 +429,31 @@ pub fn judge(
         println!("{attack:?}");
     }
     Ok((verdict, serde_json::to_value(report)?))
+}
+
+/// The worst of each figure, for phones and for others by their number of children.
+fn print_usage(viewers: &[ViewerReport]) {
+    let mut groups: BTreeMap<(bool, usize), Vec<&ViewerReport>> = BTreeMap::new();
+    for viewer in viewers {
+        let group = (!viewer.is_phone, viewer.children);
+        groups.entry(group).or_default().push(viewer);
+    }
+    for ((is_other, children), group) in groups {
+        let worst = |figure: fn(&ViewerReport) -> f64| {
+            let figures = group.iter().map(|viewer| figure(viewer));
+            figures.fold(0.0, f64::max)
+        };
+        println!(
+            "{} {} with {children} children: cpu {:.1}%, {:.0} wakeups/s, {:.1} MB, received {:.3}x, sent {:.3}x",
+            group.len(),
+            if is_other { "viewers" } else { "phones" },
+            worst(|viewer| viewer.cpu_percent),
+            worst(|viewer| viewer.wakeups_per_s),
+            worst(|viewer| viewer.peak_memory_mb),
+            worst(|viewer| viewer.received_over_payload),
+            worst(|viewer| viewer.sent_over_payload),
+        );
+    }
 }
 
 /// Hops from the publisher at `time_us`. `None` if the chain of parents does not lead there.
@@ -381,21 +484,7 @@ fn silenced_report(
     logs: &[NodeLog],
     published: &[Entry],
 ) -> SilencedReport {
-    /// Long enough to include recovery, and to see frames that arrive late.
-    const AFTER_US: u64 = 15_000_000;
-
-    let span = event.at_us..event.at_us + AFTER_US;
-    let gap = |index: &usize| {
-        let log = &logs[*index];
-        // The last frame before the silence starts the gap.
-        let last = log
-            .frames
-            .iter()
-            .rfind(|entry| entry.logged_us <= span.start);
-        let start = last.map_or(span.start, |last| last.logged_us);
-        log.longest_gap_us(&(start..span.end))
-            .max(longest_hole_us(published, &log.frames, &span))
-    };
+    let gap = |index: &usize| gap_after(event.at_us, &logs[*index], published);
     let mut gaps_us: Vec<u64> = event.below.iter().map(gap).collect();
     gaps_us.sort_unstable();
     SilencedReport {
@@ -408,6 +497,20 @@ fn silenced_report(
         gap: Delays::of(&gaps_us.iter().map(|gap| Some(*gap)).collect::<Vec<_>>()),
         gaps_us,
     }
+}
+
+/// The longest time without a new frame, or longest run of frames that never came, after something happened.
+fn gap_after(at_us: u64, log: &NodeLog, published: &[Entry]) -> u64 {
+    /// Long enough to include recovery, and to see frames that arrive late.
+    const AFTER_US: u64 = 15_000_000;
+
+    let span = at_us..at_us + AFTER_US;
+    // The last frame before it starts the gap.
+    let mut frames = log.frames.iter();
+    let last = frames.rfind(|entry| entry.logged_us <= at_us);
+    let start = last.map_or(at_us, |last| last.logged_us);
+    log.longest_gap_us(&(start..span.end))
+        .max(longest_hole_us(published, &log.frames, &span))
 }
 
 fn attack_report(

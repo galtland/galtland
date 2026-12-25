@@ -5,6 +5,7 @@
 //! Exit status: 0 if the scenario went as it must, 1 if not, 2 if the run is invalid and says nothing either way.
 
 mod host;
+mod limits;
 mod links;
 mod measure;
 mod network;
@@ -56,6 +57,8 @@ enum Name {
     Vanish,
     /// Which routers let two nodes connect directly. Then 20 viewers behind such routers, and one that goes silent.
     Nat,
+    /// The same viewers, six of them phones: limited, on mobile links, and sharing nothing. One changes networks.
+    Phone,
     /// 10 of the 50 viewers have no upload to give and join first.
     Leeches,
     /// 5 of the 50 viewers alter, reorder, replay, forge and withhold.
@@ -126,6 +129,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             (verdict, serde_json::json!({"pairs": pairs, "swarm": swarm}))
         }
+        Name::Phone => swarm::run(&Scenario::phone(), seed, &galt, &dir).await?,
         Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
         Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
         Name::HostileTop => swarm::run(&Scenario::hostile_top(), seed, &galt, &dir).await?,

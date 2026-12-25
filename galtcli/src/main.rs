@@ -122,7 +122,8 @@ impl Node {
     }
 }
 
-#[tokio::main]
+// The work fits easily, and waking threads for every packet costs more than it does.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,galtcli=info"));

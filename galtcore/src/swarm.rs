@@ -204,6 +204,8 @@ struct Up {
     insists: bool,
     /// Search stack: the nodes referred last are tried first.
     untried: Vec<Candidate>,
+    /// Whose connections closed within the last second, and when. The parent comes first.
+    lost: Vec<(Candidate, Millis)>,
     records: BTreeMap<PeerId, Record>,
     started: Option<Millis>,
     last_new: Millis,
@@ -234,7 +236,7 @@ struct Parent {
     /// New frames are due from this moment on.
     since: Millis,
     leaving: bool,
-    /// When it last brought a new frame.
+    /// When it last brought a new frame, or any frame while there is a former parent.
     brought: Option<Millis>,
     /// Since when it says that it has more than this node.
     withholds_since: Option<Millis>,
@@ -288,6 +290,7 @@ impl Swarm {
                 claims: false,
                 insists: false,
                 untried: Vec::new(),
+                lost: Vec::new(),
                 records: BTreeMap::new(),
                 started: None,
                 last_new: 0,
@@ -699,9 +702,11 @@ impl Swarm {
             up.last_new = now;
             up.complete_us = up.complete_us.max(new_us);
         }
+        // A new parent begins where this node was when it asked, so it has to catch up with the former one first.
+        let is_on_trial = up.former.is_some();
         if let Some(parent) = up.parent_at(session) {
             parent.link.heard = now;
-            if new_us.is_some() {
+            if new_us.is_some() || is_on_trial {
                 parent.brought = Some(now);
             }
         }
@@ -801,6 +806,7 @@ impl Swarm {
         let standby = up.standbys.iter().position(|s| s.session == session);
         let standby = standby.map(|index| up.standbys.remove(index));
         let asking = up.asking.take_if(|asking| asking.link.session == session);
+        let was_parent = parent.is_some();
         // Being told to move is no failure.
         let parent = parent.filter(|parent| !parent.leaving);
         let lost = parent
@@ -809,7 +815,36 @@ impl Swarm {
             .or(asking.map(|asking| asking.link));
         if let Some(lost) = lost {
             self.failed(lost.peer, now);
+            // Otherwise it never answered.
+            if !lost.path.is_empty() {
+                self.lost(lost, was_parent, now);
+            }
         }
+    }
+
+    /// If the parent and the standbys are gone at the same time, it is this node that has another network now. Its
+    /// parent still has a slot for it, and strangers may not.
+    fn lost(&mut self, peer: Peer, was_parent: bool, now: Millis) {
+        const TOGETHER: Millis = 1_000;
+
+        let Some(up) = &mut self.up else { return };
+        up.lost.retain(|(_, at)| now <= at + TOGETHER);
+        let index = if was_parent { 0 } else { up.lost.len() };
+        let peer = Candidate {
+            peer: peer.peer,
+            relay: peer.relay,
+            addrs: peer.addrs,
+        };
+        up.lost.insert(index, (peer, now));
+        if up.lost.len() < STANDBYS || up.parent.is_some() || !up.standbys.is_empty() {
+            return;
+        }
+        for (peer, _) in up.lost.drain(..).rev() {
+            up.records.remove(&peer.peer);
+            up.untried.retain(|known| known.peer != peer.peer);
+            up.untried.push(peer);
+        }
+        (up.has_news, up.claims, up.insists) = (false, false, false);
     }
 
     fn answer(

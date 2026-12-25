@@ -118,6 +118,25 @@ impl Network {
         self.lab.add_device(name).iface(IFACE, iface).build().await
     }
 
+    /// Moves a node to another network, behind a router of its own. The old address and all paths to it are gone at once.
+    pub async fn move_behind(
+        &self,
+        name: &str,
+        node: &Device,
+        link: Link,
+        access: Access,
+    ) -> anyhow::Result<()> {
+        let router = self.lab.add_router(&format!("{name}-next"));
+        let preset = access.router().context("a router is needed")?;
+        let router = router.preset(preset).ip_support(IpSupport::V4Only);
+        let router = router.build().await?.id();
+        let iface = node.iface(IFACE).context("the node has no interface")?;
+        iface.replug(router).await?;
+        let (up, down) = (link.condition(link.up_kbit), link.condition(link.down_kbit));
+        iface.set_condition(up, LinkDirection::Egress).await?;
+        iface.set_condition(down, LinkDirection::Ingress).await
+    }
+
     /// Adds a node with a public address.
     pub async fn add(&self, name: &str, link: Link) -> anyhow::Result<Device> {
         let node = self.connect(name, link, self.router).await?;
@@ -159,19 +178,29 @@ pub async fn silence(node: &Device) -> anyhow::Result<()> {
     iface.set_condition(nothing, LinkDirection::Both).await
 }
 
-/// Bytes the node's network interface has sent.
-pub fn sent_bytes(node: &Device) -> anyhow::Result<u64> {
+/// Bytes on a node's network interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub received: u64,
+    pub sent: u64,
+}
+
+pub fn traffic(node: &Device) -> anyhow::Result<Traffic> {
     node.run_sync(|| {
         let table = fs::read_to_string("/proc/thread-self/net/dev")?;
-        parse_sent_bytes(&table).context("the interface has no counters")
+        parse_traffic(&table).context("the interface has no counters")
     })
 }
 
-fn parse_sent_bytes(table: &str) -> Option<u64> {
+fn parse_traffic(table: &str) -> Option<Traffic> {
     let counters = table
         .lines()
         .find_map(|line| line.trim_start().strip_prefix(IFACE)?.strip_prefix(':'))?;
-    counters.split_whitespace().nth(8)?.parse().ok()
+    let counters: Vec<&str> = counters.split_whitespace().collect();
+    Some(Traffic {
+        received: counters.first()?.parse().ok()?,
+        sent: counters.get(8)?.parse().ok()?,
+    })
 }
 
 #[cfg(test)]
@@ -179,9 +208,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_the_transmit_column() {
+    fn reads_the_byte_columns() {
         let table = "Inter-|   Receive\n    lo: 1 2 3 4 5 6 7 8 9 10\n  eth0: 11 12 13 14 15 16 17 18 19 20 21\n";
-        assert_eq!(parse_sent_bytes(table), Some(19));
-        assert_eq!(parse_sent_bytes("lo: 1 2 3 4 5 6 7 8 9"), None);
+        let expected = Traffic {
+            received: 11,
+            sent: 19,
+        };
+        assert_eq!(parse_traffic(table), Some(expected));
+        assert_eq!(parse_traffic("lo: 1 2 3 4 5 6 7 8 9"), None);
     }
 }

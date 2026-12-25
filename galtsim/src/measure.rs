@@ -69,6 +69,12 @@ impl NodeLog {
         earlier.map(|(_, parent)| parent.as_str())
     }
 
+    /// Whether the node had this parent at any time within `span`.
+    pub fn had_parent(&self, peer: &str, span: &Range<u64>) -> bool {
+        let mut changes = self.parents.iter().filter(|(at, _)| span.contains(at));
+        self.parent_at(span.start) == Some(peer) || changes.any(|(_, parent)| parent == peer)
+    }
+
     /// The longest time within `span` without a new frame.
     pub fn longest_gap_us(&self, span: &Range<u64>) -> u64 {
         let arrivals = self.frames.iter().map(|entry| entry.logged_us);
