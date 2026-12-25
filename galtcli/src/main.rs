@@ -7,18 +7,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
+use data_encoding::HEXLOWER;
 use galtcli::cache::LiveCache;
-use galtcli::channel;
 use galtcli::log::Log;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
 use galtcli::node::{self, Config, MEDIA_TRACK, Observed};
-use galtcli::publish::{Signal, generate};
+use galtcli::publish::{Publisher, Signal, forward, generate};
 use galtcli::relays::Relays;
 use galtcli::summary::Summary;
+use galtcli::{channel, ingest};
+use galtcore::frame::Frame;
 use galtcore::id::{PeerId, Track};
 use galtcore::link::{Candidate, Link};
 use iroh::RelayUrl;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
@@ -33,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Publish a generated test signal and print its link.
+    /// Publish from OBS with --rtmp, or else a generated test signal, and print the link to share.
     Publish(Publish),
     /// Watch a broadcast, and pass it on to others if there is upload to give.
     Watch(Watch),
@@ -46,10 +51,16 @@ struct Publish {
     /// Channel key file, created if missing. Without it the channel is new every time.
     #[arg(long)]
     key: Option<PathBuf>,
-    /// Payload bits per second.
+    /// Wait here for OBS, or another program that sends RTMP. Without an address, only this computer can connect.
+    /// RTMP is not encrypted: give another address only in a network you trust.
+    #[arg(long, value_name = "ADDRESS:PORT", num_args = 0..=1, require_equals = true)]
+    #[arg(default_missing_value = "127.0.0.1:1935")]
+    rtmp: Option<SocketAddr>,
+    /// Bits per second of the stream, video and audio together. It tells how many viewers fit in an upload.
     #[arg(long, default_value_t = 4_000_000)]
     bitrate: u32,
-    #[arg(long, default_value_t = 30)]
+    /// Of the test signal.
+    #[arg(long, default_value_t = 30, conflicts_with = "rtmp")]
     frames_per_second: u32,
     /// Stop after this many seconds. Without it, publish until interrupted.
     #[arg(long)]
@@ -153,9 +164,11 @@ async fn main() -> anyhow::Result<()> {
 async fn run_publish(args: Publish) -> anyhow::Result<()> {
     /// The link has to say where to ask for this node.
     const LOCATE: Duration = Duration::from_secs(10);
+    const STREAM_KEY: &str = "galtland 2026 RTMP stream key";
 
     let Publish {
         key,
+        rtmp,
         bitrate,
         frames_per_second,
         seconds,
@@ -165,6 +178,14 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let signal = Signal::new(bitrate, frames_per_second)?;
     let log = RefCell::new(Log::create(node.log.as_deref())?);
     let (key, broadcast) = channel::open(key.as_deref())?;
+    let listener = match rtmp {
+        Some(addr) => Some(TcpListener::bind(addr).await.with_context(|| {
+            format!(
+                "could not listen on {addr}. Is another program there? Try --rtmp=127.0.0.1:1936"
+            )
+        })?),
+        None => None,
+    };
     let track = Track {
         channel: key.id(),
         broadcast,
@@ -188,6 +209,26 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         },
     };
     println!("{link}");
+    let source = match listener {
+        None => None,
+        Some(listener) => {
+            let stream_key = HEXLOWER.encode(&key.derive(STREAM_KEY)[..16]);
+            let addr = listener.local_addr()?;
+            let host = if addr.ip().is_unspecified() {
+                "ADDRESS-OF-THIS-COMPUTER".into()
+            } else {
+                addr.ip().to_string()
+            };
+            eprintln!(
+                "\nShare the link above. To watch: galt play LINK\n\nIn OBS, open Settings > Stream and set\n  \
+                 Service:    Custom...\n  Server:     rtmp://{host}:{}/live\n  Stream Key: {stream_key}\n\
+                 Then open Settings > Output, choose the Output Mode Advanced, and set Keyframe Interval to 1 s.\n\
+                 Press Start Streaming. The link stays valid when OBS stops and starts again.\n",
+                addr.port()
+            );
+            Some((listener, stream_key))
+        }
+    };
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -206,13 +247,24 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         relays,
         ..Config::new(track, None, link.slots(upload_kbit))
     };
+    let publisher = Publisher::new(key, track, cache.clone(), |frame: &Frame| {
+        log.borrow_mut().write(&Observed::Frame(frame));
+    });
+    let publishing = async {
+        let Some((listener, stream_key)) = source else {
+            return generate(publisher, signal, stopped).await;
+        };
+        let (inputs, received) = mpsc::channel(256);
+        tokio::select! {
+            () = ingest::listen(listener, stream_key, inputs) => {}
+            () = forward(publisher, bitrate, received, stopped) => {}
+        }
+    };
     let (serving, ()) = tokio::join!(
-        node::run(&endpoint, config, cache.clone(), |observed| log
+        node::run(&endpoint, config, cache, |observed| log
             .borrow_mut()
             .write(&observed)),
-        generate(&key, &track, signal, &cache, stopped, |frame| {
-            log.borrow_mut().write(&Observed::Frame(frame));
-        }),
+        publishing,
     );
     endpoint.close().await;
     serving

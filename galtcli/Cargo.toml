@@ -17,6 +17,7 @@ anyhow.workspace = true
 blake3 = "1.8"
 bytes.workspace = true
 clap.workspace = true
+data-encoding = "2"
 galtcore.workspace = true
 iroh.workspace = true
 # Only for its congestion controllers. Must be the version iroh uses.

@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use galtcore::frame::{Flags, Frame, MAX_FRAMES_PER_GROUP, MAX_PAYLOAD, Position};
 use galtcore::id::{ChannelKey, Track};
-use tokio::sync::watch;
-use tokio::time::interval;
+use galtcore::media::Media;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, interval, timeout};
+use tracing::warn;
 
 use crate::cache::LiveCache;
 use crate::net::now_us;
@@ -59,14 +62,51 @@ impl Signal {
     }
 }
 
-/// Signs and caches the signal in real time until `stop` turns true, then marks the end of the broadcast.
+/// Signs frames one after the other and hands them to the node.
+pub struct Publisher<F> {
+    key: ChannelKey,
+    track: Track,
+    cache: Arc<LiveCache>,
+    published: F,
+    group: u64,
+    frame: u32,
+}
+
+impl<F: FnMut(&Frame)> Publisher<F> {
+    /// `published` sees every frame.
+    pub fn new(key: ChannelKey, track: Track, cache: Arc<LiveCache>, published: F) -> Self {
+        Self {
+            key,
+            track,
+            cache,
+            published,
+            group: 0,
+            frame: 0,
+        }
+    }
+
+    pub fn publish(&mut self, payload: Bytes, flags: Flags) {
+        let position = Position {
+            group: self.group,
+            frame: self.frame,
+            timestamp_us: now_us(),
+            flags,
+        };
+        let frame = Frame::sign(&self.key, &self.track, position, payload);
+        (self.published)(&frame);
+        self.cache.push(frame);
+        self.frame += 1;
+        if flags.ends_group() {
+            (self.group, self.frame) = (self.group + 1, 0);
+        }
+    }
+}
+
+/// Publishes the signal in real time until `stop` turns true, then marks the end of the broadcast.
 pub async fn generate(
-    key: &ChannelKey,
-    track: &Track,
+    mut publisher: Publisher<impl FnMut(&Frame)>,
     signal: Signal,
-    cache: &LiveCache,
     stop: watch::Receiver<bool>,
-    mut published: impl FnMut(&Frame),
 ) {
     let mut ticks = interval(Duration::from_secs(1) / signal.frames_per_second);
     for group in 0.. {
@@ -77,19 +117,113 @@ pub async fn generate(
                 (false, true) => Flags::END_OF_GROUP,
                 (false, false) => Flags::NONE,
             };
-            let position = Position {
-                group,
-                frame,
-                timestamp_us: now_us(),
-                flags,
-            };
-            let frame = Frame::sign(key, track, position, signal.payload(group, frame));
-            published(&frame);
-            cache.push(frame);
+            publisher.publish(signal.payload(group, frame), flags);
             if flags.ends_broadcast() {
                 return;
             }
         }
+    }
+}
+
+/// What a source outside this program sends.
+pub enum Input {
+    Media(Media),
+    /// It is gone. Another one may follow.
+    Gone,
+}
+
+/// Publishes what arrives, each key frame at the start of a group, until `stop` turns true. While nothing arrives, empty
+/// frames go out, so that viewers can tell a pause from a parent that failed.
+pub async fn forward(
+    mut publisher: Publisher<impl FnMut(&Frame)>,
+    bitrate: u32,
+    mut inputs: mpsc::Receiver<Input>,
+    mut stop: watch::Receiver<bool>,
+) {
+    /// More often than this, a key frame does not start a group: nodes keep track of a certain number of groups.
+    const MIN_GROUP: Duration = Duration::from_millis(500);
+    /// Well below the time after which a node gives up a parent without new frames.
+    const QUIET: Duration = Duration::from_millis(200);
+    /// While there is no source, viewers can join this often.
+    const PAUSE_GROUP: Duration = Duration::from_secs(1);
+    /// A group with media is left open for longer than any key frame may take to come.
+    const MEDIA_GROUP: Duration = Duration::from_secs(3);
+
+    let mut begun = Instant::now();
+    let mut group_len = PAUSE_GROUP;
+    let mut rate = Rate::new(bitrate);
+    loop {
+        let input = tokio::select! {
+            input = timeout(QUIET, inputs.recv()) => input.unwrap_or(None),
+            _ = stop.wait_for(|stop| *stop) => {
+                return publisher.publish(Bytes::new(), Flags::END_OF_BROADCAST);
+            }
+        };
+        match input {
+            Some(Input::Media(media)) => {
+                let is_due = group_len != MEDIA_GROUP || begun.elapsed() >= MIN_GROUP;
+                if matches!(media, Media::Key(..)) && is_due {
+                    if publisher.frame > 0 {
+                        publisher.publish(Bytes::new(), Flags::END_OF_GROUP);
+                    }
+                    (begun, group_len) = (Instant::now(), MEDIA_GROUP);
+                }
+                let payload = media.encode();
+                rate.count(payload.len());
+                publisher.publish(payload, Flags::NONE);
+            }
+            Some(Input::Gone) => {
+                publisher.publish(Bytes::new(), Flags::END_OF_GROUP);
+                (begun, group_len) = (Instant::now(), PAUSE_GROUP);
+                rate = Rate::new(bitrate);
+            }
+            None if begun.elapsed() >= group_len => {
+                publisher.publish(Bytes::new(), Flags::END_OF_GROUP);
+                begun = Instant::now();
+            }
+            None => publisher.publish(Bytes::new(), Flags::NONE),
+        }
+    }
+}
+
+/// Tells the publisher once if the source sends more than the link says.
+struct Rate {
+    bitrate: u32,
+    since: Instant,
+    bytes: u64,
+    was_told: bool,
+}
+
+impl Rate {
+    fn new(bitrate: u32) -> Self {
+        Self {
+            bitrate,
+            since: Instant::now(),
+            bytes: 0,
+            was_told: false,
+        }
+    }
+
+    fn count(&mut self, bytes: usize) {
+        const SPAN: Duration = Duration::from_secs(10);
+        const TOLERATED_PERCENT: u64 = 110;
+
+        self.bytes += bytes as u64;
+        let elapsed = self.since.elapsed();
+        if elapsed < SPAN {
+            return;
+        }
+        let bitrate = self.bytes * 8_000 / elapsed.as_millis() as u64;
+        if !self.was_told && bitrate * 100 > u64::from(self.bitrate) * TOLERATED_PERCENT {
+            self.was_told = true;
+            warn!(
+                "the stream has {} kbit/s, but the link says {}. Viewers that share it may fall behind. Lower the bitrate \
+                 in OBS, or start again with --bitrate {bitrate}",
+                bitrate / 1000,
+                self.bitrate / 1000
+            );
+        }
+        (self.since, self.bytes) = (Instant::now(), 0);
     }
 }
 

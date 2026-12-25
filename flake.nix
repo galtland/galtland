@@ -24,8 +24,8 @@
     {
       devShells.${system} = {
         default = pkgs.mkShell {
-          # iproute2 (tc) and nftables shape the simulated links.
-          packages = [ rust pkgs.iproute2 pkgs.nftables ];
+          # iproute2 (tc) and nftables shape the simulated links. mpv is what `galt play` runs, and ffmpeg is a source.
+          packages = [ rust pkgs.iproute2 pkgs.nftables pkgs.mpv-unwrapped pkgs.ffmpeg-headless ];
           RUSTFMT = "${nightlyRustfmt}/bin/rustfmt";
         };
         # Builds for 64-bit ARM Linux. A shell of its own, since the cross compiler is large.
