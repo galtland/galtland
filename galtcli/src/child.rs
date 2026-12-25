@@ -34,6 +34,8 @@ pub enum Command {
         resume: Option<(u64, u32)>,
         begin: Option<u64>,
     },
+    /// Send the notice and no more frames, and close when the child had time to read it.
+    Dismiss(Notice),
     /// Send no group from this one on, and close when the child has the earlier ones.
     EndBefore(u64),
     /// The peer is barred.
@@ -112,7 +114,7 @@ async fn talk(
     shared: &Shared,
     setup: OwnedSemaphorePermit,
 ) -> Result<(), SessionError> {
-    /// How long a refused peer may take to read the answer and leave.
+    /// How long a refused or dismissed peer may take to read the answer and leave.
     const LINGER: Duration = Duration::from_secs(2);
 
     let events = &shared.events;
@@ -130,6 +132,7 @@ async fn talk(
     let mut leave_at = Instant::now() + SETUP_TIMEOUT;
     let (end, end_before) = watch::channel(u64::MAX);
     let mut serving = pin!(None);
+    let mut is_dismissed = false;
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -141,6 +144,13 @@ async fn talk(
                         NoticeKind::Refused | NoticeKind::UnknownTrack => leave_at = Instant::now() + LINGER,
                         _ => setup = None,
                     }
+                    write_control(&mut answers, &notice.encode()).await?;
+                }
+                Some(Command::Dismiss(notice)) => {
+                    // Resets the groups under way.
+                    serving.set(None);
+                    is_dismissed = true;
+                    leave_at = Instant::now() + LINGER;
                     write_control(&mut answers, &notice.encode()).await?;
                 }
                 Some(Command::Serve { notice, resume, begin }) => {
@@ -165,7 +175,7 @@ async fn talk(
             result = async { serving.as_mut().as_pin_mut().expect("checked below").await }, if serving.is_some() => {
                 return result;
             }
-            () = sleep_until(leave_at), if setup.is_some() => return Ok(()),
+            () = sleep_until(leave_at), if setup.is_some() || is_dismissed => return Ok(()),
             error = unexpected_bi(conn) => return Err(error),
             error = unexpected_uni(conn) => return Err(error),
         }

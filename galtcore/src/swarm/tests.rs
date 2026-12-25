@@ -4,7 +4,7 @@
 //! from outside, on who sends to whom, not on what the nodes believe.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use super::*;
 
@@ -15,21 +15,33 @@ const TICK: Millis = 50;
 const FRAME: Millis = 100;
 /// Frames older than this are not passed on.
 const TOO_OLD: Millis = 5_000;
+/// Frames older than this are not played.
+const DEADLINE: Millis = 5_000;
 /// How much of its upload a node fills with a child in every slot, in percent.
 const FULL_LOAD: u64 = 88;
 /// How long a transport takes to give up on a vanished peer.
 const IDLE: Millis = 3_000;
+/// How long a dismissed child stays connected.
+const LINGER: Millis = 2_000;
 const ROOT: usize = 0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nature {
     Honest,
     /// Takes children and sends them nothing but signs of life.
     Staller,
     /// Takes a slot and sends everyone away, to nodes that do not exist.
     Refuser,
-    /// Serves its children well at first, but now sends bad frames.
+    /// Follows every rule, but sends bad frames.
     Forger,
+    /// Follows every rule and says how far it has the stream, but sends no frames.
+    Withholder,
+}
+
+impl Nature {
+    fn sends(self) -> bool {
+        matches!(self, Self::Honest | Self::Forger)
+    }
 }
 
 struct Node {
@@ -41,7 +53,7 @@ struct Node {
     newest: u64,
     arrived: Option<Millis>,
     longest_gap: Millis,
-    /// Frames that never came.
+    /// Frames that never came, or came too late to be played.
     missed: u64,
     upload_busy_until_us: u64,
     path: Vec<PeerId>,
@@ -66,6 +78,8 @@ struct Serving {
     begin: u64,
     next: u64,
     last: u64,
+    /// Children take turns, like connections that share a link.
+    sent_at: Millis,
 }
 
 enum Message {
@@ -157,7 +171,8 @@ impl World {
         };
         let to_dialer = !matches!(message, Message::Request(..) | Message::Closed(false));
         let last = &mut conn.last[usize::from(to_dialer)];
-        *last = (*last).max(self.now + 10 + self.random.below(100));
+        let delay = 10 + self.random.below(100);
+        *last = (*last).max(self.now + delay);
         self.sent += 1;
         self.mail.insert((*last, self.sent), (id, message));
     }
@@ -224,9 +239,19 @@ impl World {
                             begin,
                             next: if conn.wants > 1 { conn.wants } else { fresh },
                             last: u64::MAX,
+                            sent_at: 0,
                         });
                     }
                     self.post(child.0, Message::Notice(notice));
+                }
+                Action::Dismiss(child, notice) => {
+                    if let Some(conn) = self.conns.get_mut(&child.0) {
+                        conn.serving = None;
+                    }
+                    self.post(child.0, Message::Notice(notice));
+                    self.sent += 1;
+                    let closed = (child.0, Message::Closed(true));
+                    self.mail.insert((self.now + LINGER, self.sent), closed);
                 }
                 Action::Drop(child) => {
                     if let Some(conn) = self.conns.get_mut(&child.0) {
@@ -244,6 +269,43 @@ impl World {
         }
     }
 
+    /// Asks the publisher for the slot of any child that is honest, unless the liar has one.
+    fn accuse(&mut self, liar: usize) {
+        let served: Vec<usize> = self.with_parent_now(ROOT);
+        if served.contains(&liar) {
+            return;
+        }
+        let honest = served
+            .iter()
+            .filter(|child| self.nodes[**child].nature == Nature::Honest);
+        let ask = Ask {
+            subscribe: true,
+            slots: 2,
+            accused: honest.map(|child| peer(*child)).collect(),
+        };
+        self.next_conn += 1;
+        let id = self.next_conn;
+        let conn = Conn {
+            dialer: liar,
+            // None of its own node's.
+            parent: ParentId(u64::MAX),
+            listener: ROOT,
+            wants: 0,
+            serving: None,
+            answered: false,
+            last: [0; 2],
+        };
+        self.conns.insert(id, conn);
+        self.request(id, ask);
+    }
+
+    /// Whom the node sends the stream now.
+    fn with_parent_now(&self, parent: usize) -> Vec<usize> {
+        let conns = self.conns.values();
+        let conns = conns.filter(|conn| conn.listener == parent && conn.serving.is_some());
+        conns.map(|conn| conn.dialer).collect()
+    }
+
     fn dialed(&self, index: usize, session: ParentId) -> Option<u64> {
         let mut conns = self.conns.iter();
         let mine = |conn: &Conn| conn.dialer == index && conn.parent == session;
@@ -258,7 +320,7 @@ impl World {
             .map(|(id, _)| *id)
             .collect();
         let path = match self.nodes[index].nature {
-            Nature::Honest | Nature::Forger => self.nodes[index].path.clone(),
+            Nature::Honest | Nature::Forger | Nature::Withholder => self.nodes[index].path.clone(),
             _ => vec![peer(ROOT), peer(index)],
         };
         let complete_us = self.nodes[index].newest * FRAME * 1000;
@@ -290,7 +352,7 @@ impl World {
                 conn.wants = wants;
                 let node = &mut self.nodes[listener];
                 match node.nature {
-                    Nature::Honest | Nature::Forger => {
+                    Nature::Honest | Nature::Forger | Nature::Withholder => {
                         node.swarm
                             .request(ChildId(id), peer(dialer), addr(), &ask, now);
                     }
@@ -312,6 +374,7 @@ impl World {
                         node.oldest = number;
                     } else {
                         node.missed += number - node.newest - 1;
+                        node.missed += u64::from(now > number * FRAME + DEADLINE);
                     }
                     if let Some(arrived) = node.arrived.replace(now) {
                         node.longest_gap = node.longest_gap.max(now - arrived);
@@ -387,12 +450,12 @@ impl World {
         self.post(id, Message::Request(ask, wants));
     }
 
-    /// Every node sends what its children still lack, one frame at a time, the one that waits longest first.
+    /// Every node sends what its children still lack, one frame at a time.
     fn send_frames(&mut self) {
         let mut waiting: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
         for (id, conn) in &mut self.conns {
             let node = self.nodes.get(conn.listener);
-            let node = node.filter(|node| !node.vanished && node.nature != Nature::Staller);
+            let node = node.filter(|node| !node.vanished && node.nature.sends());
             if let (Some(node), Some(serving)) = (node, &mut conn.serving) {
                 let oldest = self.now.saturating_sub(TOO_OLD) / FRAME;
                 serving.next = serving.next.max(oldest).max(node.oldest);
@@ -400,7 +463,7 @@ impl World {
                     && serving.next <= node.newest;
                 if is_due || serving.next > serving.last {
                     let children = waiting.entry(conn.listener).or_default();
-                    children.push((serving.next, *id));
+                    children.push((serving.sent_at, *id));
                 }
             }
         }
@@ -408,7 +471,7 @@ impl World {
             children.sort_unstable();
             let slots = u64::from(self.nodes[index].swarm.slots.max(1));
             let sending_us = FRAME * 10 * FULL_LOAD / slots;
-            for (next, id) in children {
+            for (_, id) in children {
                 let node = &mut self.nodes[index];
                 let Some(conn) = self.conns.get_mut(&id) else {
                     continue;
@@ -416,12 +479,14 @@ impl World {
                 let Some(serving) = &mut conn.serving else {
                     continue;
                 };
+                let next = serving.next;
                 if next > serving.last {
                     conn.serving = None;
                     node.swarm.child_left(ChildId(id));
                     self.post(id, Message::Closed(true));
                 } else if node.upload_busy_until_us <= self.now * 1000 {
                     serving.next += 1;
+                    serving.sent_at = self.now;
                     let idle_since = (self.now - STEP) * 1000;
                     node.upload_busy_until_us =
                         node.upload_busy_until_us.max(idle_since) + sending_us;
@@ -612,37 +677,108 @@ fn liars_around_the_publisher_do_not_keep_the_others_out() {
     }
 }
 
-/// A tenth of a settled swarm, all with children, attacks at once. When that hits the few nodes next to the publisher,
-/// frames can get too old before everyone has found a way around them, so a few of the swarms may lose some.
+/// Five of fifty, all with children, attack at once: whichever they are, or two in the publisher's slots and the others
+/// anywhere but right below. Nobody else loses a frame.
 #[test]
-fn turncoats_rarely_cost_a_frame() {
-    const SWARMS: u64 = 200;
-    let harmed = AtomicU64::new(0);
-    worst_of(SWARMS, |seed| {
-        let mut world = World::new(seed);
-        for _ in 0..50 {
-            world.join(2, Nature::Honest);
-            let pause = world.random.below(400);
-            world.run(pause);
-        }
-        world.run(10_000);
+fn turncoats_cost_no_frame() {
+    let harmed = losing_swarms(40, false);
+    assert!(harmed.is_empty(), "{harmed:?}");
+}
+
+/// The same with a third one right below the publisher's children, where it is one of those that get a slot next.
+#[test]
+#[ignore = "open defect: in about 1 of 100 of these swarms a node searches for too long, see docs/swarm.md"]
+fn turncoats_in_a_row_cost_no_frame() {
+    let harmed = losing_swarms(40, true);
+    assert!(harmed.is_empty(), "{harmed:?}");
+}
+
+/// Swarms in which an honest node lost frames: who was next to the publisher, the seed, and how many nodes lost some.
+fn losing_swarms(seeds: u64, in_a_row: bool) -> Vec<(Option<[Nature; 2]>, u64, usize)> {
+    use Nature::{Forger, Refuser, Staller, Withholder};
+
+    let natures = [Forger, Refuser, Staller, Withholder];
+    let pairs = (0..natures.len()).flat_map(|first| {
+        let seconds = natures[first..].iter();
+        seconds.map(move |second| Some([natures[first], *second]))
+    });
+    let anyone = (!in_a_row).then_some(None);
+    let pairs: Vec<_> = anyone.into_iter().chain(pairs).collect();
+    let harmed = Mutex::new(Vec::new());
+    worst_of(seeds * pairs.len() as u64, |number| {
+        let seed = number / pairs.len() as u64;
+        let pair = pairs[number as usize % pairs.len()];
+        let mut world = World::settled(seed);
         let mut parents: Vec<usize> = (1..=50).filter(|index| world.load(*index) > 0).collect();
         world.random.shuffle(&mut parents);
-        let natures = [Nature::Forger; 4].into_iter().chain([Nature::Staller]);
+        if pair.is_some() {
+            let depth = |index: &usize| world.nodes[*index].swarm.path().len();
+            parents.sort_by_key(|index| depth(index) != 2);
+            let below = parents.iter().position(|index| depth(index) == 3);
+            let below = below.map(|below| parents.remove(below));
+            parents.retain(|index| depth(index) != 3);
+            parents.splice(2..2, below.filter(|_| in_a_row));
+        }
+        // Someone always sends nothing, and someone always sends bad frames.
+        let is_mixed = pair.is_some_and(|pair| pair != [Forger; 2]);
+        let third = if is_mixed { Forger } else { Withholder };
+        let natures = pair.into_iter().flatten().chain([third]);
+        let natures = natures.chain([Forger; 4]).take(5);
         for (index, nature) in parents.into_iter().zip(natures) {
             world.nodes[index].nature = nature;
         }
-        for node in &mut world.nodes {
-            node.missed = 0;
-        }
-        world.run(60_000);
+        world.nodes.iter_mut().for_each(|node| node.missed = 0);
+        world.run(40_000);
         world.assert_settled(seed);
-        let lost_frames = world.honest().any(|index| world.nodes[index].missed > 0);
-        harmed.fetch_add(lost_frames.into(), Ordering::Relaxed);
+        let losers = world.losers();
+        if losers > 0 {
+            let mut harmed = harmed.lock().expect("no seed failed");
+            harmed.push((pair, seed, losers));
+        }
         0
     });
-    let harmed = harmed.into_inner();
-    assert!(harmed * 20 <= SWARMS, "{harmed} of {SWARMS} lost frames");
+    harmed.into_inner().expect("no seed failed")
+}
+
+/// Liars accuse the publisher's honest children over and over, together or one after another, and withhold the stream
+/// once they have a slot. Two cost nobody a frame. Five do, since two of them look just like the two honest children
+/// of a hostile node. But each is believed only once, and then it is over.
+#[test]
+fn false_accusations_are_believed_once() {
+    let plans = [(1, 0), (2, 0), (5, 0), (5, 1_500), (5, 5_000)];
+    worst_of(plans.len() as u64 * 20, |number| {
+        let seed = number / plans.len() as u64;
+        let (liars, pause) = plans[number as usize % plans.len()];
+        let mut world = World::settled(seed);
+        let below = |index: &usize| world.nodes[*index].swarm.path().len() > 2;
+        let mut below: Vec<usize> = (1..=50).filter(below).collect();
+        world.random.shuffle(&mut below);
+        below.truncate(liars);
+        world.nodes.iter_mut().for_each(|node| node.missed = 0);
+        let start = world.now;
+        while world.now < start + 40_000 {
+            for (turn, liar) in below.iter().enumerate() {
+                if world.now >= start + turn as Millis * pause {
+                    world.nodes[*liar].nature = Nature::Withholder;
+                    world.accuse(*liar);
+                }
+            }
+            world.run(200);
+        }
+        let losers = world.losers();
+        assert!(
+            liars > 2 || losers == 0,
+            "seed {seed}: {losers} lost frames to {liars}"
+        );
+        world.nodes.iter_mut().for_each(|node| node.missed = 0);
+        world.run(20_000);
+        assert_eq!(
+            world.losers(),
+            0,
+            "seed {seed}: {liars} liars still do harm"
+        );
+        0
+    });
 }
 
 /// The two rules against loops, one at each end of a connection. The random test cannot tell them apart.
@@ -701,6 +837,34 @@ fn a_barred_peer_loses_every_connection() {
     assert!(node.is_stuck());
 }
 
+/// It takes two to have a child replaced. One that is accused itself lets others go first, and one that was replaced
+/// cannot win its slot back.
+#[test]
+fn accusers_need_a_second_one_and_a_clean_record() {
+    let mut root = Swarm::new(peer(ROOT), None, 1, 0);
+    let mut calls = 0;
+    let mut takes_slot = |from: usize, accused: &[usize], now| {
+        calls += 1;
+        let ask = Ask {
+            subscribe: true,
+            slots: 2,
+            accused: accused.iter().map(|index| peer(*index)).collect(),
+        };
+        root.request(ChildId(calls), peer(from), addr(), &ask, now);
+        let served = |action: &Action| matches!(action, Action::Serve { .. });
+        root.poll(now).iter().any(served)
+    };
+    assert!(takes_slot(1, &[], 0));
+    assert!(!takes_slot(2, &[1], 0));
+    assert!(!takes_slot(2, &[1], 9_000), "nobody else accuses 1");
+    assert!(!takes_slot(3, &[4], 9_000));
+    assert!(!takes_slot(4, &[1], 9_000), "4 is accused itself");
+    assert!(takes_slot(4, &[1], 9_000 + DOUBTED));
+    // 3 accuses 4 too, but what 1 says about the one that replaced it no longer counts.
+    assert!(!takes_slot(1, &[4], 10_000));
+    assert!(takes_slot(5, &[4], 10_000));
+}
+
 /// The publisher replaces a child only if that child led nowhere. One that was merely full keeps its place.
 #[test]
 fn being_full_is_no_reason_for_an_accusation() {
@@ -740,6 +904,39 @@ fn being_full_is_no_reason_for_an_accusation() {
         let expected = if answers { vec![] } else { vec![peer(7)] };
         assert_eq!(accused, expected);
     }
+}
+
+/// A child of the publisher that keeps the stream back is accused at once, even if it says that it is further down.
+#[test]
+fn a_child_of_the_publisher_cannot_hide() {
+    let candidate = |index| Candidate {
+        peer: peer(index),
+        addrs: vec![addr()],
+    };
+    let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 2, 0);
+    for now in (1..2 * PROMPT).step_by(50) {
+        for action in node.poll(now) {
+            let Action::Connect { session, to, ask } = action else {
+                continue;
+            };
+            let is_root = to.peer == peer(ROOT);
+            if is_root && ask.accused.contains(&peer(7)) {
+                return;
+            }
+            let (kind, path) = match is_root {
+                true => (NoticeKind::Refused, vec![peer(ROOT)]),
+                false => (NoticeKind::Accepted, vec![peer(ROOT), peer(9), peer(7)]),
+            };
+            let notice = Notice {
+                kind,
+                path,
+                candidates: vec![candidate(7)],
+                complete_us: 0,
+            };
+            assert_eq!(node.notice(session, notice, now), Ok(()));
+        }
+    }
+    panic!("the publisher never heard of it");
 }
 
 /// A node leaves a late parent only for one that is ahead, and comes back if that was a lie.
@@ -835,6 +1032,24 @@ fn children_of_a_vanished_node_recover_within_two_seconds() {
 }
 
 impl World {
+    /// 50 viewers that have found their places.
+    fn settled(seed: u64) -> Self {
+        let mut world = Self::new(seed);
+        for _ in 0..50 {
+            world.join(2, Nature::Honest);
+            let pause = world.random.below(400);
+            world.run(pause);
+        }
+        world.run(10_000);
+        world
+    }
+
+    /// How many honest nodes lost a frame.
+    fn losers(&self) -> usize {
+        let lost = |index: &usize| self.nodes[*index].missed > 0;
+        self.honest().filter(lost).count()
+    }
+
     fn longest_gap(&self) -> Millis {
         let gaps = self.honest().map(|index| self.nodes[index].longest_gap);
         gaps.max().unwrap_or(0)

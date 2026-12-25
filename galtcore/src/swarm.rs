@@ -30,6 +30,11 @@ const SILENT: Millis = 600;
 /// A parent that brought no new frame for this long is of no use, whatever else it sends. Longer than it takes the
 /// child of a vanished node to recover, so that its own children stay with it.
 const STARVED: Millis = 1_200;
+/// The same for a parent that has nothing new either, by its own account. It is looking for a parent itself, and is
+/// quicker at that if the nodes below it stay where they are.
+const PATIENT: Millis = 2_400;
+/// The same for a parent next to the publisher, which has no excuse.
+const PROMPT: Millis = 700;
 /// Extra time for a parent that said the stream starts later.
 const LATER: Millis = 1_500;
 /// A node that got no new frame for this long takes nobody in.
@@ -42,6 +47,8 @@ const STANDBYS: usize = 2;
 const MAX_STANDBYS: usize = 32;
 /// How long to wait for an answer, with and without a connection to set up first.
 const CONNECT: Millis = 1_500;
+/// The same for a node without a parent, which cannot wait for the slowest.
+const CONNECT_NOW: Millis = 900;
 const ANSWER: Millis = 700;
 /// A standby that has the stream this much further than this node, without a hole, for so long makes the better parent.
 /// So a parent that is late or keeps some frames back is left, but not when everyone is late: moving makes that worse.
@@ -65,6 +72,15 @@ const PROVEN: Millis = 10_000;
 /// frame for so long.
 const ACCUSABLE: Millis = 10_000;
 const DESPERATE: Millis = 5_000;
+/// How often a node asks the publisher while that still serves a node which failed it.
+const INSIST_RETRY: Millis = 200;
+
+/// How long a newcomer that is accused itself has to leave a slot to others.
+const DOUBTED: Millis = 600;
+/// How long after its last new frame a node still waits for such a slot rather than look elsewhere. Its word may not
+/// count.
+const HOPEFUL: Millis = 2_500;
+
 /// How long to insist on the node a parent said to move to, and how often to ask. It may not know yet that it has
 /// the stream to give.
 const HANDOVER: Millis = 1_000;
@@ -104,6 +120,8 @@ pub enum Action {
         notice: Notice,
         replacing: Option<ChildId>,
     },
+    /// Send the notice and nothing more. Close the connection once the child had time to read it.
+    Dismiss(ChildId, Notice),
     /// Close a connection another node opened.
     Drop(ChildId),
 }
@@ -115,13 +133,20 @@ pub struct Swarm {
     barred: PeerSet,
     random: Random,
     children: BTreeMap<ChildId, Child>,
-    /// Peers that had another one replaced by accusing it. Each may do so once.
-    accusers: PeerSet,
+    accusations: Vec<Accusation>,
+    /// Peers whose accusation had another one replaced, and those that were replaced. No accusation of theirs counts.
+    spent: PeerSet,
     /// The child this node displaced. A slot is held for it until then.
     expected: Option<(PeerId, Millis)>,
     /// `None` for the publisher.
     up: Option<Up>,
     actions: Vec<Action>,
+}
+
+struct Accusation {
+    by: PeerId,
+    against: PeerId,
+    since: Millis,
 }
 
 struct Child {
@@ -150,6 +175,12 @@ struct Up {
     asking: Option<Asking>,
     /// Where the parent told this node to move, and until when it keeps sending meanwhile.
     handover: Option<(Candidate, Millis)>,
+    /// Whether the publisher has yet to hear of a peer that this node accuses.
+    has_news: bool,
+    /// Whether the parent failed next to the publisher, so that its slot is this node's to ask for.
+    claims: bool,
+    /// Whether the publisher still serves a node that this one accuses, and it is worth waiting for the slot.
+    insists: bool,
     /// Search stack: the nodes referred last are tried first.
     untried: Vec<Candidate>,
     records: BTreeMap<PeerId, Record>,
@@ -165,7 +196,10 @@ struct Up {
 struct Peer {
     session: ParentId,
     peer: PeerId,
+    addrs: Vec<SocketAddr>,
     path: Vec<PeerId>,
+    /// When the path last changed.
+    moved: Millis,
     heard: Millis,
     /// Since when this node, as a standby, is far enough ahead.
     ahead_since: Option<Millis>,
@@ -180,6 +214,8 @@ struct Parent {
     leaving: bool,
     /// When it last brought a new frame.
     brought: Option<Millis>,
+    /// Since when it says that it has more than this node.
+    withholds_since: Option<Millis>,
 }
 
 struct Asking {
@@ -196,6 +232,8 @@ struct Record {
     failures: u32,
     failed_at: Option<Millis>,
     refused_at: Option<Millis>,
+    /// When it failed this node as a child of the publisher, which has the stream for sure.
+    wronged_at: Option<Millis>,
     /// Whom it named when it refused.
     named: Vec<PeerId>,
     avoid_until: Millis,
@@ -210,7 +248,8 @@ impl Swarm {
             barred: PeerSet::default(),
             random: Random(seed),
             children: BTreeMap::new(),
-            accusers: PeerSet::default(),
+            accusations: Vec::new(),
+            spent: PeerSet::default(),
             expected: None,
             up: root.map(|root| Up {
                 root,
@@ -220,6 +259,9 @@ impl Swarm {
                 standbys: Vec::new(),
                 asking: None,
                 handover: None,
+                has_news: false,
+                claims: false,
+                insists: false,
                 untried: Vec::new(),
                 records: BTreeMap::new(),
                 started: None,
@@ -244,6 +286,10 @@ impl Swarm {
         }
         let Some(up) = &mut self.up else { return };
         let parent = up.parent.take_if(|parent| parent.link.peer == peer);
+        up.has_news = true;
+        up.claims |= parent
+            .as_ref()
+            .is_some_and(|parent| up.is_top(&parent.link));
         let standbys = up.standbys.extract_if(.., |standby| standby.peer == peer);
         let asking = up.asking.take_if(|asking| asking.link.peer == peer);
         let former = up.former.take_if(|(former, _)| former.link.peer == peer);
@@ -326,13 +372,15 @@ impl Swarm {
 impl Swarm {
     pub fn request(&mut self, id: ChildId, peer: PeerId, addr: SocketAddr, ask: &Ask, now: Millis) {
         self.children.remove(&id);
-        if !self.is_live(now) || self.path().contains(&peer) {
+        if self.needs_parent(now) || self.path().contains(&peer) {
             let notice = Notice {
                 candidates: Vec::new(),
                 ..self.refusal(peer)
             };
             return self.actions.push(Action::Notify(id, notice));
         }
+        self.hear(peer, ask, now);
+
         if ask.subscribe {
             // The peer is back on a new connection, so the old one is dead or pointless.
             for old in self.with_role(Role::Served) {
@@ -348,7 +396,7 @@ impl Swarm {
             .free_slots()
             .saturating_sub(self.expected.is_some().into());
         let replacing = match ask.subscribe {
-            true if free == 0 && self.has_frames(now) => self.victim(peer, ask),
+            true if free == 0 && self.has_frames(now) => self.victim(peer, ask, now),
             _ => None,
         };
         let standbys = self.with_role(Role::Standby).len();
@@ -366,6 +414,9 @@ impl Swarm {
             (_, Some(_)) => NoticeKind::AcceptedLater,
         };
         let displaced = replacing.map(|old| &self.children[&old]);
+        // One without slots did nothing wrong and may take its time. An accused one is cut off, because the newcomer
+        // has waited long enough.
+        let is_accused = displaced.is_some_and(|old| old.slots > 0);
         let displaced = displaced.map(|old| Candidate {
             peer: old.peer,
             addrs: vec![old.addr],
@@ -381,12 +432,9 @@ impl Swarm {
             _ => Action::Serve {
                 child: id,
                 notice,
-                replacing,
+                replacing: replacing.filter(|_| !is_accused),
             },
         });
-        if let Some(old) = replacing.and_then(|old| self.children.get_mut(&old)) {
-            old.role = Role::Leaving(id);
-        }
         if let Some(old) = replacing {
             let newcomer = Candidate {
                 peer,
@@ -398,7 +446,15 @@ impl Swarm {
                 candidates: vec![newcomer],
                 complete_us: 0,
             };
-            self.actions.push(Action::Notify(old, notice));
+            if is_accused {
+                self.children.remove(&old);
+                self.actions.push(Action::Dismiss(old, notice));
+            } else {
+                if let Some(old) = self.children.get_mut(&old) {
+                    old.role = Role::Leaving(id);
+                }
+                self.actions.push(Action::Notify(old, notice));
+            }
         }
         let child = Child {
             peer,
@@ -413,9 +469,36 @@ impl Swarm {
         self.children.remove(&id);
     }
 
-    /// The child whose slot a node that serves others should have: one that serves nobody, or else one the newcomer
-    /// was sent to in vain. The replaced child becomes the newcomer's, so even a false accusation keeps it served.
-    fn victim(&mut self, peer: PeerId, ask: &Ask) -> Option<ChildId> {
+    /// Notes whom the peer accuses now.
+    fn hear(&mut self, by: PeerId, ask: &Ask, now: Millis) {
+        /// Far more than there are among honest nodes.
+        const MAX_ACCUSATIONS: usize = 512;
+
+        let accused = |peer: &PeerId| *peer != by && ask.accused.contains(peer);
+        self.accusations.retain(|known| {
+            now <= known.since + ACCUSABLE && (known.by != by || accused(&known.against))
+        });
+        if self.spent.contains(&by) {
+            return;
+        }
+        for against in ask.accused.iter().filter(|peer| accused(peer)) {
+            let mut known = self.accusations.iter();
+            if !known.any(|known| (known.by, known.against) == (by, *against)) {
+                self.accusations.push(Accusation {
+                    by,
+                    against: *against,
+                    since: now,
+                });
+            }
+        }
+        let excess = self.accusations.len().saturating_sub(MAX_ACCUSATIONS);
+        self.accusations.drain(..excess);
+    }
+
+    /// The child whose slot a node that serves others should have: one that serves nobody, or else one that the
+    /// newcomer and somebody else accuse. The replaced child becomes the newcomer's, so even a false accusation keeps
+    /// it served.
+    fn victim(&mut self, peer: PeerId, ask: &Ask, now: Millis) -> Option<ChildId> {
         if ask.slots == 0 {
             return None;
         }
@@ -424,10 +507,29 @@ impl Swarm {
         if let Some(idle) = idle {
             return Some(*idle);
         }
-        let accused = served
-            .into_iter()
-            .find(|id| ask.accused.contains(&self.children[id].peer))?;
-        self.accusers.insert(peer).then_some(accused)
+
+        let is_doubted = self.accusations.iter().any(|known| known.against == peer);
+        let (victim, second) = served.into_iter().find_map(|id| {
+            // One that is only getting the slot now still shares it.
+            if !self.with_role(Role::Leaving(id)).is_empty() {
+                return None;
+            }
+            let against = self.children[&id].peer;
+            let mut accusations = self.accusations.iter();
+            let own = accusations.find(|known| (known.by, known.against) == (peer, against))?;
+            let mut accusations = self.accusations.iter();
+            let second = accusations.find(|known| known.by != peer && known.against == against)?;
+            let wait = if is_doubted { DOUBTED } else { 0 };
+            (now >= own.since + wait).then_some((id, second.by))
+        })?;
+        let replaced = self.children[&victim].peer;
+        for spent in [peer, second, replaced] {
+            self.spent.insert(spent);
+        }
+        let spent = &self.spent;
+        self.accusations
+            .retain(|known| known.against != replaced && !spent.contains(&known.by));
+        Some(victim)
     }
 
     fn refusal(&mut self, to: PeerId) -> Notice {
@@ -450,16 +552,14 @@ impl Swarm {
             })
             .collect();
         self.random.shuffle(&mut candidates);
-        candidates.truncate(MAX_NAMED);
+        candidates.truncate(MAX_NAMED - STANDBYS);
+        let standbys = self.up.iter().flat_map(|up| &up.standbys);
+        let standbys = standbys.filter(|standby| standby.peer != to && !standby.path.contains(&to));
+        candidates.extend(standbys.map(|standby| Candidate {
+            peer: standby.peer,
+            addrs: standby.addrs.clone(),
+        }));
         candidates
-    }
-
-    /// Whether this node has the stream to give, or will in a moment.
-    fn is_live(&self, now: Millis) -> bool {
-        let Some(up) = &self.up else { return true };
-        let promised = |parent: &Parent| now <= parent.since + STARVED;
-        !self.needs_parent(now)
-            && (self.has_frames(now) || up.parent.as_ref().is_some_and(promised))
     }
 
     /// Whether the stream is flowing. Without it, a child told to move would lose its last groups here.
@@ -503,21 +603,39 @@ impl Swarm {
             candidates,
             complete_us,
         } = notice;
+        let mine_us = up.complete_us;
+        let root = up.root.peer;
         if let Some(parent) = up.parent_at(session) {
             parent.link.heard = now;
+            if parent.link.path != path {
+                parent.link.moved = now;
+            }
             parent.link.path = path;
             match kind {
                 NoticeKind::Alive if parent.link.path.contains(&self.me) => {
                     let peer = parent.link.peer;
                     up.parent.take_if(|parent| parent.link.peer == peer);
                     up.former.take_if(|(former, _)| former.link.peer == peer);
+                    up.wrong(peer, now);
                     self.actions.push(Action::Leave(session));
                     self.avoid(peer, now);
                 }
-                NoticeKind::Alive => {}
+                NoticeKind::Alive => {
+                    parent.link.complete_us = complete_us;
+                    if complete_us <= mine_us {
+                        parent.withholds_since = None;
+                    } else {
+                        parent.withholds_since.get_or_insert(now);
+                    }
+                }
                 NoticeKind::Move => {
                     parent.leaving = true;
                     let to = candidates.into_iter().next();
+                    if parent.link.peer == root
+                        && let Some(to) = &to
+                    {
+                        up.records.entry(root).or_default().named.push(to.peer);
+                    }
                     up.handover = to.map(|to| (to, now + HANDOVER));
                 }
                 _ => return Err(Violation::Malformed),
@@ -535,7 +653,7 @@ impl Swarm {
                     let path = mem::take(&mut standby.path);
                     up.standbys.retain(|standby| standby.session != session);
                     self.actions.push(Action::Leave(session));
-                    self.learn(&path, candidates);
+                    self.learn(&path, candidates, now);
                 }
                 _ => return Err(Violation::Malformed),
             }
@@ -584,6 +702,7 @@ impl Swarm {
             NoticeKind::Accepted | NoticeKind::AcceptedLater if asking.subscribe => {
                 let link = Peer {
                     path,
+                    moved: now,
                     heard: now,
                     ..asking.link
                 };
@@ -595,6 +714,7 @@ impl Swarm {
             NoticeKind::Ready if !asking.subscribe => {
                 let link = Peer {
                     path,
+                    moved: now,
                     heard: now,
                     ..asking.link
                 };
@@ -606,18 +726,32 @@ impl Swarm {
                 } else {
                     self.actions.push(Action::Leave(session));
                     self.avoid(peer, now);
-                    self.learn(&link.path, candidates);
+                    self.learn(&link.path, candidates, now);
                 }
             }
             NoticeKind::Refused => {
                 self.actions.push(Action::Leave(session));
                 self.avoid(peer, now);
+                let needs_parent = self.needs_parent(now);
+                let mut named = candidates.iter().map(|other| &other.peer);
+                let is_wronged = needs_parent && named.any(|other| self.is_accused(other, now));
                 if let Some(up) = &mut self.up {
+                    let is_root = peer == up.root.peer;
+                    let insists = is_root && is_wronged && now < up.last_new + HOPEFUL;
+                    if is_root {
+                        up.insists = insists;
+                        up.has_news |= insists;
+                    } else if needs_parent && path != [up.root.peer, peer] {
+                        up.wrong(peer, now);
+                    }
                     let record = up.records.entry(peer).or_default();
+                    if insists {
+                        record.avoid_until = now + INSIST_RETRY;
+                    }
                     record.refused_at = Some(now);
                     record.named = candidates.iter().map(|other| other.peer).collect();
                 }
-                self.learn(&path, candidates);
+                self.learn(&path, candidates, now);
             }
             NoticeKind::UnknownTrack => {
                 up.root_unknown |= up.root.peer == peer;
@@ -649,8 +783,10 @@ impl Swarm {
             since,
             leaving: false,
             brought: None,
+            withholds_since: None,
         };
         up.handover = None;
+        up.insists = false;
         let Some(old) = up.parent.replace(parent) else {
             return;
         };
@@ -677,7 +813,7 @@ impl Swarm {
         let Some(up) = &self.up else { return false };
         up.parent
             .as_ref()
-            .is_none_or(|parent| parent.is_useless(now))
+            .is_none_or(|parent| parent.is_useless(now, up.is_top(&parent.link)))
     }
 
     /// A standby below this node, or below the parent it would replace, fails together with it. Below the publisher
@@ -707,7 +843,9 @@ impl Swarm {
     fn tend_parent(&mut self, now: Millis) {
         let needs_parent = self.needs_parent(now);
         let liar = self.up.as_mut().filter(|_| needs_parent).and_then(|up| {
-            let (former, _) = up.former.take_if(|(former, _)| !former.is_useless(now))?;
+            let (former, _) = up
+                .former
+                .take_if(|(former, _)| !former.is_useless(now, false))?;
             up.parent.replace(former)
         });
         if let Some(liar) = liar {
@@ -720,6 +858,17 @@ impl Swarm {
         let Some(up) = &mut self.up else { return };
 
         up.started.get_or_insert(now);
+        if let Some(parent) = up.parent.as_ref().filter(|parent| !parent.leaving) {
+            let is_top = up.is_top(&parent.link);
+            let record = up.records.entry(parent.link.peer).or_default();
+            if !needs_parent {
+                record.wronged_at = None;
+            } else if record.wronged_at.is_none() && is_top {
+                record.wronged_at = Some(now);
+                up.has_news = true;
+                up.claims = true;
+            }
+        }
         if let Some(parent) = &up.parent
             && !needs_parent
             && now > parent.since + PROVEN
@@ -770,8 +919,10 @@ impl Swarm {
         };
         let is_wanted = |standby: &&Peer| {
             let is_wanted = if needs_parent {
-                // One that has nothing new starves together with this node.
-                up.handover.is_none() && standby.complete_us > up.complete_us
+                // One that has nothing new starves together with this node. It still is the better place to wait,
+                // unless there is a slot next to the publisher to be had.
+                let is_ahead = standby.complete_us > up.complete_us;
+                up.handover.is_none() && !up.claims && (is_ahead || !up.insists)
             } else {
                 is_ahead(standby)
             };
@@ -795,18 +946,23 @@ impl Swarm {
         };
         let ask = self.ask(needs_parent, &to.peer, now);
         let Some(up) = &mut self.up else { return };
+        up.has_news &= to.peer != up.root.peer;
+        up.claims &= to.peer != up.root.peer;
         let session = ParentId(up.next_session);
         up.next_session += 1;
         let link = Peer {
             session,
             peer: to.peer,
+            addrs: to.addrs.clone(),
             path: Vec::new(),
+            moved: now,
             heard: now,
             ahead_since: None,
             complete_us: 0,
         };
         self.actions.push(Action::Connect { session, to, ask });
-        self.expect(link, needs_parent, false, now + CONNECT);
+        let patience = if needs_parent { CONNECT_NOW } else { CONNECT };
+        self.expect(link, needs_parent, false, now + patience);
     }
 
     fn expect(&mut self, link: Peer, subscribe: bool, is_upgrade: bool, deadline: Millis) {
@@ -829,12 +985,21 @@ impl Swarm {
         let in_vain = named.iter();
         let in_vain = in_vain.filter(|peer| is_desperate && self.was_in_vain(peer, now, 0));
         // A hostile peer keeps its slot until its parent hears of it, since it only attacks its children.
-        let accused = self.barred.newest_first().chain(in_vain);
+        let records = self.up.iter().flat_map(|up| &up.records);
+        let wronged = records.filter(|(_, record)| record.is_wronged(now));
+        let wronged = wronged.map(|(peer, _)| peer);
+        let accused = wronged.chain(self.barred.newest_first()).chain(in_vain);
         Ask {
             subscribe,
             slots: self.slots,
             accused: accused.copied().take(MAX_NAMED).collect(),
         }
+    }
+
+    /// Whether the peer broke the rules, or lately failed this node next to the publisher.
+    fn is_accused(&self, peer: &PeerId, now: Millis) -> bool {
+        let record = self.record(peer);
+        self.barred.contains(peer) || record.is_some_and(|record| record.is_wronged(now))
     }
 
     fn record(&self, peer: &PeerId) -> Option<&Record> {
@@ -877,6 +1042,12 @@ impl Swarm {
         if let Some((to, _)) = up.handover.as_ref().filter(|_| needs_parent) {
             return Some(to.clone()).filter(|to| usable(up, &to.peer));
         }
+        if up.has_news && usable(up, &up.root.peer) {
+            return Some(up.root.clone());
+        }
+        if up.insists && needs_parent {
+            return None;
+        }
         while let Some(to) = up.untried.pop() {
             if usable(up, &to.peer) && !known(up, &to.peer) {
                 return Some(to);
@@ -893,17 +1064,21 @@ impl Swarm {
     }
 
     /// Remembers where a node sent this one, unless that part of the tree hangs from this node or its parent.
-    fn learn(&mut self, path: &[PeerId], mut candidates: Vec<Candidate>) {
+    fn learn(&mut self, path: &[PeerId], mut candidates: Vec<Candidate>, now: Millis) {
         /// Far more than a search leaves behind among honest nodes.
         const MAX_UNTRIED: usize = 64;
 
+        let needs_parent = self.needs_parent(now);
         let Some(up) = &mut self.up else { return };
         let parent = up.parent.as_ref().map(|parent| parent.link.peer);
         let shared = parent.filter(|parent| *parent != up.root.peer);
         if path.contains(&self.me) || shared.is_some_and(|parent| path.contains(&parent)) {
             return;
         }
-        self.random.shuffle(&mut candidates);
+        // The last ones named are standbys, which a node in need tries first. They are on another branch.
+        if up.last_new == 0 || !needs_parent {
+            self.random.shuffle(&mut candidates);
+        }
         for candidate in candidates {
             up.untried.retain(|known| known.peer != candidate.peer);
             up.untried.push(candidate);
@@ -943,6 +1118,26 @@ impl Swarm {
 }
 
 impl Up {
+    /// Whether the peer is a child of the publisher, by its own word or by that of the publisher when last asked.
+    fn is_top(&self, link: &Peer) -> bool {
+        link.path == [self.root.peer, link.peer] || self.is_named_top(&link.peer)
+    }
+
+    fn is_named_top(&self, peer: &PeerId) -> bool {
+        let root = self.records.get(&self.root.peer);
+        root.is_some_and(|root| root.named.contains(peer))
+    }
+
+    /// Accuses a child of the publisher that says it is elsewhere. While the stream still flows, it may only be that
+    /// the peer has yet to take the place.
+    fn wrong(&mut self, peer: PeerId, now: Millis) {
+        if self.is_named_top(&peer) && now > self.last_new + FRESH {
+            self.records.entry(peer).or_default().wronged_at = Some(now);
+            self.has_news = true;
+            self.handover.take_if(|(to, _)| to.peer == peer);
+        }
+    }
+
     /// The parent, or the one before it while it stays.
     fn parent_at(&mut self, session: ParentId) -> Option<&mut Parent> {
         let former = self.former.as_mut().map(|(former, _)| former);
@@ -966,11 +1161,25 @@ impl Up {
     }
 }
 
+impl Record {
+    fn is_wronged(&self, now: Millis) -> bool {
+        self.wronged_at.is_some_and(|at| now < at + ACCUSABLE)
+    }
+}
+
 impl Parent {
-    fn is_useless(&self, now: Millis) -> bool {
+    /// Whether to look for another one. `is_top` if this one is next to the publisher.
+    fn is_useless(&self, now: Millis, is_top: bool) -> bool {
+        let quiet_since = self.since.max(self.brought.unwrap_or(0));
+        let due = match self.withholds_since {
+            // It may only just have got there.
+            _ if is_top => self.link.moved.max(quiet_since) + PROMPT,
+            Some(since) => since.max(quiet_since) + STARVED,
+            None => quiet_since + PATIENT,
+        };
         self.leaving
             || now > self.link.heard + SILENT
-            || now > self.since.max(self.brought.unwrap_or(0)) + STARVED
+            || now > due.min(quiet_since + PATIENT + STARVED)
             || self.link.path.len() >= MAX_PATH
     }
 }

@@ -275,6 +275,7 @@ impl Node {
                 self.parents.remove(&session);
             }
             Action::Notify(child, notice) => self.command(child, Command::Notify(notice)),
+            Action::Dismiss(child, notice) => self.command(child, Command::Dismiss(notice)),
             Action::Serve {
                 child,
                 notice,

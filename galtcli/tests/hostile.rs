@@ -87,10 +87,14 @@ fn notice(kind: NoticeKind) -> Vec<u8> {
 }
 
 fn subscribe() -> Vec<u8> {
+    request(0, Vec::new())
+}
+
+fn request(slots: u8, accused: Vec<PeerId>) -> Vec<u8> {
     let ask = Ask {
         subscribe: true,
-        slots: 0,
-        accused: Vec::new(),
+        slots,
+        accused,
     };
     Request {
         track: track(),
@@ -189,12 +193,21 @@ type Control = (SendStream, RecvStream);
 
 /// Asks `to` for the stream and waits until it is accepted.
 async fn subscribe_to(from: &Endpoint, to: &Endpoint) -> anyhow::Result<(Connection, Control)> {
+    let (conn, control, answer) = ask(from, to, subscribe()).await?;
+    assert_eq!(answer, NoticeKind::Accepted);
+    Ok((conn, control))
+}
+
+async fn ask(
+    from: &Endpoint,
+    to: &Endpoint,
+    request: Vec<u8>,
+) -> anyhow::Result<(Connection, Control, NoticeKind)> {
     let conn = dial(from, to).await?;
-    let (mut request, mut reply) = conn.open_bi().await?;
-    write_control(&mut request, &subscribe()).await?;
+    let (mut requests, mut reply) = conn.open_bi().await?;
+    write_control(&mut requests, &request).await?;
     let answer = Notice::decode(&read_control(&mut reply).await?).context("no answer")?;
-    assert_eq!(answer.kind, NoticeKind::Accepted);
-    Ok((conn, (request, reply)))
+    Ok((conn, (requests, reply), answer.kind))
 }
 
 /// Sends a good group 0, then `bad`. The viewer must play group 0 and nothing else, drop the peer and stay away.
@@ -638,6 +651,50 @@ async fn a_node_that_stops_resets_its_groups() -> anyhow::Result<()> {
     let ended = timeout(LIMIT, group.read_to_end(1 << 20)).await?;
     assert!(matches!(ended, Err(ReadToEndError::Read(_))), "{ended:?}");
     Ok(())
+}
+
+/// Two peers accuse a child. It gets no more of the group under way, is told where to go, and has to leave.
+#[tokio::test]
+async fn an_accused_child_is_cut_off() -> anyhow::Result<()> {
+    let publisher = endpoint().await?;
+    let peers = [endpoint().await?, endpoint().await?, endpoint().await?];
+    let [accused, first, second] = &peers;
+    let cache = Arc::new(LiveCache::default());
+    cache.push(frame(0, 0, Flags::NONE));
+    let test = async {
+        let (conn, mut control, answer) = ask(accused, &publisher, request(2, Vec::new())).await?;
+        assert_eq!(answer, NoticeKind::Accepted);
+        let mut group = conn.accept_uni().await?;
+        group.read_exact(&mut [0; 13 + FRAME_HEADER_LEN]).await?;
+        let accusation = || request(2, vec![candidate(accused).peer]);
+        let one = ask(first, &publisher, accusation()).await?;
+        assert_eq!(one.2, NoticeKind::Refused);
+        let two = ask(second, &publisher, accusation()).await?;
+        // Later only in name: that notice says for whom to hold a slot.
+        assert_eq!(two.2, NoticeKind::AcceptedLater);
+        cache.push(frame(0, 1, Flags::END_OF_GROUP));
+
+        let ended = group.read_to_end(1 << 20).await;
+        assert!(matches!(ended, Err(ReadToEndError::Read(_))), "{ended:?}");
+        let told = loop {
+            let notice = Notice::decode(&read_control(&mut control.1).await?);
+            let notice = notice.context("not a notice")?;
+            if notice.kind != NoticeKind::Alive {
+                break notice;
+            }
+        };
+        assert_eq!(told.kind, NoticeKind::Move);
+        assert_eq!(told.candidates[0].peer, candidate(second).peer);
+        conn.closed().await;
+        anyhow::Ok(())
+    };
+    timeout(LIMIT, async {
+        tokio::select! {
+            result = publish(&publisher, &cache, 1) => anyhow::bail!("stopped too soon: {result:?}"),
+            result = test => result,
+        }
+    })
+    .await?
 }
 
 /// The parent goes away in the middle of a group and the next one has the rest. The child gets the group once, whole.

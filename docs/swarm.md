@@ -62,22 +62,34 @@ Every node applies these rules on its own. Nobody sees the whole tree.
 - **Capacity.** The upload a node is told to give decides its slots: one for each copy of the stream that fits with
   room for overhead. At 12 or 10 Mbit/s that is two copies of a 4 Mbit/s stream. A node without a free slot, or
   without live frames of its own, refuses.
-- **Referral.** A refusal names children of the node that can serve others. The caller asks those, then theirs, and
-  starts again from the publisher when it runs out.
+- **Referral.** A refusal names children of the node that can serve others, and the node's own standbys, which hang from
+  another branch. The caller asks those, then theirs, and starts again from the publisher when it runs out. If it has no
+  parent, it asks the standbys first.
 - **Leeches.** A newcomer that can serve others takes the slot of a child that cannot. The old child gets its last
   groups from the node while it moves below the newcomer, which holds a slot for it.
 - **Standbys.** A node keeps two other nodes connected that have a free slot. They do not depend on each other, on its
   parent (unless that is the publisher) or on the node itself.
-- **Switching.** A node leaves a parent that has sent nothing for 0.6 seconds, or no new frame for 1.2 seconds. It
-  turns to the standby that is furthest ahead, or searches if none is ahead of itself. It also leaves a working parent
-  for a standby whose progress stays more than a second ahead of its own, and moves back if that one does not deliver.
-  So a parent that is slow, or keeps back some of the frames, is left as well. If everyone is late, nobody moves.
+- **Switching.** A node leaves a parent that has sent nothing for 0.6 seconds. One that is there but brings no new frame
+  is left after 0.7 seconds if it is a child of the publisher, which always has the stream, and otherwise 1.2 seconds
+  after it first says that it has more than the node. A parent that has nothing new either is itself looking for one.
+  It keeps its children for 2.4 seconds, and may take new ones, because the tree heals faster if only the node next to
+  the fault moves.
+- **Where to.** A node without a parent turns to the standby that is furthest ahead, or to one that waits like itself.
+  It also leaves a working parent for a standby whose progress stays more than a second ahead of its own, and moves back
+  if that one does not deliver. So a parent that is slow, or keeps back some of the frames, is left as well. If everyone
+  is late, nobody moves.
 - **No loops.** A node refuses a peer that is on its own path, and leaves a parent whose path contains the node.
 - **Failures.** A node that failed is left alone for 1 second, then 2, 4 and so on up to a minute. For the publisher
   the limit is 8 seconds. A peer that takes a child and sends it nothing starts at 16 seconds.
-- **Accusations.** A request names peers that the caller barred. It also names peers that failed it or led nowhere, if
-  the caller has had no new frame for 5 seconds and can serve others. The parent of such a peer gives the caller its
-  slot, once per caller. The accused becomes the caller's child, so a false accusation does not cut it off.
+- **Accusations.** A request names peers that the caller barred, and children of the publisher that brought it nothing.
+  It also names peers that failed it or led nowhere, if the caller has had no new frame for 5 seconds and can serve
+  others. Who is a child of the publisher, a node learns from the publisher as well, since a liar may hide it.
+- **Slots of the accused.** A node gives a child's slot to a caller that accuses it if a second peer does too. If the
+  caller is accused itself, others have 0.6 seconds to come first. Both accusers and the accused have then used up their
+  word at this node, so none of them can win a slot there by accusing again. The accused is cut off at once and told to
+  move to the caller, so a false accusation costs it a level and not the stream.
+- **Claiming a slot.** A node whose parent failed next to the publisher goes to the publisher before anything else. It
+  waits there for up to 2.5 seconds after its last frame, as long as the publisher still names a peer that it accuses.
 
 What a peer says about its path, capacity, progress or children is never verified. A lie can cost a node time. It
 cannot make the node accept a bad frame, and only new verified frames keep a parent.
