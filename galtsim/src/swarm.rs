@@ -301,11 +301,14 @@ impl Node {
         NodeLog::parse(&self.log_text()).with_context(|| format!("bad log from {}", self.name))
     }
 
-    /// The publisher's link comes before its log.
+    /// The publisher's link comes before its log, and the summary of a viewer that ended by itself after it.
     fn log_text(&self) -> String {
         let text = self.stdout.text();
-        let log = text.find("node,").map(|start| text[start..].to_owned());
-        log.unwrap_or_default()
+        let lines = text.split_inclusive('\n');
+        lines
+            .skip_while(|line| !line.starts_with("node,"))
+            .take_while(|line| !line.contains(" frames arrived within "))
+            .collect()
     }
 
     fn has_frames(&self) -> bool {
