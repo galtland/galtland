@@ -3,41 +3,47 @@
 galtland is an experiment in peer-to-peer live streaming: viewers carry a signed stream to each other, without
 trusting each other. It is a research prototype. Do not rely on it for anything.
 
-Viewers on ordinary connections, behind home routers and on phone-like links, pass a live stream on among themselves.
-That was measured on a simulated network. There is no camera, codec, player, browser support, app, discovery or payment
-yet. The media is a generated test signal.
+You stream from OBS, share a link, and others watch it in a window. Viewers on ordinary connections and behind home
+routers pass the stream on among themselves, so the publisher uploads it only two or three times. How well that works
+was measured mostly on a simulated network, and between two real homes. It runs on Linux. There is no app for phones or
+browsers, no discovery, recording or payment.
 
-## Layout
+## Stream from OBS
 
-- `galtcore`: identifiers, signing, wire format and per-peer checks. No I/O, and it builds for
-  `wasm32-unknown-unknown`.
-- `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
-- `galtsim`: runs real `galt` processes on a simulated network and judges what they measured. It needs unprivileged
-  user namespaces, not root.
-- [docs/swarm.md](docs/swarm.md): the protocol, what it protects against, what it does not, and measured results.
-
-## Try it
-
-Publish a generated 4 Mbit/s test signal. The first line printed is a link:
+You need [Nix](https://nixos.org/download/) with flakes, and OBS. In this repository:
 
 ```sh
 nix develop
-cargo run --release --bin galt -- publish
+cargo run --release --bin galt -- publish --rtmp --key ~/my-channel.key
 ```
 
-Watch it from another terminal, or from a machine on another network:
+It prints the link to share, and the server and stream key to enter in OBS under Settings > Stream, with the service
+"Custom...". Then open Settings > Output, choose the Output Mode "Advanced", and set the Keyframe Interval to 1 s. Press
+Start Streaming.
+
+The link stays the same when OBS stops and starts again. With `--key FILE` the stream key does too, even after a restart
+of `galt`. The video has to be H.264 and the audio AAC, which are the defaults of OBS. `galt` says so if something does
+not fit. Say `--bitrate` if you send more than 4 Mbit/s, and `--upload-kbit` if you can upload more or less than 12
+Mbit/s.
+
+Without `--rtmp`, `publish` sends a generated test signal without a picture.
+
+## Watch
 
 ```sh
+nix develop
+cargo run --release --bin galt -- play 'galt:...'
+```
+
+A window opens with the first picture. Close it to stop. `galt` shows the picture with `mpv`, which the dev shell brings
+along.
+
+A viewer that says how much it can upload also passes the stream on to others. `watch` does the same without a window
+and prints how many frames arrived in time, and `relay` only passes on:
+
+```sh
+cargo run --release --bin galt -- play 'galt:...' --upload-kbit 10000
 cargo run --release --bin galt -- watch 'galt:...'
-```
-
-When it ends, or on Ctrl-C, `watch` prints how many frames arrived in time, the longest gap, and whether the path was
-direct.
-
-A viewer that says how much it can upload also passes the stream on to others. A relay does the same without playing:
-
-```sh
-cargo run --release --bin galt -- watch 'galt:...' --upload-kbit 10000
 cargo run --release --bin galt -- relay 'galt:...' --upload-kbit 10000
 ```
 
@@ -52,6 +58,17 @@ connection. If yours allows none, `galt` says so and exits.
 `--relay URL` names relays of your own. A node contacts no others, so all nodes of a broadcast need the same list.
 `--no-relay` contacts none, for nodes with public addresses or on one network. The clocks of all computers must be
 right to about 2 seconds.
+
+## Layout
+
+- `galtcore`: identifiers, signing, wire and media formats, and per-peer checks. No I/O, and it builds for
+  `wasm32-unknown-unknown`.
+- `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
+- `galtsim`: runs real `galt` processes on a simulated network and judges what they measured. It needs unprivileged
+  user namespaces, not root.
+- [docs/media.md](docs/media.md): what is taken from OBS, the media format, the player, and what a hostile publisher can
+  do.
+- [docs/swarm.md](docs/swarm.md): the protocol, what it protects against, what it does not, and measured results.
 
 ## Development
 

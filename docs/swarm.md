@@ -7,7 +7,8 @@ How galtland nodes pass a signed live stream to each other, what that protects a
 - **Channel**: an Ed25519 key pair that signs media. It is unrelated to the key that identifies a node.
 - **Broadcast**: one run of a channel. Its id always exceeds those of earlier runs.
 - **Frame**: one unit of media, with a track, group number, frame number, publisher timestamp and payload.
-- **Group**: consecutive frames that start where a viewer can join. One second long.
+- **Group**: consecutive frames that start where a viewer can join. One second long in the test signal, and as long as
+  the key frames are apart in [video](media.md), 2 seconds at most.
 - **Part**: five consecutive frames of a group, or fewer at its end. Each part travels on its own.
 - **Node**: the publisher, a viewer or a relay node (`galt relay`), which is a viewer that does not play.
 - **Relay server**, or **relay** for short: a public server that introduces nodes to each other. It is no node, and it
@@ -38,15 +39,17 @@ Links and nodes of earlier versions are not supported.
    parent sends frames as they arrive. Parts start at frames 0, 5, 10 and so on. Only the first part of a group that a
    new parent continues may start in between, at the frame the child asked for.
 
-A new viewer starts at the first frame of a group, the newest one if that has just begun or else the next.
+A new viewer starts at the first frame of a group: the newest one if that has just begun, or if the next would be more
+than about a second away, and otherwise the next.
 
 A parent resets the stream of a part when the first frame in it is 5 seconds old. At 30 frames per second every frame
 thus has at least 4.87 seconds to arrive. Older parts are sent before newer ones. Parts can overtake each other on the
 way, so the child puts them in order again. If one was reset, the frames after it in that group are of no use, and the
 child stops their streams. A slow viewer therefore loses the ends of groups and never delays another.
 
-A node holds the 16 newest groups at most, and drops one when its newest frame is 5 seconds old. A peer can have 64
-streams open on a connection, enough for 5 seconds of 60 frames per second, and 20 MB on them that were not read yet.
+A node holds the 16 newest groups at most, and drops one when its newest frame is 5 seconds old. A peer can have 128
+streams open on a connection, enough for 5 seconds of 60 pictures and 47 pieces of sound per second, and 20 MB on them
+that were not read yet.
 
 ### Home routers
 
@@ -63,6 +66,11 @@ messages on. Then both send, and the connection moves to the direct path. The ir
 - **Reach.** A node learns from the relays how others see it. It is **open** if its public address is its own,
   **confined** if its router uses another port for each destination (symmetric NAT), and **usual** otherwise. A confined
   node can have a direct path only to an open one. Nodes do not refer it to others, and it serves nobody.
+- **Asking early.** Finding all this out takes 3 seconds if one of the relays is slow. A node waits 0.7 seconds for it
+  and then asks for the stream. What it learns later it tells its parent, which names it to others.
+- **Refused through a relay.** A node that was refused before there was a direct path keeps the connection for up to 1.5
+  seconds, until there is one. iroh looks for a path to the same node only every 5 seconds, so without this the next
+  requests to that node had no chance.
 - **Slots for confined nodes.** Each node remembers the last six open nodes that asked it for something, and names those
   to confined ones. An open viewer gives a confined node the slot of a child that can go elsewhere. The publisher makes
   no such exception.
@@ -136,6 +144,9 @@ Every node applies these rules on its own. Nobody sees the whole tree.
   caller is accused itself, others have 0.6 seconds to come first. Both accusers and the accused have then used up their
   word at this node, so none of them can win a slot there by accusing again. The accused is cut off at once and told to
   move to the caller, so a false accusation costs it a level and not the stream.
+- **Silent children.** If a node itself has heard nothing for 0.6 seconds from a child that a caller accuses, not even
+  an acknowledgement, then the child is gone and its slot is free at once. That takes no second accuser. Without this,
+  the only child of a publisher with one slot blocked it for 3 seconds after a crash.
 - **Claiming a slot.** A node whose parent failed next to the publisher goes to the publisher before anything else. It
   waits there for up to 2.5 seconds after its last frame, as long as the publisher still names a peer that it accuses.
 
@@ -407,12 +418,22 @@ What a viewer used in the window of `phone`, the worst of its group:
   wakeups per second. Over real links packets arrive one by one, so a phone still wakes about 450 times a second. What
   that costs a battery was not measured.
 
-**Another network.** 66 seconds after the start of the window one phone gets a new address behind a new router, and its
-old paths are dead. It went on after 2.04, 2.17 and 2.28 seconds. iroh notices after about 0.3 seconds, and reaching the
-relay again takes 0.8, or 1.4 if a packet is lost.
+**Another network**, in `phone`. 66 seconds after the start of the window one phone gets a new address behind a new
+router, and its old paths are dead. It went on after 2.04, 2.17 and 2.28 seconds. iroh notices after about 0.3 seconds,
+and reaching the relay again takes 0.8, or 1.4 if a packet is lost.
+
+This does not show whether two rules above work. Without the rule for another network the phone was still back after
+2.10 seconds, since a standby happened to have a slot, and without the rule for silent parents after 1.84 seconds, since
+iroh reports a dead path as well. Small cases show both: a test of the decision logic takes all connections from a node
+and expects it to ask its old parent, and in `vanish` a build that does not notice silence fails.
 
 `galt` builds for 64-bit ARM Linux with `scripts/check-arm64.sh`, which is not part of `scripts/ci-local.sh`. It was not
 run on such a machine.
+
+### Real home networks
+
+On 2026-12-25 a viewer in one home network watched a publisher in another, over the internet and with the public relays,
+for 10 minutes of the test signal. All 18,160 frames arrived, over a direct path, with a longest gap of 0.08 seconds.
 
 ### Time to the first frame
 
@@ -554,8 +575,8 @@ Measured with `small` and one seed, before nodes served each other:
 
 ## What was not tested
 
-- Real networks and routers. Everything here ran on simulated links on one machine, with one shared clock and over
-  IPv4. The routers are models of common kinds.
+- Many real networks and routers. Only the pair of [real home networks](#real-home-networks) was. Everything else ran on
+  simulated links on one machine, with one shared clock and over IPv4. The routers there are models of common kinds.
 - A real phone, its battery, and mobile operating systems, which stop programs in the background.
 - Routers that open a port on request (UPnP and the like). Nodes do not ask for it.
 - How fairly the congestion controller shares a link with other traffic.
