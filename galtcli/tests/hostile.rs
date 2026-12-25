@@ -44,7 +44,7 @@ fn track() -> Track {
 async fn endpoint() -> anyhow::Result<Endpoint> {
     bind(NetConfig {
         bind: Some(([127, 0, 0, 1], 0).into()),
-        no_offload: false,
+        ..NetConfig::default()
     })
     .await
 }

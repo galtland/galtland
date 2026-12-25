@@ -17,6 +17,11 @@ pub struct BroadcastId(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerId(pub [u8; 32]);
 
+/// Which relay server introduces a node: the start of the BLAKE3 hash of its URL. It can be looked up in a list of known
+/// relays, but not turned into an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RelayId(pub [u8; 8]);
+
 /// What a viewer subscribes to. Every signature covers all of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Track {
@@ -35,6 +40,15 @@ impl ChannelKey {
 
     pub fn id(&self) -> ChannelId {
         ChannelId(self.0.verifying_key().to_bytes())
+    }
+}
+
+impl RelayId {
+    pub fn of(url: &str) -> Self {
+        let hash = blake3::hash(url.as_bytes());
+        let mut id = [0; 8];
+        id.copy_from_slice(&hash.as_bytes()[..8]);
+        Self(id)
     }
 }
 

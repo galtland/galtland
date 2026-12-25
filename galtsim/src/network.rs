@@ -5,7 +5,9 @@ use std::net::Ipv4Addr;
 use std::process::Command;
 
 use anyhow::{Context, ensure};
-use patchbay::{Device, IfaceConfig, Lab, LinkCondition, LinkDirection, NodeId, RouterPreset};
+use patchbay::{
+    Device, IfaceConfig, IpSupport, Lab, LinkCondition, LinkDirection, NodeId, RouterPreset,
+};
 use serde::Serialize;
 
 const IFACE: &str = "eth0";
@@ -34,7 +36,44 @@ impl Link {
     }
 }
 
-/// Nodes around one router that itself limits nothing. They reach each other only through it.
+/// What stands between a node and the network. All of it is IPv4: with IPv6 more pairs would connect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// A public address of its own.
+    Public,
+    /// One external port for all destinations, open to those it was used for.
+    Home,
+    /// Carrier-grade NAT as RFC 6888 wants it, which behaves the same.
+    Carrier,
+    /// Another random external port for each destination.
+    Symmetric,
+    /// Lets no UDP through but DNS, like the networks of some hotels.
+    NoUdp,
+}
+
+impl Access {
+    pub const ALL: [Self; 5] = [
+        Self::Public,
+        Self::Home,
+        Self::Carrier,
+        Self::Symmetric,
+        Self::NoUdp,
+    ];
+
+    fn router(self) -> Option<RouterPreset> {
+        match self {
+            Self::Public => None,
+            Self::Home => Some(RouterPreset::Home),
+            Self::Carrier => Some(RouterPreset::IspCgnat),
+            Self::Symmetric => Some(RouterPreset::IspCgnatSymmetric),
+            Self::NoUdp => Some(RouterPreset::Hotel),
+        }
+    }
+}
+
+/// Nodes around one router that itself limits nothing. They reach each other only through it, or through a router of
+/// their own that is connected to it.
 pub struct Network {
     lab: Lab,
     router: NodeId,
@@ -58,16 +97,30 @@ impl Network {
         })
     }
 
-    pub async fn add(&self, name: &str, link: Link) -> anyhow::Result<Device> {
-        let iface = IfaceConfig::routed(self.router)
+    pub async fn add_behind(
+        &self,
+        name: &str,
+        link: Link,
+        access: Access,
+    ) -> anyhow::Result<Device> {
+        let Some(preset) = access.router() else {
+            return self.add(name, link).await;
+        };
+        let router = self.lab.add_router(&format!("{name}-router"));
+        let router = router.preset(preset).ip_support(IpSupport::V4Only);
+        self.connect(name, link, router.build().await?.id()).await
+    }
+
+    async fn connect(&self, name: &str, link: Link, router: NodeId) -> anyhow::Result<Device> {
+        let iface = IfaceConfig::routed(router)
             .condition(link.condition(link.up_kbit), LinkDirection::Egress)
             .condition(link.condition(link.down_kbit), LinkDirection::Ingress);
-        let node = self
-            .lab
-            .add_device(name)
-            .iface(IFACE, iface)
-            .build()
-            .await?;
+        self.lab.add_device(name).iface(IFACE, iface).build().await
+    }
+
+    /// Adds a node with a public address.
+    pub async fn add(&self, name: &str, link: Link) -> anyhow::Result<Device> {
+        let node = self.connect(name, link, self.router).await?;
         let gateway = self.gateway;
         node.run_sync(move || route_through(gateway))?;
         Ok(node)

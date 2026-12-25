@@ -15,6 +15,7 @@ use iroh::endpoint::{
 use thiserror::Error;
 
 use crate::congestion::LossTolerantConfig;
+use crate::relays::Relays;
 
 /// Close code for an orderly end.
 pub const CLOSE_DONE: VarInt = VarInt::from_u32(0);
@@ -32,12 +33,13 @@ pub enum SessionError {
     Lost(#[from] anyhow::Error),
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NetConfig {
     /// Listen only here instead of on every interface.
     pub bind: Option<SocketAddr>,
     /// Hand packets to the kernel one by one instead of in batches.
     pub no_offload: bool,
+    pub relays: Relays,
 }
 
 /// Streams with media a peer may have open at once. Five seconds of 60 frames per second need 60.
@@ -45,9 +47,13 @@ pub const MAX_STREAMS: u32 = 64;
 /// Bytes a peer may send on one connection before they are read. Five seconds of 32 Mbit/s.
 pub const MAX_UNREAD: u32 = 20_000_000;
 
-/// Binds an endpoint that talks only to addresses it is given: no relay servers, no address lookup.
+/// Binds an endpoint that talks only to the relays in its list and to addresses it is given. No address lookup.
 pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
-    let NetConfig { bind, no_offload } = config;
+    let NetConfig {
+        bind,
+        no_offload,
+        relays,
+    } = config;
     /// Every connection carries something several times a second, so a vanished peer frees its slot this soon.
     const IDLE: Duration = Duration::from_secs(3);
     const KEEP_ALIVE: Duration = Duration::from_secs(1);
@@ -65,7 +71,9 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
         .build();
     let mut builder = Endpoint::builder(presets::Minimal)
         .alpns(vec![ALPN.to_vec()])
-        .transport_config(transport);
+        .transport_config(transport)
+        .relay_mode(relays.mode())
+        .ca_tls_config(relays.tls());
     if let Some(addr) = bind {
         builder = builder.clear_ip_transports().bind_addr(addr)?;
     }

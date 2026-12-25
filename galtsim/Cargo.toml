@@ -15,7 +15,10 @@ clap.workspace = true
 galtcli = { path = "../galtcli" }
 galtcore.workspace = true
 iroh.workspace = true
+iroh-relay = { version = "1.7.0", default-features = false, features = ["server"] }
 patchbay = { version = "0.8.0", default-features = false }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net"] }

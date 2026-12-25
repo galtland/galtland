@@ -8,6 +8,8 @@ mod host;
 mod links;
 mod measure;
 mod network;
+mod pairs;
+mod relay;
 mod report;
 mod swarm;
 
@@ -40,6 +42,8 @@ struct Cli {
 enum Name {
     /// Checks the simulated links themselves: rate, delay, loss and interface counters.
     Links,
+    /// Which routers let two nodes connect directly, and how long that takes.
+    Pairs,
     /// 50 viewers served by the publisher alone. Must fail the full-stream check.
     Control,
     /// 2 viewers served by the publisher. Must get the full stream in time.
@@ -104,6 +108,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     );
     let (verdict, report) = match scenario {
         Name::Links => links::run().await?,
+        Name::Pairs => pairs::run(seed, &dir).await?,
         Name::Control => swarm::run(&Scenario::control(), seed, &galt, &dir).await?,
         Name::Small => swarm::run(&Scenario::small(), seed, &galt, &dir).await?,
         Name::Tree => swarm::run(&Scenario::tree(), seed, &galt, &dir).await?,

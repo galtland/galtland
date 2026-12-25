@@ -97,6 +97,7 @@ impl Node {
         NetConfig {
             bind: self.bind,
             no_offload: self.no_offload,
+            ..NetConfig::default()
         }
     }
 }

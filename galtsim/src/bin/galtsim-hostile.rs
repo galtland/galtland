@@ -65,8 +65,8 @@ async fn main() -> anyhow::Result<()> {
         no_offload,
     } = Cli::parse();
     let endpoint = bind(NetConfig {
-        bind: None,
         no_offload,
+        ..NetConfig::default()
     })
     .await?;
     let track = Track {
