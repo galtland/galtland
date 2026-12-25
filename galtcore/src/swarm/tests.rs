@@ -220,6 +220,8 @@ impl World {
                         self.request(id, ask);
                     }
                 }
+                // Nobody moves in here.
+                Action::Tell { .. } => {}
                 Action::Leave(session) => {
                     if let Some(id) = self.dialed(index, session) {
                         self.post(id, Message::Closed(false));
@@ -1075,6 +1077,47 @@ fn a_node_with_a_new_network_asks_its_parent_first() {
     }
 }
 
+/// Relays may take longer to say where a node is than it takes to find a parent.
+#[test]
+fn a_node_that_is_located_late_can_still_be_found() {
+    let relay = Some(RelayId([1; 8]));
+    let mut world = World::new(0);
+    world.join(2, Nature::Honest);
+    world.run(1_000);
+    let now = world.now;
+    let node = &mut world.nodes[1].swarm;
+    assert_eq!(node.parent(), Some(peer(ROOT)));
+    node.locate(relay, Some(Reach::Open));
+    let actions = node.poll(now);
+    let [Action::Tell { ask, .. }] = &actions[..] else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(node.poll(now), [], "once is enough");
+
+    let root = &mut world.nodes[ROOT].swarm;
+    let child = *root.children.keys().next().expect("the node");
+    root.child_moved(child, Some(addr()), ask);
+    for reach in [Reach::Usual, Reach::Confined] {
+        let named = root.referrals(peer(9), reach);
+        assert!(named.iter().any(|named| named.relay == relay), "{named:?}");
+    }
+
+    // One that turns out to be confined has asked in vain.
+    let root = Candidate {
+        peer: peer(ROOT),
+        relay: None,
+        addrs: vec![addr()],
+    };
+    let mut confined = Swarm::new(peer(3), Some(root), 2, 0);
+    assert!(matches!(confined.poll(1)[..], [Action::Connect { .. }]));
+    confined.locate(relay, Some(Reach::Confined));
+    let actions = confined.poll(2);
+    assert!(
+        matches!(&actions[..], [Action::Leave(_), Action::Connect { ask, .. }] if ask.reach == Reach::Confined),
+        "{actions:?}"
+    );
+}
+
 /// Any one node with children vanishes from a settled swarm.
 #[test]
 fn children_of_a_vanished_node_recover_within_two_seconds() {
@@ -1112,7 +1155,7 @@ fn everyone_finds_a_parent_with_a_direct_path() {
         for reach in reaches {
             world.join(2, Nature::Honest);
             if let Some(node) = world.nodes.last_mut() {
-                node.swarm.locate(None, reach);
+                node.swarm.locate(None, Some(reach));
             }
             let pause = world.random.below(1_000);
             world.run(pause);
@@ -1149,7 +1192,7 @@ fn confined_nodes_take_the_slots_that_others_can_do_without() {
         world.run(1_000);
         let node = &mut world.nodes[usize::from(!root_is_asked)].swarm;
         node.slots = 1;
-        node.locate(None, if is_open { Reach::Open } else { Reach::Usual });
+        node.locate(None, Some(if is_open { Reach::Open } else { Reach::Usual }));
         if !root_is_asked {
             node.request(
                 ChildId(98),

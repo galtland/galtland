@@ -41,6 +41,9 @@ pub async fn run(
     mut requests: mpsc::UnboundedReceiver<Request>,
     events: mpsc::Sender<Event>,
 ) {
+    /// A little less than the other side waits.
+    const LINGER: Duration = Duration::from_millis(1_500);
+
     let result = async {
         let first = requests.recv().await.context("nothing to ask")?;
         let conn = tokio::select! {
@@ -48,6 +51,11 @@ pub async fn run(
             _ = requests.recv() => return Err(anyhow::anyhow!("given up").into()),
         };
         let result = talk(&conn, id, first, requests, &events).await;
+        if result.is_ok() && !is_direct(&conn) {
+            // The next connection to this peer can use a path that is found now. If this one closed first, iroh would not
+            // look for a path again for 5 seconds.
+            let _ = timeout(LINGER, becomes_direct(&conn)).await;
+        }
         match &result {
             Err(SessionError::Violation(violation)) => {
                 conn.close(CLOSE_VIOLATION, violation.to_string().as_bytes());
@@ -124,7 +132,10 @@ async fn talk(
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
                 write_control(&mut asking, &request.encode()).await?;
-                subscription = (request.ask.want == Want::Stream).then_some(request);
+                // A second one only says where this node is.
+                if subscription.is_none() && request.ask.want == Want::Stream {
+                    subscription = Some(request);
+                }
             }
             error = &mut reading => return Err(error),
             Some(notice) = notices.recv() => {

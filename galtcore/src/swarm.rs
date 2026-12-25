@@ -56,6 +56,8 @@ const INTRODUCE: Millis = 3_000;
 const INTRODUCE_NOW: Millis = 1_500;
 /// How long a relayed connection may take from the answer to a direct path. Measured: 0.2 to 0.7 s, 0.9 at worst.
 const PUNCH: Millis = 2_000;
+/// How long it may take relays to tell a node its own address, without which there is no such path.
+const LOCATE: Millis = 3_000;
 /// A standby that has the stream this much further than this node, without a hole, for so long makes the better parent.
 /// So a parent that is late or keeps some frames back is left, but not when everyone is late: moving makes that worse.
 const AHEAD_US: u64 = 1_000_000;
@@ -116,6 +118,8 @@ pub enum Action {
     },
     /// Subscribe over an open connection.
     Subscribe { session: ParentId, ask: Ask },
+    /// Send the request again, only because it says where this node is.
+    Tell { session: ParentId, ask: Ask },
     /// Close a connection this node opened.
     Leave(ParentId),
     /// Send the notice.
@@ -139,6 +143,8 @@ pub struct Swarm {
     reach: Reach,
     /// Where others can ask for this node.
     relay: Option<RelayId>,
+    /// Whether relays have told by now how others can reach this node.
+    is_located: bool,
     barred: PeerSet,
     random: Random,
     children: BTreeMap<ChildId, Child>,
@@ -235,6 +241,8 @@ struct Peer {
 
 struct Parent {
     link: Peer,
+    /// Where this node is, as the parent knows it.
+    told: (Option<RelayId>, Reach),
     /// New frames are due from this moment on.
     since: Millis,
     leaving: bool,
@@ -246,6 +254,7 @@ struct Parent {
 
 struct Asking {
     link: Peer,
+    told: (Option<RelayId>, Reach),
     subscribe: bool,
     /// Whether the present parent would do.
     is_upgrade: bool,
@@ -273,6 +282,7 @@ impl Swarm {
             slots,
             reach: Reach::default(),
             relay: None,
+            is_located: false,
             barred: PeerSet::default(),
             random: Random(seed),
             children: BTreeMap::new(),
@@ -307,10 +317,19 @@ impl Swarm {
     }
 
     /// How others can reach this node, as far as it knows by now.
-    pub fn locate(&mut self, relay: Option<RelayId>, reach: Reach) {
+    pub fn locate(&mut self, relay: Option<RelayId>, reach: Option<Reach>) {
+        let was_confined = self.reach == Reach::Confined;
+        self.is_located = reach.is_some();
         self.relay = relay;
-        self.reach = reach;
-        if reach == Reach::Confined {
+        self.reach = reach.unwrap_or_default();
+        if self.reach == Reach::Confined {
+            if !was_confined
+                && let Some(up) = &mut self.up
+                && let Some(asking) = up.asking.take()
+            {
+                // The other side would have refused, had it known.
+                self.actions.push(Action::Leave(asking.link.session));
+            }
             // Only open nodes could be its children. They have better choices, and if one of them hung from here, then
             // both would lose the stream at the same time, with nowhere to go.
             self.slots = 0;
@@ -378,6 +397,7 @@ impl Swarm {
     /// Decides what is due. Call it after every event, and often enough in between to notice silence.
     pub fn poll(&mut self, now: Millis) -> Vec<Action> {
         self.tend_parent(now);
+        self.tell_parent(now);
         // Standbys count on a slot and a live stream here.
         let needs_parent = self.needs_parent(now);
         for id in self.with_role(Role::Standby) {
@@ -436,12 +456,7 @@ impl Swarm {
             relay: ask.relay,
             addrs: addr.into_iter().collect(),
         };
-        if ask.reach == Reach::Open && ask.slots > 0 {
-            self.open.retain(|known| known.peer != peer);
-            self.open.push(newcomer.clone());
-            let excess = self.open.len().saturating_sub(MAX_NAMED - STANDBYS);
-            self.open.drain(..excess);
-        }
+        self.note_open(&newcomer, ask);
 
         if ask.want == Want::Stream {
             // The peer is back on a new connection, so the old one is dead or pointless.
@@ -546,6 +561,27 @@ impl Swarm {
             self.actions.push(Action::Notify(victim.child, notice));
         }
         self.children.insert(id, child(newcomer, Role::Served));
+    }
+
+    /// A child that has the stream says where it is now, and connected from `addr`.
+    pub fn child_moved(&mut self, id: ChildId, addr: Option<SocketAddr>, ask: &Ask) {
+        let Some(child) = self.children.get_mut(&id) else {
+            return;
+        };
+        (child.slots, child.reach) = (ask.slots, ask.reach);
+        child.candidate.relay = ask.relay;
+        child.candidate.addrs = addr.into_iter().collect();
+        let candidate = child.candidate.clone();
+        self.note_open(&candidate, ask);
+    }
+
+    fn note_open(&mut self, candidate: &Candidate, ask: &Ask) {
+        if ask.reach == Reach::Open && ask.slots > 0 {
+            self.open.retain(|known| known.peer != candidate.peer);
+            self.open.push(candidate.clone());
+            let excess = self.open.len().saturating_sub(MAX_NAMED - STANDBYS);
+            self.open.drain(..excess);
+        }
     }
 
     pub fn child_left(&mut self, id: ChildId) {
@@ -796,7 +832,8 @@ impl Swarm {
     pub fn punching(&mut self, session: ParentId, now: Millis) {
         let asking = self.up.as_mut().and_then(|up| up.asking.as_mut());
         if let Some(asking) = asking.filter(|asking| asking.link.session == session) {
-            asking.deadline = now + PUNCH;
+            let locating = if self.is_located { 0 } else { LOCATE };
+            asking.deadline = now + PUNCH + locating;
         }
     }
 
@@ -877,7 +914,7 @@ impl Swarm {
                 let displaced = candidates.first().filter(|_| later);
                 let displaced = displaced.filter(|child| !self.barred.contains(&child.peer));
                 self.expected = displaced.map(|child| (child.peer, now + EXPECTED));
-                self.adopt(link, later, asking.is_upgrade, now);
+                self.adopt(link, asking.told, later, asking.is_upgrade, now);
             }
             NoticeKind::Ready if !asking.subscribe => {
                 let link = Peer {
@@ -931,7 +968,14 @@ impl Swarm {
         Ok(())
     }
 
-    fn adopt(&mut self, link: Peer, later: bool, is_upgrade: bool, now: Millis) {
+    fn adopt(
+        &mut self,
+        link: Peer,
+        told: (Option<RelayId>, Reach),
+        later: bool,
+        is_upgrade: bool,
+        now: Millis,
+    ) {
         let needs_parent = self.needs_parent(now);
         let recovered = !needs_parent && !is_upgrade;
         let useless = link.path.contains(&self.me) || link.path.len() >= MAX_PATH;
@@ -948,6 +992,7 @@ impl Swarm {
         let since = if later { now + LATER } else { now };
         let parent = Parent {
             link,
+            told,
             since,
             leaving: false,
             brought: None,
@@ -1073,6 +1118,19 @@ impl Swarm {
         self.ask_someone(needs_parent, now);
     }
 
+    /// The parent names this node to others, so it has to know where that is.
+    fn tell_parent(&mut self, now: Millis) {
+        let here = (self.relay, self.reach);
+        let parent = self.up.as_mut().and_then(|up| up.parent.as_mut());
+        let parent = parent.filter(|parent| parent.told != here && !parent.leaving);
+        if let Some(parent) = parent {
+            parent.told = here;
+            let (session, peer) = (parent.link.session, parent.link.peer);
+            let ask = self.ask(true, &peer, now);
+            self.actions.push(Action::Tell { session, ask });
+        }
+    }
+
     fn ask_someone(&mut self, needs_parent: bool, now: Millis) {
         let Some(up) = &mut self.up else { return };
         if up.asking.is_some() {
@@ -1151,6 +1209,7 @@ impl Swarm {
         if let Some(up) = &mut self.up {
             up.asking = Some(Asking {
                 link,
+                told: (self.relay, self.reach),
                 subscribe,
                 is_upgrade,
                 deadline,

@@ -123,14 +123,19 @@ pub async fn run(
     const MAX_SETUPS: usize = 64;
     /// How long to wait for groups still in flight once the last frame is here.
     const LAST_GROUPS: Duration = Duration::from_secs(5);
-    /// How long to wait for relays before asking for the stream. Afterwards the node asks those it can reach without.
-    const LOCATE: Duration = Duration::from_secs(3);
+    /// How long to wait for relays to say where this node is before asking for the stream. Nodes that know can name it to
+    /// others from the start. It mostly takes less, but 3 s if one of them is slow, so whatever comes later is told later.
+    const LOCATE: Duration = Duration::from_millis(700);
+    /// Relays that have not answered by then are out of reach.
+    const NO_RELAY: Duration = Duration::from_secs(5);
     /// Long enough to be sent from node to node a few times.
     const NO_PATH: Duration = Duration::from_secs(30);
 
     let is_publisher = config.root.is_none();
-    if !config.relays.is_empty() && timeout(LOCATE, is_located(endpoint)).await.is_err() {
-        warn!("no relay answers. Nodes behind other routers may be out of reach");
+    let mut needs_relay = !config.relays.is_empty();
+    if needs_relay {
+        // It goes on in the background.
+        let _ = timeout(LOCATE, is_located(endpoint)).await;
     }
     let mut addrs = endpoint.watch_addr();
     let mut reports = endpoint.net_report();
@@ -143,6 +148,11 @@ pub async fn run(
     let mut last: Option<(u64, Instant)> = None;
     loop {
         node.locate();
+        needs_relay &= home_relay(endpoint).is_none();
+        if needs_relay && node.started.elapsed() > NO_RELAY {
+            needs_relay = false;
+            warn!("no relay answers. Nodes behind other routers may be out of reach");
+        }
         node.decide(&mut observe);
         if let Some(ahead_us) = node.clock_error_us {
             let (seconds, way) = (
@@ -289,7 +299,7 @@ impl Node {
     /// Takes in what the relays found out about this node.
     fn locate(&mut self) {
         let report = self.endpoint.net_report().get();
-        let reach = report.as_ref().map(reach).unwrap_or_default();
+        let reach = report.as_ref().map(reach);
         self.swarm.locate(home_relay(&self.endpoint), reach);
     }
 
@@ -327,8 +337,8 @@ impl Node {
                 self.tasks
                     .spawn(parent::run(endpoint, relays, session, to, requests, events));
             }
-            Action::Subscribe { session, ask } => {
-                debug!("asking the standby for the stream");
+            Action::Subscribe { session, ask } | Action::Tell { session, ask } => {
+                debug!("asking {session:?} over an open connection");
                 let request = self.request(ask);
                 if let Some((_, parent)) = self.parents.get(&session) {
                     // If the connection has just ended, its last event says so.
@@ -428,11 +438,11 @@ impl Node {
             }
             Event::Request { id, request, addr } => {
                 let child = self.children.get_mut(&id)?;
-                // Asking again for what it already gets changes nothing.
+                let Request { track, ask, resume } = request;
                 if child.is_served {
+                    self.swarm.child_moved(id, addr, &ask);
                     return None;
                 }
-                let Request { track, ask, resume } = request;
                 if track == self.track {
                     child.resume = resume;
                     self.swarm.request(id, child.peer, addr, &ask, now);
