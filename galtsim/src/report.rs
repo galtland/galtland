@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::Verdict;
 use crate::host::HostReport;
-use crate::measure::{Delays, Delivery, Entry, NodeLog, delivery, longest_hole_us, quantile};
+use crate::measure::{Delays, Delivery, Entry, NodeLog, delivery, longest_hole_us};
 use crate::network::Link;
 use crate::swarm::{FRAMES_PER_SECOND, Node, Scenario};
 
@@ -67,8 +67,8 @@ struct PublisherReport {
     upload_kbit_per_s: f64,
     upload_peak_kbit_per_s: f64,
     upload_over_payload: f64,
-    /// How far frames were behind the publisher's own frame rate.
-    schedule_lag_p99_us: u64,
+    /// How far a frame was behind the publisher's own frame rate at worst, from its start on.
+    schedule_lag_max_us: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,7 +121,8 @@ pub fn judge(
     /// Allows for the shaper's burst and for sampling a second late.
     const LIMIT_TOLERANCE: f64 = 1.05;
     const SATURATED: f64 = 0.85;
-    const MAX_SCHEDULE_LAG_P99_US: u64 = 100_000;
+    /// Longer than this, it was the publisher that froze. A stall while nodes join is felt long after.
+    const MAX_SCHEDULE_LAG_US: u64 = 500_000;
 
     let Observations {
         host,
@@ -212,7 +213,7 @@ pub fn judge(
     };
     let valid = [
         publisher.upload_peak_kbit_per_s <= limit * LIMIT_TOLERANCE,
-        host.kept_up() && publisher.schedule_lag_p99_us <= MAX_SCHEDULE_LAG_P99_US,
+        host.kept_up() && publisher.schedule_lag_max_us <= MAX_SCHEDULE_LAG_US,
     ];
     let checks = vec![
         check("the publisher stayed within its link", valid[0], true),
@@ -425,7 +426,7 @@ fn publisher_report(
         upload_kbit_per_s,
         upload_peak_kbit_per_s: peaks.fold(0.0, f64::max),
         upload_over_payload: upload_kbit_per_s / payload_kbit_per_s,
-        schedule_lag_p99_us: schedule_lag_p99_us(published, window_us),
+        schedule_lag_max_us: schedule_lag_max_us(published),
     }
 }
 
@@ -434,19 +435,37 @@ fn kbit_per_s(bytes: u64, us: u64) -> f64 {
 }
 
 /// Compares publication times with a perfectly even frame rate anchored at the most punctual frame.
-fn schedule_lag_p99_us(published: &[Entry], window_us: &Range<u64>) -> u64 {
-    let offsets = published
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| window_us.contains(&entry.published_us));
-    let offsets = offsets.map(|(index, entry)| {
-        entry.published_us as i64 - (index as u64 * 1_000_000 / u64::from(FRAMES_PER_SECOND)) as i64
+fn schedule_lag_max_us(published: &[Entry]) -> u64 {
+    let offsets = published.iter().enumerate().map(|(index, entry)| {
+        let due = index as u64 * 1_000_000 / u64::from(FRAMES_PER_SECOND);
+        entry.published_us.saturating_sub(due)
     });
-    let mut offsets: Vec<i64> = offsets.collect();
-    offsets.sort_unstable();
-    let lags: Vec<u64> = offsets
-        .iter()
-        .map(|offset| offset.abs_diff(offsets[0]))
-        .collect();
-    quantile(&lags, 0.99).unwrap_or(u64::MAX)
+    let (first, last) = offsets.fold((u64::MAX, 0), |(first, last), at| {
+        (first.min(at), last.max(at))
+    });
+    last.saturating_sub(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_pause_of_the_publisher_shows() {
+        let entry = |published_us| Entry {
+            logged_us: 0,
+            published_us,
+            group: 0,
+            frame: 0,
+            payload: 0,
+            hash: 0,
+        };
+        let mut published: Vec<Entry> = (0..90).map(|i| entry(7 + i * 100_000 / 3)).collect();
+        assert!(schedule_lag_max_us(&published) < 1_000);
+        // It catches up at once.
+        for late in &mut published[30..45] {
+            late.published_us = 7 + 1_500_000;
+        }
+        assert_eq!(schedule_lag_max_us(&published), 500_000);
+    }
 }

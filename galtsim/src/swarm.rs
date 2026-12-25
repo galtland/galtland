@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
 use galtcore::random::Random;
 use patchbay::Device;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
@@ -131,7 +131,10 @@ pub struct Node {
     /// Bytes its interface sent within the measured window.
     pub sent_bytes: u64,
     device: Device,
-    log: PathBuf,
+    /// Where its files go, without an extension.
+    path: PathBuf,
+    stdout: Output,
+    stderr: Output,
     // Kills the program when dropped.
     process: Option<Child>,
 }
@@ -139,7 +142,7 @@ pub struct Node {
 impl Node {
     async fn new(network: &Network, name: String, link: Link, dir: &Path) -> anyhow::Result<Self> {
         let device = network.add(&name, link).await?;
-        let log = dir.join(format!("{name}.csv"));
+        let path = dir.join(&name);
         Ok(Self {
             name,
             link,
@@ -148,51 +151,74 @@ impl Node {
             started_us: 0,
             sent_bytes: 0,
             device,
-            log,
+            path,
+            stdout: Output::default(),
+            stderr: Output::default(),
             process: None,
         })
     }
 
-    fn start(&mut self, program: &Path, args: &[&str]) -> anyhow::Result<&mut Child> {
+    fn start(&mut self, program: &Path, args: &[&str]) -> anyhow::Result<()> {
         let mut command = Command::new(program);
         command
             .args(args)
             .arg("--no-offload")
-            .arg("--log")
-            .arg(&self.log);
+            .args(["--log", "/dev/stdout"]);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        command.stderr(fs::File::create(self.log.with_extension("err"))?);
         self.started_us = now_us();
-        let process = self.device.spawn_command(command)?;
-        Ok(self.process.insert(process))
+        let mut process = self.device.spawn_command(command)?;
+        self.stdout = Output::of(process.stdout.take().context("stdout is piped")?);
+        self.stderr = Output::of(process.stderr.take().context("stderr is piped")?);
+        self.process = Some(process);
+        Ok(())
+    }
+
+    /// The first line the publisher prints. Its log follows.
+    async fn link(&self) -> anyhow::Result<String> {
+        let printed = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some((link, _)) = self.stdout.text().split_once('\n') {
+                    return link.to_owned();
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+        printed.await.context("the publisher printed no link")
     }
 
     pub fn log(&self) -> anyhow::Result<NodeLog> {
-        let text = fs::read_to_string(&self.log);
-        NodeLog::parse(&text.with_context(|| format!("no log from {}", self.name))?)
+        NodeLog::parse(&self.log_text()).with_context(|| format!("bad log from {}", self.name))
+    }
+
+    /// The publisher's link comes before its log.
+    fn log_text(&self) -> String {
+        let text = self.stdout.text();
+        let log = text.find("node,").map(|start| text[start..].to_owned());
+        log.unwrap_or_default()
     }
 
     fn has_frames(&self) -> bool {
-        // The first frame comes after a few short lines.
-        let head = fs::File::open(&self.log).map(|log| log.take(4096));
-        let head = head.and_then(|mut head| {
-            let mut bytes = Vec::new();
-            head.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        head.is_ok_and(|head| String::from_utf8_lossy(&head).contains("\nframe,"))
+        self.stdout.contains(b"\nframe,")
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        fs::write(self.path.with_extension("csv"), self.log_text())?;
+        fs::write(self.path.with_extension("err"), self.stderr.text())?;
+        Ok(())
     }
 
     /// The file that makes the node hostile.
     fn turn(&self) -> PathBuf {
-        self.log.with_extension("turn")
+        self.path.with_extension("turn")
     }
 
     /// Where a hostile node writes how its children took it.
     fn attack_log(&self) -> PathBuf {
-        self.log.with_extension("attacks")
+        self.path.with_extension("attacks")
     }
 
     /// The children a hostile node attacked, and what each did.
@@ -205,6 +231,36 @@ impl Node {
         Ok(attacks
             .map(|(child, how)| (child.to_owned(), how.to_owned()))
             .collect())
+    }
+}
+
+/// What a program printed so far, in memory. A node that writes to a busy disk stops forwarding meanwhile.
+#[derive(Clone, Default)]
+struct Output(Arc<Mutex<Vec<u8>>>);
+
+impl Output {
+    fn of(mut pipe: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        let output = Self::default();
+        let copy = output.clone();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 1 << 16];
+            while let Ok(count @ 1..) = pipe.read(&mut buffer).await {
+                copy.lock().extend_from_slice(&buffer[..count]);
+            }
+        });
+        output
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.lock()).into_owned()
+    }
+
+    fn contains(&self, part: &[u8]) -> bool {
+        self.lock().windows(part.len()).any(|window| window == part)
     }
 }
 
@@ -254,7 +310,8 @@ pub async fn run(
         "--upload-kbit",
         &claim,
     ];
-    let link = first_line(publisher.start(galt, &args)?).await?;
+    publisher.start(galt, &args)?;
+    let link = publisher.link().await?;
     let start = Instant::now();
     let hostile_program = std::env::current_exe()?.with_file_name("galtsim-hostile");
     for (viewer, join) in viewers.iter_mut().zip(joins) {
@@ -311,6 +368,7 @@ pub async fn run(
                 .await
                 .with_context(|| format!("{} had already stopped", node.name))?;
         }
+        node.save()?;
     }
     judge(
         scenario,
@@ -361,7 +419,7 @@ fn turn_parents(viewers: &mut [Node], random: &mut Random) -> anyhow::Result<()>
     random.shuffle(&mut able);
     for (node, behaviour) in able.iter_mut().zip(BEHAVIOURS) {
         // All at once, or a node might read half a name.
-        let draft = node.log.with_extension("draft");
+        let draft = node.path.with_extension("draft");
         fs::write(&draft, behaviour)?;
         fs::rename(&draft, node.turn())?;
         node.hostile = Some(behaviour);
@@ -427,12 +485,4 @@ fn viewer_links(scenario: &Scenario, random: &mut Random) -> Vec<Link> {
         loss_pct: if loses { 0.5 } else { 0.0 },
     };
     loses.into_iter().enumerate().map(link).collect()
-}
-
-async fn first_line(process: &mut Child) -> anyhow::Result<String> {
-    let stdout = process.stdout.take().context("stdout is piped")?;
-    let mut lines = BufReader::new(stdout).lines();
-    timeout(Duration::from_secs(10), lines.next_line())
-        .await??
-        .context("the publisher printed no link")
 }
