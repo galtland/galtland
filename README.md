@@ -31,7 +31,14 @@ Watch it from another terminal, or from another machine that can reach the publi
 cargo run --release --bin galt -- watch 'galt:...'
 ```
 
-The link contains the publisher's IP addresses, and a publisher sees the address of every viewer.
+A viewer that says how much it can upload also passes the stream on to others. A relay does the same without playing:
+
+```sh
+cargo run --release --bin galt -- watch 'galt:...' --upload-kbit 10000
+cargo run --release --bin galt -- relay 'galt:...' --upload-kbit 10000
+```
+
+The link contains the publisher's IP addresses, and nodes that serve or watch the same stream see each other's.
 
 ## Development
 
@@ -43,6 +50,11 @@ scripts/ci-local.sh        # formatting, clippy, tests and the wasm check
 scripts/sim.sh links       # do the simulated links limit rate, delay and loss?
 scripts/sim.sh control     # 50 viewers on one publisher: must fail to get the full stream
 scripts/sim.sh small       # 2 viewers on one publisher: must get it in time
+scripts/sim.sh tree        # 6 viewers that serve each other: a quick check
+scripts/sim.sh base        # 50 viewers that serve each other
+scripts/sim.sh vanish      # nodes with children fall silent, first one and then five at once
+scripts/sim.sh leeches     # 10 of 50 cannot upload, and join first
+scripts/sim.sh hostile     # 5 of 50 alter, reorder, replay, forge or withhold frames
 ```
 
 A scenario takes about 80 seconds, prints a verdict and writes its measurements to `results/` as JSON. Run one at a
