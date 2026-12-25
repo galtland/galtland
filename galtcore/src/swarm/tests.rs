@@ -1051,8 +1051,9 @@ fn a_node_with_a_new_network_asks_its_parent_first() {
         let node = world.nodes.iter_mut().find(|node| has_both(node));
         let node = &mut node.expect("most nodes have standbys").swarm;
         node.poll(now);
-        let up = node.up.as_ref().expect("it is a viewer");
-        let parent = up.parent.as_ref().expect("checked above");
+        let up = node.up.as_mut().expect("it is a viewer");
+        let parent = up.parent.as_mut().expect("checked above");
+        parent.link.relay = Some(RelayId([1; 8]));
         let (parent, session) = (parent.link.peer, parent.link.session);
         let standbys: Vec<ParentId> = up.standbys.iter().map(|standby| standby.session).collect();
         node.parent_left(session, now);
@@ -1067,6 +1068,10 @@ fn a_node_with_a_new_network_asks_its_parent_first() {
         }
         let returns = |action: &Action| matches!(action, Action::Connect { to, ask, .. } if to.peer == parent && ask.want == Want::Stream);
         assert_eq!(actions.iter().any(returns), loses_all, "{actions:?}");
+        if loses_all {
+            let early = node.poll(now + 2_000);
+            assert_eq!(early, [], "its relay may not be back yet");
+        }
     }
 }
 

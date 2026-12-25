@@ -206,6 +206,8 @@ struct Up {
     untried: Vec<Candidate>,
     /// Whose connections closed within the last second, and when. The parent comes first.
     lost: Vec<(Candidate, Millis)>,
+    /// When this node last seemed to get another network.
+    relocated: Option<Millis>,
     records: BTreeMap<PeerId, Record>,
     started: Option<Millis>,
     last_new: Millis,
@@ -291,6 +293,7 @@ impl Swarm {
                 insists: false,
                 untried: Vec::new(),
                 lost: Vec::new(),
+                relocated: None,
                 records: BTreeMap::new(),
                 started: None,
                 last_new: 0,
@@ -845,6 +848,7 @@ impl Swarm {
             up.untried.push(peer);
         }
         (up.has_news, up.claims, up.insists) = (false, false, false);
+        up.relocated = Some(now);
     }
 
     fn answer(
@@ -1129,8 +1133,10 @@ impl Swarm {
             ahead_since: None,
             complete_us: 0,
         };
-        // A node that has yet to begin has nothing to lose by waiting.
-        let is_urgent = needs_parent && up.last_new > 0;
+        // A node that has yet to begin has nothing to lose by waiting. One with a new network has to find its relay again
+        // first, whomever it asks.
+        let has_relay = up.relocated.is_none_or(|at| now > at + INTRODUCE);
+        let is_urgent = needs_parent && up.last_new > 0 && has_relay;
         let patience = match (to.relay.is_some(), is_urgent) {
             (true, true) => INTRODUCE_NOW,
             (true, false) => INTRODUCE,
