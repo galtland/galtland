@@ -1040,8 +1040,12 @@ impl Swarm {
             return;
         }
         up.handover.take_if(|(_, until)| now > *until);
-        // A parent that never brought anything is not late but useless, which is found out soon enough.
-        let has_delivered = up.parent.as_ref().is_some_and(|p| p.brought.is_some());
+        // A parent that never brought anything is not late but useless, which is found out soon enough. And next to a
+        // node that has only just begun to get frames, everyone seems to be ahead.
+        let has_delivered = up
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.brought.is_some() && now >= parent.since + AHEAD_FOR);
         let is_ahead = |standby: &Peer| {
             let since = standby.ahead_since.filter(|_| has_delivered);
             since.is_some_and(|since| now >= since + AHEAD_FOR)

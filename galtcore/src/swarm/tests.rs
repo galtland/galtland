@@ -963,8 +963,14 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
         relay: None,
         addrs: vec![addr()],
     };
-    // How far ahead the standby says it is, and whether it has the frames.
-    for (ahead_us, is_true) in [(900_000, true), (1_100_000, true), (1_100_000, false)] {
+    // How far ahead the standby says it is, whether it has the frames, and when the parent begins to send.
+    let cases = [
+        (900_000, true, 0),
+        (1_100_000, true, 0),
+        (1_100_000, false, 0),
+        (0, true, 2_300),
+    ];
+    for (ahead_us, is_true, begins) in cases {
         let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 2, 0);
         let mut sessions = BTreeMap::new();
         let mut parents = Vec::new();
@@ -1000,7 +1006,8 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
             if parent != parents.last().copied() {
                 parents.extend(parent);
             }
-            for (session, from) in sessions.clone() {
+            // What a standby says of itself is older than the newest frame.
+            for (session, from) in sessions.clone().into_iter().rev() {
                 let is_first = parents.first() == Some(&from);
                 let ahead_us = if is_first { 0 } else { ahead_us };
                 let alive = Notice {
@@ -1011,13 +1018,13 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
                     clock_us: 0,
                 };
                 assert_eq!(node.notice(session, alive, now), Ok(()));
-                if is_first || is_true && parent == Some(from) {
+                if is_first && now > begins || is_true && !is_first && parent == Some(from) {
                     node.frame(session, Some(now * 1000 + ahead_us), now);
                 }
             }
         }
         let visits = match (ahead_us, is_true) {
-            (900_000, _) => 1,
+            (0 | 900_000, _) => 1,
             (_, true) => 2,
             (_, false) => 3,
         };
