@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Identifiers, signing, wire format and per-peer checks. No I/O: callers pass bytes and the current time.
+//! Identifiers, signing, wire format, per-peer checks and the decisions that shape the tree. No I/O: callers pass
+//! bytes, events and the current time.
 
-pub mod bars;
 pub mod frame;
 pub mod id;
 pub mod link;
+pub mod peers;
+pub mod random;
 pub mod receive;
+pub mod swarm;
 pub mod wire;

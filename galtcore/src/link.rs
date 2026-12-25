@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::str::FromStr;
 
 use data_encoding::BASE64URL_NOPAD;
 use thiserror::Error;
 
 use crate::id::{BroadcastId, ChannelId, PeerId};
-use crate::wire::Reader;
+use crate::wire::{Reader, encode_addrs};
+
+/// Most addresses given for one node.
+pub const MAX_ADDRS: usize = 16;
+
+/// A node and where to reach it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub peer: PeerId,
+    pub addrs: Vec<SocketAddr>,
+}
 
 /// What a viewer needs to watch: which broadcast, and one node that serves it.
 ///
@@ -17,8 +27,9 @@ use crate::wire::Reader;
 pub struct Link {
     pub channel: ChannelId,
     pub broadcast: BroadcastId,
-    pub peer: PeerId,
-    pub addrs: Vec<SocketAddr>,
+    /// Payload bits per second, from which each node works out how many copies it can send.
+    pub bitrate: u32,
+    pub root: Candidate,
 }
 
 #[derive(Debug, PartialEq, Eq, Error)]
@@ -26,62 +37,44 @@ pub struct Link {
 pub struct InvalidLink;
 
 impl Link {
-    /// Most addresses a link carries.
-    pub const MAX_ADDRS: usize = 16;
     const PREFIX: &str = "galt:";
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
 
     fn decode(body: &[u8]) -> Option<Self> {
         let mut reader = Reader::new(body);
         if reader.u8()? != Self::VERSION {
             return None;
         }
-        let channel = ChannelId(reader.array()?);
-        let broadcast = BroadcastId(reader.u64()?);
-        let peer = PeerId(reader.array()?);
-        let count = usize::from(reader.u8()?);
-        if count > Self::MAX_ADDRS {
-            return None;
-        }
-        let mut addrs = Vec::with_capacity(count);
-        for _ in 0..count {
-            let ip: IpAddr = match reader.u8()? {
-                4 => reader.array::<4>()?.into(),
-                6 => reader.array::<16>()?.into(),
-                _ => return None,
-            };
-            addrs.push(SocketAddr::new(ip, reader.u16()?));
-        }
-        reader.finish(Self {
-            channel,
-            broadcast,
-            peer,
-            addrs,
-        })
+        let link = Self {
+            channel: ChannelId(reader.array()?),
+            broadcast: BroadcastId(reader.u64()?),
+            bitrate: reader.u32()?,
+            root: Candidate {
+                peer: PeerId(reader.array()?),
+                addrs: reader.addrs()?,
+            },
+        };
+        reader.finish(link)
+    }
+
+    /// How many children `upload_kbit` carries.
+    pub fn slots(&self, upload_kbit: u32) -> u8 {
+        /// One copy costs about 1.08 times its payload on the wire. The rest is room for resends and catching up.
+        const COPY_PERCENT: u64 = 120;
+
+        let copy = (u64::from(self.bitrate) * COPY_PERCENT / 100).max(1);
+        u8::try_from(u64::from(upload_kbit) * 1000 / copy).unwrap_or(u8::MAX)
     }
 }
 
 impl fmt::Display for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let addrs = &self.addrs[..self.addrs.len().min(Self::MAX_ADDRS)];
         let mut body = vec![Self::VERSION];
         body.extend_from_slice(&self.channel.0);
         body.extend_from_slice(&self.broadcast.0.to_be_bytes());
-        body.extend_from_slice(&self.peer.0);
-        body.push(addrs.len() as u8);
-        for addr in addrs {
-            match addr.ip() {
-                IpAddr::V4(ip) => {
-                    body.push(4);
-                    body.extend_from_slice(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    body.push(6);
-                    body.extend_from_slice(&ip.octets());
-                }
-            }
-            body.extend_from_slice(&addr.port().to_be_bytes());
-        }
+        body.extend_from_slice(&self.bitrate.to_be_bytes());
+        body.extend_from_slice(&self.root.peer.0);
+        encode_addrs(&mut body, &self.root.addrs);
         write!(f, "{}{}", Self::PREFIX, BASE64URL_NOPAD.encode(&body))
     }
 }
@@ -101,20 +94,34 @@ impl FromStr for Link {
 mod tests {
     use super::*;
 
-    #[test]
-    fn links_round_trip_and_cut_links_are_refused() {
-        let link = Link {
+    fn link() -> Link {
+        Link {
             channel: ChannelId([1; 32]),
             broadcast: BroadcastId(2),
-            peer: PeerId([3; 32]),
-            addrs: vec![
-                ([10, 0, 0, 1], 4).into(),
-                ([0, 0, 0, 0, 0, 0, 0, 1u16], 5).into(),
-            ],
-        };
-        let text = link.to_string();
-        assert_eq!(text.parse(), Ok(link));
+            bitrate: 4_000_000,
+            root: Candidate {
+                peer: PeerId([3; 32]),
+                addrs: vec![
+                    ([10, 0, 0, 1], 4).into(),
+                    ([0, 0, 0, 0, 0, 0, 0, 1u16], 5).into(),
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn links_round_trip_and_cut_links_are_refused() {
+        let text = link().to_string();
+        assert_eq!(text.parse(), Ok(link()));
         assert!((0..text.len()).all(|len| text[..len].parse::<Link>().is_err()));
         assert!(format!("{text}AAAA").parse::<Link>().is_err());
+    }
+
+    #[test]
+    fn slots_leave_headroom() {
+        assert_eq!(
+            [0, 4_000, 5_000, 10_000, 12_000, u32::MAX].map(|kbit| link().slots(kbit)),
+            [0, 0, 1, 2, 2, u8::MAX]
+        );
     }
 }

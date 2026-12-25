@@ -11,14 +11,15 @@ use galtcli::cache::LiveCache;
 use galtcli::net::{
     CLOSE_DONE, CLOSE_VIOLATION, NetConfig, bind, now_us, read_control, write_control,
 };
-use galtcli::serve::Server;
-use galtcli::watch::watch;
-use galtcore::frame::{Flags, Frame, MAX_PAYLOAD, Position};
+use galtcli::node::{self, Config, Observed};
+use galtcore::frame::{FRAME_HEADER_LEN, Flags, Frame, MAX_PAYLOAD, Position};
 use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
-use galtcore::link::Link;
-use galtcore::receive::{CLOCK_SKEW_US, MAX_AGE_US, Violation};
-use galtcore::wire::{ALPN, Request, Response, encode_group_header};
-use iroh::endpoint::{Connection, ConnectionError, ReadError, ReadToEndError};
+use galtcore::link::Candidate;
+use galtcore::receive::{CLOCK_SKEW_US, FORWARD_AGE_US, MAX_AGE_US, Violation};
+use galtcore::wire::{ALPN, Ask, Notice, NoticeKind, Request, encode_group_header};
+use iroh::endpoint::{
+    Connection, ConnectionError, ReadError, ReadToEndError, RecvStream, SendStream,
+};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::time::timeout;
 
@@ -44,16 +45,57 @@ async fn endpoint() -> anyhow::Result<Endpoint> {
     .await
 }
 
-fn link(endpoint: &Endpoint) -> Link {
-    let Track {
-        channel, broadcast, ..
-    } = track();
-    Link {
-        channel,
-        broadcast,
+fn candidate(endpoint: &Endpoint) -> Candidate {
+    Candidate {
         peer: PeerId(*endpoint.id().as_bytes()),
         addrs: endpoint.bound_sockets(),
     }
+}
+
+/// Watches a broadcast from `root`, serving up to `slots` others.
+async fn watch(
+    endpoint: &Endpoint,
+    root: Candidate,
+    slots: u8,
+    mut play: impl FnMut(&Frame),
+) -> anyhow::Result<()> {
+    let config = Config::new(track(), Some(root), slots);
+    node::run(endpoint, config, Arc::default(), |observed| {
+        if let Observed::Frame(frame) = observed {
+            play(frame);
+        }
+    })
+    .await
+}
+
+/// Publishes what is pushed to `cache`.
+async fn publish(endpoint: &Endpoint, cache: &Arc<LiveCache>, slots: u8) -> anyhow::Result<()> {
+    let config = Config::new(track(), None, slots);
+    node::run(endpoint, config, cache.clone(), |_| {}).await
+}
+
+fn notice(kind: NoticeKind) -> Vec<u8> {
+    Notice {
+        kind,
+        path: vec![PeerId([9; 32])],
+        candidates: Vec::new(),
+        newest_us: 0,
+    }
+    .encode()
+}
+
+fn subscribe() -> Vec<u8> {
+    let ask = Ask {
+        subscribe: true,
+        slots: 0,
+        accused: Vec::new(),
+    };
+    Request {
+        track: track(),
+        ask,
+        resume: None,
+    }
+    .encode()
 }
 
 fn frame(group: u64, frame: u32, flags: Flags) -> Frame {
@@ -84,35 +126,73 @@ fn encode(frame: &Frame) -> Vec<u8> {
 
 /// A group stream: its header, then raw bytes.
 fn stream(track: u8, group: u64, frames: &[Vec<u8>]) -> Vec<u8> {
-    [encode_group_header(track, group).to_vec(), frames.concat()].concat()
+    resumed_stream(track, group, 0, frames)
+}
+
+fn resumed_stream(track: u8, group: u64, first: u32, frames: &[Vec<u8>]) -> Vec<u8> {
+    [
+        encode_group_header(track, group, first).to_vec(),
+        frames.concat(),
+    ]
+    .concat()
+}
+
+/// Accepts one viewer that wants the stream from `resume` on, turning away requests to stand by. Drop the stream only
+/// to leave.
+async fn accept(
+    endpoint: &Endpoint,
+    resume: Option<(u64, u32)>,
+) -> anyhow::Result<(Connection, SendStream)> {
+    loop {
+        let incoming = endpoint.accept().await.context("endpoint closed")?;
+        // The viewer may have given up on this connection already.
+        let Ok(conn) = incoming.accept()?.await else {
+            continue;
+        };
+        let Ok((mut reply, mut requests)) = conn.accept_bi().await else {
+            continue;
+        };
+        let Ok(request) = read_control(&mut requests).await else {
+            continue;
+        };
+        let request = Request::decode(&request).context("no request")?;
+        if !request.ask.subscribe {
+            let _ = write_control(&mut reply, &notice(NoticeKind::Refused)).await;
+            conn.closed().await;
+            continue;
+        }
+        assert_eq!((request.track, request.resume), (track(), resume));
+        write_control(&mut reply, &notice(NoticeKind::Accepted)).await?;
+        return Ok((conn, reply));
+    }
 }
 
 /// Accepts one viewer, sends each of `streams` in order and reports how the viewer closed.
 async fn serve_raw(endpoint: &Endpoint, streams: Vec<Vec<u8>>) -> anyhow::Result<ConnectionError> {
-    let conn = endpoint
-        .accept()
-        .await
-        .context("endpoint closed")?
-        .accept()?
-        .await?;
-    let (mut reply, mut request) = conn.accept_bi().await?;
-    let body = read_control(&mut request).await?;
-    assert_eq!(
-        Request::decode(&body),
-        Some(Request::Subscribe {
-            track: track(),
-            from: None
-        })
-    );
-    write_control(&mut reply, &Response::Accepted.encode()).await?;
+    let (conn, _reply) = accept(endpoint, None).await?;
     for bytes in streams {
-        let mut stream = conn.open_uni().await?;
         // The viewer may close the connection at any point from here on.
+        let Ok(mut stream) = conn.open_uni().await else {
+            break;
+        };
         if stream.write_all(&bytes).await.is_ok() && stream.finish().is_ok() {
             let _ = stream.stopped().await;
         }
     }
     Ok(conn.closed().await)
+}
+
+/// Dropping either half tells the parent to stop.
+type Control = (SendStream, RecvStream);
+
+/// Asks `to` for the stream and waits until it is accepted.
+async fn subscribe_to(from: &Endpoint, to: &Endpoint) -> anyhow::Result<(Connection, Control)> {
+    let conn = dial(from, to).await?;
+    let (mut request, mut reply) = conn.open_bi().await?;
+    write_control(&mut request, &subscribe()).await?;
+    let answer = Notice::decode(&read_control(&mut reply).await?).context("no answer")?;
+    assert_eq!(answer.kind, NoticeKind::Accepted);
+    Ok((conn, (request, reply)))
 }
 
 /// Sends a good group 0, then `bad`. The viewer must play group 0 and nothing else, drop the peer and stay away.
@@ -130,16 +210,17 @@ async fn assert_viewer_rejects(
             encode(&frame(0, 1, Flags::END_OF_GROUP)),
         ],
     );
-    let link = link(&hostile);
+    let root = candidate(&hostile);
     let mut played = Vec::new();
     let streams = [vec![good], bad].concat();
     let (watched, closed) = timeout(LIMIT, async {
         tokio::join!(
-            watch(&viewer, &link, |frame| played.push(frame.payload().clone())),
+            watch(&viewer, root, 0, |frame| played
+                .push(frame.payload().clone())),
             async {
                 let closed = serve_raw(&hostile, streams).await;
                 // A viewer that only lost the connection would be back within this time.
-                let again = timeout(Duration::from_millis(1500), hostile.accept()).await;
+                let again = timeout(Duration::from_millis(1500), accept(&hostile, None)).await;
                 assert!(
                     again.is_err(),
                     "{name}: the viewer came back to a barred peer"
@@ -196,7 +277,6 @@ async fn viewers_reject_bad_media() -> anyhow::Result<()> {
         0,
         Flags::END_OF_GROUP,
     ));
-    let future = encode(&frame_at(now_us() + 60_000_000, 1, 0, Flags::END_OF_GROUP));
     let huge = Bytes::from(vec![0; MAX_PAYLOAD as usize + 1]);
     let position = Position {
         group: 1,
@@ -241,11 +321,6 @@ async fn viewers_reject_bad_media() -> anyhow::Result<()> {
             vec![stream(0, 1, &[stale])],
         ),
         (
-            "future frame",
-            Violation::Future,
-            vec![stream(0, 1, &[future])],
-        ),
-        (
             "oversized frame",
             Violation::Oversized,
             vec![stream(0, 1, &[oversized])],
@@ -261,6 +336,11 @@ async fn viewers_reject_bad_media() -> anyhow::Result<()> {
             vec![stream(0, 1, &[ok(1, Flags::NONE), ok(0, Flags::NONE)])],
         ),
         ("group sent twice", Violation::Repeated, vec![replayed]),
+        (
+            "group started in the middle",
+            Violation::Position,
+            vec![resumed_stream(0, 1, 1, &[ok(1, Flags::END_OF_GROUP)])],
+        ),
         (
             "group cut short",
             Violation::Truncated,
@@ -294,11 +374,12 @@ async fn nothing_after_a_bad_frame_is_played() -> anyhow::Result<()> {
         bad,
         encode(&frame(0, 2, Flags::END_OF_GROUP)),
     ];
-    let link = link(&hostile);
+    let root = candidate(&hostile);
     let mut played = Vec::new();
     let (watched, _) = timeout(LIMIT, async {
         tokio::join!(
-            watch(&viewer, &link, |frame| played.push(frame.payload().clone())),
+            watch(&viewer, root, 0, |frame| played
+                .push(frame.payload().clone())),
             serve_raw(&hostile, vec![stream(0, 0, &frames)])
         )
     })
@@ -323,17 +404,14 @@ where
 {
     let (publisher, hostile, viewer) = (endpoint().await?, endpoint().await?, endpoint().await?);
     let cache = Arc::new(LiveCache::default());
-    let server = Server::new(track(), cache.clone(), 2);
-    let link = link(&publisher);
+    let root = candidate(&publisher);
     cache.push(frame(0, 0, Flags::NONE));
     let mut played = Vec::new();
     timeout(LIMIT, async {
         tokio::try_join!(
-            async {
-                server.run(&publisher, Duration::from_secs(5)).await;
-                anyhow::Ok(())
-            },
-            watch(&viewer, &link, |frame| played.push(frame.payload().clone())),
+            publish(&publisher, &cache, 2),
+            watch(&viewer, root, 0, |frame| played
+                .push(frame.payload().clone())),
             async {
                 let conn = misbehave(dial(&hostile, &publisher).await?).await?;
                 assert_violation(conn.closed().await);
@@ -371,19 +449,9 @@ async fn publishers_reject_bad_children() -> anyhow::Result<()> {
     });
     let pushing_media = assert_publisher_rejects(async |conn| {
         let (mut request, mut reply) = conn.open_bi().await?;
-        write_control(
-            &mut request,
-            &Request::Subscribe {
-                track: track(),
-                from: None,
-            }
-            .encode(),
-        )
-        .await?;
-        assert_eq!(
-            Response::decode(&read_control(&mut reply).await?),
-            Some(Response::Accepted)
-        );
+        write_control(&mut request, &subscribe()).await?;
+        let answer = Notice::decode(&read_control(&mut reply).await?);
+        assert_eq!(answer.map(|answer| answer.kind), Some(NoticeKind::Accepted));
         conn.open_uni().await?.write_all(b"media").await?;
         // Dropping the control stream early is no violation, so keep it until the publisher reacts.
         conn.closed().await;
@@ -401,8 +469,7 @@ async fn a_stalled_child_delays_nobody() -> anyhow::Result<()> {
 
     let (publisher, stalled, viewer) = (endpoint().await?, endpoint().await?, endpoint().await?);
     let cache = Arc::new(LiveCache::default());
-    let server = Server::new(track(), cache.clone(), 2);
-    let link = link(&publisher);
+    let root = candidate(&publisher);
     let (played, mut plays) = tokio::sync::mpsc::unbounded_channel();
     // Two of these exceed what a stream may carry unread.
     let payload = Bytes::from(vec![7; MAX_PAYLOAD as usize]);
@@ -416,33 +483,15 @@ async fn a_stalled_child_delays_nobody() -> anyhow::Result<()> {
         cache.push(Frame::sign(&key(), &track(), position, payload.clone()));
     };
     let test = async {
-        let conn = dial(&stalled, &publisher).await?;
-        let (mut request, mut reply) = conn.open_bi().await?;
-        write_control(
-            &mut request,
-            &Request::Subscribe {
-                track: track(),
-                from: None,
-            }
-            .encode(),
-        )
-        .await?;
-        assert_eq!(
-            Response::decode(&read_control(&mut reply).await?),
-            Some(Response::Accepted)
-        );
+        let (conn, _control) = subscribe_to(&stalled, &publisher).await?;
         for group in 0..GROUPS {
             push(group, 0, Flags::NONE);
-            let last = if group + 1 == GROUPS {
-                Flags::END_OF_BROADCAST
-            } else {
-                Flags::END_OF_GROUP
-            };
-            push(group, 1, last);
+            push(group, 1, Flags::END_OF_GROUP);
             for frame in 0..2 {
                 assert_eq!(plays.recv().await, Some((group, frame)));
             }
         }
+        tokio::time::sleep(Duration::from_micros(FORWARD_AGE_US)).await;
         let oldest = conn
             .accept_uni()
             .await?
@@ -450,23 +499,192 @@ async fn a_stalled_child_delays_nobody() -> anyhow::Result<()> {
             .await;
         assert!(
             matches!(oldest, Err(ReadToEndError::Read(ReadError::Reset(_)))),
-            "{oldest:?}"
+            "got {:?} bytes",
+            oldest.map(|all| all.len())
         );
+        push(GROUPS, 0, Flags::END_OF_BROADCAST);
         conn.close(CLOSE_DONE, b"");
         anyhow::Ok(())
     };
     timeout(LIMIT, async {
         tokio::try_join!(
-            async {
-                server.run(&publisher, Duration::from_secs(5)).await;
-                anyhow::Ok(())
-            },
-            watch(&viewer, &link, |frame| {
+            publish(&publisher, &cache, 2),
+            watch(&viewer, root, 0, |frame| {
                 let _ = played.send((frame.position().group, frame.position().frame));
             }),
             test
         )
     })
     .await??;
+    Ok(())
+}
+
+/// The numbers of the frames in a group stream. Fails unless the sender finished it.
+async fn read_frames(mut stream: RecvStream) -> Result<Vec<u32>, ReadToEndError> {
+    let raw = stream.read_to_end(1 << 20).await?;
+    let mut rest = &raw[encode_group_header(0, 0, 0).len()..];
+    let mut frames = Vec::new();
+    while !rest.is_empty() {
+        let field = |at: usize| u32::from_be_bytes(rest[at..at + 4].try_into().expect("4 bytes"));
+        frames.push(field(0));
+        rest = &rest[FRAME_HEADER_LEN + field(13) as usize..];
+    }
+    Ok(frames)
+}
+
+/// Runs an honest node between `parent` and a raw child of its own.
+async fn in_between(
+    parent: impl AsyncFnOnce(Endpoint) -> anyhow::Result<()>,
+    child: impl AsyncFnOnce(Connection) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let (above, honest, below) = (endpoint().await?, endpoint().await?, endpoint().await?);
+    let (played, mut plays) = tokio::sync::mpsc::unbounded_channel();
+    let node = watch(&honest, candidate(&above), 1, |frame| {
+        let _ = played.send(frame.position());
+    });
+    let test = async {
+        // Once it plays, it has a parent and takes children.
+        plays.recv().await.context("nothing was played")?;
+        let (conn, _control) = subscribe_to(&below, &honest).await?;
+        child(conn).await
+    };
+    timeout(LIMIT, async {
+        tokio::select! {
+            result = node => result.context("the honest node gave up"),
+            result = parent(above.clone()) => result.context("the parent ended first"),
+            result = test => result,
+        }
+    })
+    .await?
+}
+
+async fn send(conn: &Connection, bytes: &[u8]) -> anyhow::Result<SendStream> {
+    let mut stream = conn.open_uni().await?;
+    stream.write_all(bytes).await?;
+    Ok(stream)
+}
+
+/// A parent holds frames until they are just about to expire. Passed on, they would reach the child too late, and it
+/// would bar an honest node for them. So nothing that old may leave the node.
+#[tokio::test]
+async fn frames_held_back_by_a_parent_are_not_passed_on() -> anyhow::Result<()> {
+    let hold = async |above: Endpoint| {
+        let (conn, _reply) = accept(&above, None).await?;
+        let held = now_us() - MAX_AGE_US - CLOCK_SKEW_US + 2_000_000;
+        let old = encode(&frame_at(held, 0, 0, Flags::END_OF_GROUP));
+        let _old = send(&conn, &stream(0, 0, &[old])).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let fresh = encode(&frame(1, 0, Flags::END_OF_GROUP));
+        let _fresh = send(&conn, &stream(0, 1, &[fresh])).await?;
+        conn.closed().await;
+        // The node left, since frames that old are of no use to it. Stay away until the test is over.
+        std::future::pending().await
+    };
+    in_between(hold, async |conn| {
+        let mut group = conn.accept_uni().await?;
+        let mut header = [0; 13 + FRAME_HEADER_LEN];
+        group.read_exact(&mut header).await?;
+        let published = u64::from_be_bytes(header[17..25].try_into()?);
+        let age = now_us() - published;
+        assert!(age < FORWARD_AGE_US, "a frame {age} us old was passed on");
+        Ok(())
+    })
+    .await
+}
+
+/// The parent goes away in the middle of a group, and nobody has the rest. The child must not be told that the group
+/// is complete.
+#[tokio::test]
+async fn a_group_nobody_can_finish_is_reset() -> anyhow::Result<()> {
+    let vanish = async |above: Endpoint| {
+        let (conn, _reply) = accept(&above, None).await?;
+        let _group = send(&conn, &stream(0, 0, &[encode(&frame(0, 0, Flags::NONE))])).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        conn.close(CLOSE_DONE, b"");
+        std::future::pending().await
+    };
+    in_between(vanish, async |conn| {
+        let ended = read_frames(conn.accept_uni().await?).await;
+        let reset = matches!(ended, Err(ReadToEndError::Read(ReadError::Reset(_))));
+        assert!(reset, "{ended:?}");
+        Ok(())
+    })
+    .await
+}
+
+/// A node that stops in the middle of a group does not claim that it is complete either.
+#[tokio::test]
+async fn a_node_that_stops_resets_its_groups() -> anyhow::Result<()> {
+    let (publisher, below) = (endpoint().await?, endpoint().await?);
+    let cache = Arc::new(LiveCache::default());
+    cache.push(frame(0, 0, Flags::NONE));
+    let group = tokio::select! {
+        result = publish(&publisher, &cache, 1) => anyhow::bail!("stopped too soon: {result:?}"),
+        group = async {
+            let (conn, control) = subscribe_to(&below, &publisher).await?;
+            let mut group = conn.accept_uni().await?;
+            group.read_exact(&mut [0; 13 + FRAME_HEADER_LEN]).await?;
+            anyhow::Ok((conn, control, group))
+        } => group,
+    };
+    let (_conn, _control, mut group) = group?;
+    let ended = timeout(LIMIT, group.read_to_end(1 << 20)).await?;
+    assert!(matches!(ended, Err(ReadToEndError::Read(_))), "{ended:?}");
+    Ok(())
+}
+
+/// The parent goes away in the middle of a group and the next one has the rest. The child gets the group once, whole.
+#[tokio::test]
+async fn a_group_continues_after_a_switch() -> anyhow::Result<()> {
+    let switch = async |above: Endpoint| {
+        let (conn, _reply) = accept(&above, None).await?;
+        let first = [
+            encode(&frame(0, 0, Flags::NONE)),
+            encode(&frame(0, 1, Flags::NONE)),
+        ];
+        let _group = send(&conn, &stream(0, 0, &first)).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        conn.close(CLOSE_DONE, b"");
+        let (conn, _reply) = accept(&above, Some((0, 2))).await?;
+        let rest = [encode(&frame(0, 2, Flags::END_OF_GROUP))];
+        send(&conn, &resumed_stream(0, 0, 2, &rest))
+            .await?
+            .finish()?;
+        let next = [encode(&frame(1, 0, Flags::END_OF_GROUP))];
+        send(&conn, &stream(0, 1, &next)).await?.finish()?;
+        std::future::pending().await
+    };
+    in_between(switch, async |conn| {
+        assert_eq!(read_frames(conn.accept_uni().await?).await?, [0, 1, 2]);
+        assert_eq!(read_frames(conn.accept_uni().await?).await?, [0]);
+        Ok(())
+    })
+    .await
+}
+
+/// Only the publisher signs timestamps, so a parent is not to blame for one in the future. It is not played either.
+#[tokio::test]
+async fn a_frame_from_the_future_bars_nobody() -> anyhow::Result<()> {
+    let (parent, viewer) = (endpoint().await?, endpoint().await?);
+    let future = frame_at(now_us() + 60_000_000, 0, 0, Flags::END_OF_GROUP);
+    let streams = vec![
+        stream(0, 0, &[encode(&future)]),
+        stream(0, 1, &[encode(&frame(1, 0, Flags::END_OF_BROADCAST))]),
+    ];
+    let mut played = Vec::new();
+    let (watched, closed) = timeout(LIMIT, async {
+        tokio::join!(
+            watch(&viewer, candidate(&parent), 0, |frame| played
+                .push(frame.position().group)),
+            serve_raw(&parent, streams)
+        )
+    })
+    .await?;
+    watched?;
+    assert_eq!(played, [1]);
+    let ConnectionError::ApplicationClosed(closed) = closed? else {
+        panic!("not closed on purpose")
+    };
+    assert_eq!(closed.error_code, CLOSE_DONE);
     Ok(())
 }

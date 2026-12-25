@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context;
 use galtcore::id::PeerId;
 use galtcore::receive::{GROUP_WINDOW, Violation};
-use galtcore::wire::{ALPN, MAX_CONTROL_LEN, Refusal};
+use galtcore::wire::{ALPN, MAX_CONTROL_LEN};
 use iroh::Endpoint;
 use iroh::endpoint::{
     Connection, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
@@ -23,13 +23,11 @@ pub const CLOSE_VIOLATION: VarInt = VarInt::from_u32(1);
 /// How long a peer may take over each step of setting up a session.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Why a session with a peer ended early. Callers bar, give up or retry depending on which.
+/// Why a session with a peer ended.
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("peer broke the protocol: {0}")]
     Violation(#[from] Violation),
-    #[error("peer refused: {0}")]
-    Refused(#[from] Refusal),
     #[error("connection lost: {0:#}")]
     Lost(#[from] anyhow::Error),
 }
@@ -45,7 +43,15 @@ pub struct NetConfig {
 /// Binds an endpoint that talks only to addresses it is given: no relay servers, no address lookup.
 pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     let NetConfig { bind, no_offload } = config;
+    /// Every connection carries something several times a second, so a vanished peer frees its slot this soon.
+    const IDLE: Duration = Duration::from_secs(3);
+    const KEEP_ALIVE: Duration = Duration::from_secs(1);
+
     let transport = QuicTransportConfig::builder()
+        .max_idle_timeout(Some(IDLE.try_into()?))
+        .default_path_max_idle_timeout(IDLE)
+        .keep_alive_interval(KEEP_ALIVE)
+        .default_path_keep_alive_interval(KEEP_ALIVE)
         .max_concurrent_bidi_streams(1u8.into())
         .max_concurrent_uni_streams(VarInt::from_u32(GROUP_WINDOW as u32))
         .congestion_controller_factory(Arc::new(LossTolerantConfig::default()))
@@ -80,13 +86,15 @@ pub async fn write_control(stream: &mut SendStream, body: &[u8]) -> anyhow::Resu
 
 pub async fn read_control(stream: &mut RecvStream) -> Result<Vec<u8>, SessionError> {
     let mut len = [0; 2];
-    read_exact(stream, &mut len).await?;
+    // Leaving between two messages, or in the middle of one, is no violation.
+    let ended = |error: ReadExactError| SessionError::Lost(error.into());
+    stream.read_exact(&mut len).await.map_err(ended)?;
     let len = usize::from(u16::from_be_bytes(len));
     if len > MAX_CONTROL_LEN {
         return Err(Violation::Oversized.into());
     }
     let mut body = vec![0; len];
-    read_exact(stream, &mut body).await?;
+    stream.read_exact(&mut body).await.map_err(ended)?;
     Ok(body)
 }
 

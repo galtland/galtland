@@ -13,13 +13,17 @@ use crate::id::Track;
 
 /// How far any node's clock may be from the publisher's.
 pub const CLOCK_SKEW_US: u64 = 2_000_000;
-/// How long after publication a frame still counts as live, not counting clock skew. Honest nodes stop sending a group
-/// well before this.
+/// How long after publication a frame still counts as live, not counting clock skew.
 pub const MAX_AGE_US: u64 = 8_000_000;
-/// How many groups behind the newest one a peer may still open.
+/// How long after publication, by its own clock, a node may still send a frame on. The receiver's clock may be ahead of
+/// the sender's by twice the skew, and the frame needs time to arrive. A node that sent older frames could be barred
+/// for what its parent held back.
+pub const FORWARD_AGE_US: u64 = MAX_AGE_US + CLOCK_SKEW_US - 2 * CLOCK_SKEW_US - TRANSIT_US;
+const TRANSIT_US: u64 = 1_000_000;
+/// How many groups up to the newest one a node keeps track of.
 pub const GROUP_WINDOW: u64 = 16;
 
-/// Proof that a peer broke the protocol. The only answer is to drop and bar it.
+/// Something no honest peer sends. The answer is to drop and bar it, unless [`Violation::is_publishers`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
     #[error("malformed message")]
@@ -44,6 +48,14 @@ pub enum Violation {
     UnexpectedStream,
 }
 
+impl Violation {
+    /// Whether only the publisher can be at fault. It signs the timestamps, and a node cannot know that one it accepts
+    /// is still in the future for a child with a slower clock.
+    pub fn is_publishers(self) -> bool {
+        self == Self::Future
+    }
+}
+
 /// Checks the frames of one group stream from one peer.
 pub struct GroupReader {
     track: Track,
@@ -53,11 +65,12 @@ pub struct GroupReader {
 }
 
 impl GroupReader {
-    pub fn new(track: Track, group: u64) -> Self {
+    /// Expects frames from number `first` on.
+    pub fn new(track: Track, group: u64, first: u32) -> Self {
         Self {
             track,
             group,
-            next_frame: 0,
+            next_frame: first,
             ended: false,
         }
     }
@@ -100,6 +113,9 @@ impl GroupReader {
 }
 
 /// Which groups were opened on one connection. A group is sent at most once.
+///
+/// Groups too far behind the newest are not tracked. They may be honest ones overtaken on the way, and old frames in
+/// them are refused for their age.
 #[derive(Default)]
 pub struct GroupWindow {
     opened: BTreeSet<u64>,
@@ -111,10 +127,7 @@ impl GroupWindow {
             .opened
             .last()
             .map_or(group, |newest| group.max(*newest));
-        if newest - group >= GROUP_WINDOW {
-            return Err(Violation::Position);
-        }
-        if !self.opened.insert(group) {
+        if newest - group < GROUP_WINDOW && !self.opened.insert(group) {
             return Err(Violation::Repeated);
         }
         self.opened.retain(|opened| newest - opened < GROUP_WINDOW);
@@ -129,49 +142,63 @@ pub struct Timeline {
     groups: BTreeMap<u64, Progress>,
 }
 
-#[derive(Default)]
 struct Progress {
     next_frame: u32,
     ended: bool,
+    newest_us: u64,
 }
 
 impl Timeline {
-    /// Records a verified frame. Returns whether it is new.
+    /// Records a verified frame. Returns whether it is the next one of its group.
     pub fn insert(&mut self, position: Position) -> bool {
         let Position {
             group,
             frame,
             flags,
-            ..
+            timestamp_us,
         } = position;
         let newest = self
             .groups
             .last_key_value()
             .map_or(group, |(newest, _)| group.max(*newest));
-        if newest - group >= GROUP_WINDOW {
+        let progress = self.groups.get(&group);
+        let is_next = progress.map_or(frame == 0, |progress| {
+            !progress.ended && frame == progress.next_frame
+        });
+        if newest - group >= GROUP_WINDOW || !is_next {
             return false;
         }
-        let progress = self.groups.entry(group).or_default();
-        let is_new = frame >= progress.next_frame;
-        if is_new {
-            *progress = Progress {
-                next_frame: frame + 1,
-                ended: flags.ends_group(),
-            };
-        }
+        let progress = Progress {
+            next_frame: frame + 1,
+            ended: flags.ends_group(),
+            newest_us: timestamp_us,
+        };
+        self.groups.insert(group, progress);
         self.groups.retain(|group, _| newest - group < GROUP_WINDOW);
-        is_new
+        true
     }
 
-    /// The first group that is not complete, counting from the first one received. `None` before any frame.
-    pub fn first_incomplete(&self) -> Option<u64> {
-        let (first, _) = self.groups.first_key_value()?;
-        let complete = |group: &u64| {
-            self.groups
-                .get(group)
-                .is_some_and(|progress| progress.ended)
+    /// The first frame that is missing, as group and frame number, counting from the first group received. `None`
+    /// before any frame. Gives up on groups whose frames nobody would still send at `now_us`.
+    pub fn resume(&self, now_us: u64) -> Option<(u64, u32)> {
+        let expired =
+            |progress: &Progress| progress.newest_us.saturating_add(FORWARD_AGE_US) < now_us;
+        let mut groups = self.groups.iter();
+        let last_expired = groups.rfind(|(_, progress)| expired(progress));
+        let first = match last_expired {
+            Some((group, _)) => group.saturating_add(1),
+            None => *self.groups.first_key_value()?.0,
         };
-        (*first..=u64::MAX).find(|group| !complete(group))
+        let missing = |group| match self.groups.get(&group) {
+            None => Some((group, 0)),
+            Some(progress) => (!progress.ended).then_some((group, progress.next_frame)),
+        };
+        (first..=u64::MAX).find_map(missing)
+    }
+
+    /// Whether nothing is missing from the first group received up to the end of `last`.
+    pub fn is_complete(&self, last: u64) -> bool {
+        self.resume(0).is_some_and(|(group, _)| group > last)
     }
 }
 
@@ -217,7 +244,7 @@ mod tests {
         payload: &[u8],
         now_us: u64,
     ) -> Result<Frame, Violation> {
-        GroupReader::new(track, 3)
+        GroupReader::new(track, 3, 0)
             .accept_header(
                 header
                     .try_into()
@@ -283,7 +310,9 @@ mod tests {
             .try_into()
             .expect("a frame header has a fixed length");
         assert_eq!(
-            GroupReader::new(track(), 4).accept_header(raw, NOW).err(),
+            GroupReader::new(track(), 4, 0)
+                .accept_header(raw, NOW)
+                .err(),
             Some(Violation::Signature)
         );
     }
@@ -332,7 +361,7 @@ mod tests {
                 .expect("a frame header has a fixed length");
             reader.accept_header(raw, NOW).map(|_| ())
         };
-        let mut reader = GroupReader::new(track(), 3);
+        let mut reader = GroupReader::new(track(), 3, 0);
         assert_eq!(
             accept(&mut reader, &signed(position(1), b"")),
             Err(Violation::Position)
@@ -356,10 +385,7 @@ mod tests {
             Err(Violation::Position)
         );
 
-        reader = GroupReader {
-            next_frame: MAX_FRAMES_PER_GROUP,
-            ..GroupReader::new(track(), 3)
-        };
+        reader = GroupReader::new(track(), 3, MAX_FRAMES_PER_GROUP);
         assert_eq!(
             accept(&mut reader, &signed(position(MAX_FRAMES_PER_GROUP), b"")),
             Err(Violation::Position)
@@ -368,7 +394,7 @@ mod tests {
         let oversized = Bytes::from(vec![0; MAX_PAYLOAD as usize + 1]);
         let oversized = Frame::sign(&key(), &track(), position(0), oversized);
         assert_eq!(
-            accept(&mut GroupReader::new(track(), 3), &oversized),
+            accept(&mut GroupReader::new(track(), 3, 0), &oversized),
             Err(Violation::Oversized)
         );
     }
@@ -379,16 +405,32 @@ mod tests {
         assert_eq!(window.open(100), Ok(()));
         assert_eq!(window.open(99), Ok(()));
         assert_eq!(window.open(100), Err(Violation::Repeated));
-        assert_eq!(window.open(100 - GROUP_WINDOW), Err(Violation::Position));
         assert_eq!(window.open(u64::MAX), Ok(()));
-        assert_eq!(window.open(0), Err(Violation::Position));
+        // Far behind now, so it may have been overtaken on the way.
+        assert_eq!(window.open(100), Ok(()));
         assert_eq!(window.opened.len(), 1);
+    }
+
+    /// What a node may still send is live for every honest receiver, a second later and with clocks as far apart as
+    /// they may be.
+    #[test]
+    fn a_frame_fit_to_send_on_is_fit_to_receive() {
+        let frame = signed(position(0), b"x");
+        // The sender's clock is behind the publisher's, the receiver's ahead of it.
+        let sent = NOW + FORWARD_AGE_US;
+        let received = sent + 2 * CLOCK_SKEW_US + TRANSIT_US;
+        assert!(receive(track(), frame.header(), b"x", received).is_ok());
+        assert_eq!(
+            receive(track(), frame.header(), b"x", received + 1).err(),
+            Some(Violation::Stale)
+        );
     }
 
     #[test]
     fn repeated_frames_play_once_and_gaps_are_known() {
         let at = |group, frame| Position {
             group,
+            timestamp_us: group * 1_000_000,
             ..position(frame)
         };
         let last = |group, frame| Position {
@@ -396,16 +438,24 @@ mod tests {
             ..at(group, frame)
         };
         let mut timeline = Timeline::default();
-        assert_eq!(timeline.first_incomplete(), None);
+        assert_eq!(timeline.resume(0), None);
+        assert!(!timeline.insert(at(5, 1)));
         assert!(timeline.insert(at(5, 0)));
         assert!(!timeline.insert(at(5, 0)));
-        assert_eq!(timeline.first_incomplete(), Some(5));
+        assert_eq!(timeline.resume(0), Some((5, 1)));
         assert!(timeline.insert(last(5, 1)));
-        assert_eq!(timeline.first_incomplete(), Some(6));
+        assert!(!timeline.insert(at(5, 2)));
+        assert_eq!(timeline.resume(0), Some((6, 0)));
         assert!(timeline.insert(last(7, 0)));
-        assert_eq!(timeline.first_incomplete(), Some(6));
+        assert_eq!(timeline.resume(0), Some((6, 0)));
+        assert!(!timeline.is_complete(7));
         assert!(timeline.insert(last(6, 0)));
-        assert_eq!(timeline.first_incomplete(), Some(8));
+        assert!(timeline.is_complete(7));
+        assert!(timeline.insert(at(9, 0)));
+        assert_eq!(timeline.resume(0), Some((8, 0)));
+        // Groups 5 to 7 are too old by now, and with them any gap before group 8. Later so is group 9.
+        assert_eq!(timeline.resume(7_000_001 + FORWARD_AGE_US), Some((8, 0)));
+        assert_eq!(timeline.resume(9_000_001 + FORWARD_AGE_US), Some((10, 0)));
         assert!(timeline.insert(at(5 + GROUP_WINDOW, 0)));
         assert!(!timeline.insert(at(5, 2)));
     }

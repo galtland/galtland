@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A node: publisher, viewer or relay. One task owns all state and turns events into the actions [`Swarm`] decides on.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use galtcore::frame::{Frame, Position};
+use galtcore::id::{PeerId, Track};
+use galtcore::link::Candidate;
+use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation};
+use galtcore::swarm::{Action, ChildId, Millis, ParentId, Swarm};
+use galtcore::wire::{Notice, NoticeKind, Request};
+use iroh::Endpoint;
+use iroh::endpoint::Incoming;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
+use tracing::{debug, info, warn};
+
+use crate::cache::LiveCache;
+use crate::child::{self, Command, GroupSender, Shared, send_group};
+use crate::net::{SessionError, now_us};
+use crate::parent;
+
+/// Media track of a broadcast. The only one so far.
+pub const MEDIA_TRACK: u8 = 0;
+
+/// What a connection tells the node.
+pub enum Event {
+    Notice {
+        id: ParentId,
+        notice: Notice,
+    },
+    Frame {
+        id: ParentId,
+        frame: Frame,
+    },
+    ParentLeft {
+        id: ParentId,
+        peer: PeerId,
+        why: Option<SessionError>,
+    },
+    ChildConnected {
+        id: ChildId,
+        peer: PeerId,
+        addr: SocketAddr,
+        commands: mpsc::UnboundedSender<Command>,
+    },
+    Request {
+        id: ChildId,
+        request: Request,
+    },
+    ChildLeft {
+        id: ChildId,
+        peer: PeerId,
+        why: Option<SessionError>,
+    },
+}
+
+/// What a node tells its user.
+#[derive(Clone, Copy, Debug)]
+pub enum Observed<'a> {
+    /// The node takes part under this name.
+    Started(PeerId),
+    /// A verified frame, once.
+    Frame(&'a Frame),
+    Parent(PeerId),
+    Barred(PeerId, Violation),
+}
+
+pub struct Config {
+    pub track: Track,
+    /// Where to look for the stream. `None` for the publisher, whose frames come from the cache.
+    pub root: Option<Candidate>,
+    /// Children served at once.
+    pub slots: u8,
+    pub send_group: GroupSender,
+}
+
+impl Config {
+    pub fn new(track: Track, root: Option<Candidate>, slots: u8) -> Self {
+        Self {
+            track,
+            root,
+            slots,
+            send_group: Arc::new(|job| Box::pin(send_group(job))),
+        }
+    }
+}
+
+/// Takes part in a broadcast until its signed end, and until the children have what is left of it.
+///
+/// Fails when no node is left that could have the stream.
+pub async fn run(
+    endpoint: &Endpoint,
+    config: Config,
+    cache: Arc<LiveCache>,
+    mut observe: impl FnMut(Observed<'_>),
+) -> anyhow::Result<()> {
+    const TICK: Duration = Duration::from_millis(50);
+    /// Connections that may be setting up at once. More are turned away before any work is done for them.
+    const MAX_SETUPS: usize = 64;
+    /// How long to wait for groups still in flight once the last frame is here.
+    const LAST_GROUPS: Duration = Duration::from_secs(5);
+
+    let is_publisher = config.root.is_none();
+    let (mut node, mut events) = Node::new(endpoint, config, cache.clone());
+    observe(Observed::Started(PeerId(*endpoint.id().as_bytes())));
+    let setups = Arc::new(Semaphore::new(MAX_SETUPS));
+    let mut updates = cache.updates();
+    let mut ticks = interval(TICK);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last: Option<(u64, Instant)> = None;
+    loop {
+        node.decide(&mut observe);
+        if node.swarm.is_unknown() {
+            anyhow::bail!("the publisher does not know this broadcast");
+        }
+        if node.swarm.is_stuck() {
+            anyhow::bail!("no usable parent left");
+        }
+        if last.is_some_and(|(group, _)| node.timeline.is_complete(group)) {
+            info!("the broadcast ended");
+            break;
+        }
+        let deadline = last.map(|(_, deadline)| deadline);
+        tokio::select! {
+            Some(event) = events.recv() => {
+                if let Some(end) = node.handle(event, &mut observe) {
+                    last.get_or_insert((end.group, Instant::now() + LAST_GROUPS));
+                }
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                match setups.clone().try_acquire_owned() {
+                    Ok(setup) => node.welcome(incoming, setup),
+                    Err(_) => incoming.refuse(),
+                }
+            }
+            Some(_) = node.tasks.join_next() => {}
+            _ = ticks.tick() => {}
+            () = updates.finished(), if is_publisher => break,
+            () = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
+                warn!("the broadcast ended with groups missing");
+                break;
+            }
+        }
+    }
+    node.drain(&mut events).await;
+    Ok(())
+}
+
+struct Node {
+    endpoint: Endpoint,
+    track: Track,
+    swarm: Swarm,
+    timeline: Timeline,
+    cache: Arc<LiveCache>,
+    shared: Shared,
+    path: watch::Sender<Vec<PeerId>>,
+    parent: Option<PeerId>,
+    parents: HashMap<ParentId, (PeerId, mpsc::UnboundedSender<Request>)>,
+    children: HashMap<ChildId, Child>,
+    next_child: u64,
+    /// Every connection. They end when this is dropped.
+    tasks: JoinSet<()>,
+    started: Instant,
+}
+
+struct Child {
+    peer: PeerId,
+    addr: SocketAddr,
+    commands: mpsc::UnboundedSender<Command>,
+    resume: Option<(u64, u32)>,
+    is_served: bool,
+}
+
+impl Node {
+    fn new(
+        endpoint: &Endpoint,
+        config: Config,
+        cache: Arc<LiveCache>,
+    ) -> (Self, mpsc::Receiver<Event>) {
+        let Config {
+            track,
+            root,
+            slots,
+            send_group,
+        } = config;
+        let me = PeerId(*endpoint.id().as_bytes());
+        let (events, receiver) = mpsc::channel(256);
+        let path = watch::Sender::default();
+        let shared = Shared {
+            track: track.track,
+            cache: cache.clone(),
+            send_group,
+            path: path.subscribe(),
+            events,
+        };
+        let node = Self {
+            endpoint: endpoint.clone(),
+            track,
+            swarm: Swarm::new(me, root, slots, now_us()),
+            timeline: Timeline::default(),
+            cache,
+            shared,
+            path,
+            parent: None,
+            parents: HashMap::new(),
+            children: HashMap::new(),
+            next_child: 0,
+            tasks: JoinSet::new(),
+            started: Instant::now(),
+        };
+        (node, receiver)
+    }
+
+    /// Never 0, which the swarm takes for "not yet".
+    fn now(&self) -> Millis {
+        self.started.elapsed().as_millis() as Millis + 1
+    }
+
+    fn welcome(&mut self, incoming: Incoming, setup: tokio::sync::OwnedSemaphorePermit) {
+        self.next_child += 1;
+        let id = ChildId(self.next_child);
+        self.tasks
+            .spawn(child::run(id, incoming, self.shared.clone(), setup));
+    }
+
+    /// Carries out what is due.
+    fn decide(&mut self, observe: &mut impl FnMut(Observed<'_>)) {
+        let actions = self.swarm.poll(self.now());
+        // Children hear of a new path before they get anything over it.
+        let path = self.swarm.path();
+        let hops = path.len() - 1;
+        self.path.send_if_modified(|sent| {
+            let is_new = *sent != path;
+            *sent = path;
+            is_new
+        });
+        for action in actions {
+            self.perform(action);
+        }
+        let parent = self.swarm.parent();
+        if let Some(parent) = parent.filter(|_| parent != self.parent) {
+            info!("parent is {parent:?}, {hops} from the publisher");
+            observe(Observed::Parent(parent));
+        }
+        self.parent = parent;
+    }
+
+    fn perform(&mut self, action: Action) {
+        match action {
+            Action::Connect { session, to, ask } => {
+                debug!("asking {:?}, subscribe: {}", to.peer, ask.subscribe);
+                let (sender, requests) = mpsc::unbounded_channel();
+                let _ = sender.send(self.request(ask));
+                self.parents.insert(session, (to.peer, sender));
+                let (endpoint, events) = (self.endpoint.clone(), self.shared.events.clone());
+                self.tasks
+                    .spawn(parent::run(endpoint, session, to, requests, events));
+            }
+            Action::Subscribe { session, ask } => {
+                debug!("asking the standby for the stream");
+                let request = self.request(ask);
+                if let Some((_, parent)) = self.parents.get(&session) {
+                    // If the connection has just ended, its last event says so.
+                    let _ = parent.send(request);
+                }
+            }
+            Action::Leave(session) => {
+                self.parents.remove(&session);
+            }
+            Action::Notify(child, notice) => self.command(child, Command::Notify(notice)),
+            Action::Serve {
+                child,
+                notice,
+                replacing,
+            } => {
+                let begin = replacing.map(|_| self.cache.handover_group());
+                if let (Some(old), Some(begin)) = (replacing, begin) {
+                    self.command(old, Command::EndBefore(begin));
+                }
+                let Some(entry) = self.children.get_mut(&child) else {
+                    return;
+                };
+                info!("serving {:?}", entry.peer);
+                entry.is_served = true;
+                let resume = entry.resume;
+                self.command(
+                    child,
+                    Command::Serve {
+                        notice,
+                        resume,
+                        begin,
+                    },
+                );
+            }
+            Action::Drop(child) => {
+                self.children.remove(&child);
+            }
+        }
+    }
+
+    fn request(&self, ask: galtcore::wire::Ask) -> Request {
+        Request {
+            track: self.track,
+            ask,
+            resume: self.timeline.resume(now_us()),
+        }
+    }
+
+    fn command(&self, child: ChildId, command: Command) {
+        if let Some(child) = self.children.get(&child) {
+            // If the connection has just ended, its last event says so.
+            let _ = child.commands.send(command);
+        }
+    }
+
+    /// Returns the position of the broadcast's last frame when it arrives.
+    fn handle(&mut self, event: Event, observe: &mut impl FnMut(Observed<'_>)) -> Option<Position> {
+        let now = self.now();
+        match event {
+            Event::Frame { id, frame } => return self.receive(id, frame, now, observe),
+            Event::Notice { id, notice } => {
+                if let Err(violation) = self.swarm.notice(id, notice, now) {
+                    let (peer, _) = self.parents.remove(&id)?;
+                    self.bar(peer, violation, observe);
+                }
+            }
+            Event::ParentLeft { id, peer, why } => {
+                self.parents.remove(&id);
+                if let Some(SessionError::Violation(violation)) = why {
+                    self.bar(peer, violation, observe);
+                } else if let Some(why) = why {
+                    debug!("parent {peer:?}: {why}");
+                }
+                self.swarm.parent_left(id, now);
+            }
+            Event::ChildConnected {
+                id,
+                peer,
+                addr,
+                commands,
+            } => {
+                if self.swarm.is_barred(&peer) {
+                    let _ = commands.send(Command::Bar);
+                }
+                let child = Child {
+                    peer,
+                    addr,
+                    commands,
+                    resume: None,
+                    is_served: false,
+                };
+                self.children.insert(id, child);
+            }
+            Event::Request { id, request } => {
+                let child = self.children.get_mut(&id)?;
+                // Asking again for what it already gets changes nothing.
+                if child.is_served {
+                    return None;
+                }
+                let Request { track, ask, resume } = request;
+                if track == self.track {
+                    child.resume = resume;
+                    self.swarm.request(id, child.peer, child.addr, &ask, now);
+                } else {
+                    let notice = Notice {
+                        kind: NoticeKind::UnknownTrack,
+                        path: Vec::new(),
+                        candidates: Vec::new(),
+                        newest_us: 0,
+                    };
+                    self.command(id, Command::Notify(notice));
+                }
+            }
+            Event::ChildLeft { id, peer, why } => {
+                self.children.remove(&id);
+                self.swarm.child_left(id);
+                match why {
+                    Some(SessionError::Violation(violation)) => {
+                        self.bar(peer, violation, observe);
+                    }
+                    Some(why) => debug!("child {peer:?}: {why}"),
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn receive(
+        &mut self,
+        id: ParentId,
+        frame: Frame,
+        now: Millis,
+        observe: &mut impl FnMut(Observed<'_>),
+    ) -> Option<Position> {
+        let position = frame.position();
+        let is_new = self.timeline.insert(position);
+        // Media too old to pass on is no reason to stay with a parent.
+        let is_useful = is_new && now_us() <= position.timestamp_us.saturating_add(FORWARD_AGE_US);
+        self.swarm
+            .frame(id, is_useful.then_some(position.timestamp_us), now);
+        if is_new {
+            observe(Observed::Frame(&frame));
+            self.cache.push(frame);
+        }
+        position.flags.ends_broadcast().then_some(position)
+    }
+
+    fn bar(&mut self, peer: PeerId, violation: Violation, observe: &mut impl FnMut(Observed<'_>)) {
+        warn!("dropped and barred {peer:?}: {violation}");
+        self.swarm.bar(peer);
+        observe(Observed::Barred(peer, violation));
+    }
+
+    /// Lets the children finish.
+    async fn drain(&mut self, events: &mut mpsc::Receiver<Event>) {
+        const DRAIN: Duration = Duration::from_secs(5);
+
+        self.parents.clear();
+        self.children.retain(|_, child| child.is_served);
+        let deadline = Instant::now() + DRAIN;
+        while !self.children.is_empty() {
+            tokio::select! {
+                Some(event) = events.recv() => {
+                    if let Event::ChildLeft { id, .. } = event {
+                        self.children.remove(&id);
+                    }
+                }
+                () = sleep_until(deadline) => {
+                    let left = self.children.len();
+                    return warn!("{left} viewers did not get the end of the broadcast in time");
+                }
+            }
+        }
+    }
+}

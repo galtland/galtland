@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A connection another node opened: pass on its requests, answer them, and send it groups.
+
+use std::collections::BTreeSet;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use galtcore::id::PeerId;
+use galtcore::receive::{FORWARD_AGE_US, Violation};
+use galtcore::swarm::{ChildId, HEARTBEAT};
+use galtcore::wire::{Notice, NoticeKind, Request, encode_group_header};
+use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, interval, sleep_until, timeout, timeout_at};
+use tracing::debug;
+
+use crate::cache::{GroupFrames, LiveCache, Updates};
+use crate::net::{
+    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, now_us, peer_id, read_control,
+    unexpected_bi, unexpected_uni, write_control,
+};
+use crate::node::Event;
+
+pub enum Command {
+    Notify(Notice),
+    /// Send the notice, then every group from `resume` on, or from where a new viewer should start. With `begin`, send
+    /// nothing before that group exists.
+    Serve {
+        notice: Notice,
+        resume: Option<(u64, u32)>,
+        begin: Option<u64>,
+    },
+    /// Send no group from this one on, and close when the child has the earlier ones.
+    EndBefore(u64),
+    /// The peer is barred.
+    Bar,
+}
+
+/// Sends one group. The only place where a node handles media it is about to pass on.
+pub type GroupSender =
+    Arc<dyn Fn(GroupJob) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
+
+/// One group to send to one child.
+pub struct GroupJob {
+    pub conn: Connection,
+    pub track: u8,
+    pub group: u64,
+    /// Number of the first frame the child wants.
+    pub first: u32,
+    pub frames: GroupFrames,
+}
+
+/// What every child connection of a node shares.
+#[derive(Clone)]
+pub struct Shared {
+    pub track: u8,
+    pub cache: Arc<LiveCache>,
+    pub send_group: GroupSender,
+    /// This node's current path.
+    pub path: watch::Receiver<Vec<PeerId>>,
+    pub events: mpsc::Sender<Event>,
+}
+
+/// `setup` is held until the child is taken in, to bound the number of strangers.
+pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: OwnedSemaphorePermit) {
+    let IncomingAddr::Ip(addr) = incoming.remote_addr() else {
+        return incoming.refuse();
+    };
+    let accepted = timeout(SETUP_TIMEOUT, async {
+        anyhow::Ok(incoming.accept()?.await?)
+    });
+    let conn = match accepted.await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(error)) => return debug!("handshake failed: {error:#}"),
+        Err(_) => return debug!("handshake timed out"),
+    };
+    let peer = peer_id(&conn);
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let connected = Event::ChildConnected {
+        id,
+        peer,
+        addr,
+        commands,
+    };
+    if shared.events.send(connected).await.is_err() {
+        return;
+    }
+    let result = talk(&conn, id, receiver, &shared, setup).await;
+    match &result {
+        Err(SessionError::Violation(violation)) => {
+            conn.close(CLOSE_VIOLATION, violation.to_string().as_bytes());
+        }
+        _ => conn.close(CLOSE_DONE, b""),
+    }
+    let left = Event::ChildLeft {
+        id,
+        peer,
+        why: result.err(),
+    };
+    // Nobody is listening if the node has stopped.
+    let _ = shared.events.send(left).await;
+}
+
+async fn talk(
+    conn: &Connection,
+    id: ChildId,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    shared: &Shared,
+    setup: OwnedSemaphorePermit,
+) -> Result<(), SessionError> {
+    /// How long a refused peer may take to read the answer and leave.
+    const LINGER: Duration = Duration::from_secs(2);
+
+    let events = &shared.events;
+    // A barred peer is told so without having to ask anything.
+    let streams = timeout(SETUP_TIMEOUT, conn.accept_bi());
+    let (mut answers, mut requests) = tokio::select! {
+        streams = streams => streams.context("no request in time")?.context("no request")?,
+        _ = commands.recv() => return Err(barred(conn)),
+    };
+    let mut requests = pin!(read_requests(&mut requests, id, events));
+    let mut path = shared.path.clone();
+    let mut heartbeat = interval(Duration::from_millis(HEARTBEAT));
+    let mut setup = Some(setup);
+    // A peer that asks for nothing is a stranger that does not leave.
+    let mut leave_at = Instant::now() + SETUP_TIMEOUT;
+    let (end, end_before) = watch::channel(u64::MAX);
+    let mut serving = pin!(None);
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                None => return Ok(()),
+                Some(Command::Bar) => return Err(barred(conn)),
+                Some(Command::EndBefore(group)) => { end.send_replace(group); }
+                Some(Command::Notify(notice)) => {
+                    match notice.kind {
+                        NoticeKind::Refused | NoticeKind::UnknownTrack => leave_at = Instant::now() + LINGER,
+                        _ => setup = None,
+                    }
+                    write_control(&mut answers, &notice.encode()).await?;
+                }
+                Some(Command::Serve { notice, resume, begin }) => {
+                    setup = None;
+                    write_control(&mut answers, &notice.encode()).await?;
+                    if serving.is_none() {
+                        serving.set(Some(send_groups(conn, shared, resume, begin, end_before.clone())));
+                    }
+                }
+            },
+            error = &mut requests => return Err(error),
+            _ = heartbeat.tick(), if setup.is_none() => {
+                let alive = Notice {
+                    kind: NoticeKind::Alive,
+                    path: path.borrow_and_update().clone(),
+                    candidates: Vec::new(),
+                    newest_us: shared.cache.newest_us(),
+                };
+                write_control(&mut answers, &alive.encode()).await?;
+            }
+            Ok(()) = path.changed(), if setup.is_none() => heartbeat.reset_immediately(),
+            result = async { serving.as_mut().as_pin_mut().expect("checked below").await }, if serving.is_some() => {
+                return result;
+            }
+            () = sleep_until(leave_at), if setup.is_some() => return Ok(()),
+            error = unexpected_bi(conn) => return Err(error),
+            error = unexpected_uni(conn) => return Err(error),
+        }
+    }
+}
+
+/// Passes requests on until something goes wrong.
+async fn read_requests(
+    stream: &mut RecvStream,
+    id: ChildId,
+    events: &mpsc::Sender<Event>,
+) -> SessionError {
+    loop {
+        let request = read_control(stream).await.and_then(|body| {
+            let request = Request::decode(&body);
+            request.ok_or(Violation::Malformed.into())
+        });
+        let sent = match request {
+            Ok(request) => events.send(Event::Request { id, request }).await,
+            Err(error) => return error,
+        };
+        if sent.is_err() {
+            return anyhow::anyhow!("the node has stopped").into();
+        }
+    }
+}
+
+/// Sends every group from the requested one on, each on its own stream, until the broadcast or the subscription ends.
+async fn send_groups(
+    conn: &Connection,
+    shared: &Shared,
+    resume: Option<(u64, u32)>,
+    begin: Option<u64>,
+    mut end_before: watch::Receiver<u64>,
+) -> Result<(), SessionError> {
+    let mut updates = shared.cache.updates();
+    if let Some(begin) = begin {
+        wait_for_group(&mut updates, begin).await;
+    }
+    let start = resume.map_or_else(
+        || begin.unwrap_or_else(|| updates.entry()),
+        |(group, _)| group,
+    );
+    // Groups that left the cache do not come back, so only held ones have to be remembered.
+    let mut opened = BTreeSet::new();
+    let mut sending = JoinSet::new();
+    loop {
+        let end = *end_before.borrow_and_update();
+        let (mut groups, finished) = updates.groups(start);
+        let is_last = finished || groups.last().is_some_and(|(group, _)| *group >= end);
+        groups.retain(|(group, _)| *group < end);
+        opened.retain(|group| groups.iter().any(|(held, _)| held == group));
+        for (group, frames) in groups {
+            if opened.insert(group) {
+                let resume = resume.filter(|(resumed, _)| *resumed == group);
+                let job = GroupJob {
+                    conn: conn.clone(),
+                    track: shared.track,
+                    group,
+                    first: resume.map_or(0, |(_, frame)| frame),
+                    frames,
+                };
+                sending.spawn((shared.send_group)(job));
+            }
+        }
+        tokio::select! {
+            () = updates.changed(), if !is_last => {}
+            Ok(()) = end_before.changed(), if !is_last => {}
+            sent = sending.join_next(), if !sending.is_empty() => {
+                if let Some(sent) = sent {
+                    sent.context("a group sender crashed")??;
+                }
+            }
+            else => return Ok(()),
+        }
+    }
+}
+
+async fn wait_for_group(updates: &mut Updates, group: u64) {
+    while updates.newest().is_none_or(|newest| newest < group) {
+        updates.changed().await;
+    }
+}
+
+/// A group stream. Dropping an unfinished stream would finish it, which claims that the group is complete and gets
+/// the sender barred. This one resets it, which only says that no more will come.
+struct GroupStream(SendStream);
+
+impl Drop for GroupStream {
+    fn drop(&mut self) {
+        // Also discards what is buffered or awaits retransmission. Fails if the child has everything.
+        let _ = self.0.reset(CLOSE_DONE);
+    }
+}
+
+/// Sends a group as its frames arrive. Gives up when the group leaves the cache, or when a frame gets so old that the
+/// child could take it for a replay.
+pub async fn send_group(job: GroupJob) -> anyhow::Result<()> {
+    let evicted = {
+        let mut frames = job.frames.clone();
+        async move { while frames.changed().await.is_ok() {} }
+    };
+    let (group, conn) = (job.group, job.conn.clone());
+    let sent = tokio::select! {
+        sent = write_group(job) => sent?,
+        () = evicted => None,
+    };
+    if sent.is_none() {
+        debug!("group {group} is too old for {:?}", peer_id(&conn));
+    }
+    Ok(())
+}
+
+/// Returns `None` if the group got too old.
+async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
+    let GroupJob {
+        conn,
+        track,
+        group,
+        first,
+        mut frames,
+    } = job;
+    let mut deadline = Instant::now() + Duration::from_micros(FORWARD_AGE_US);
+    let mut stream = None;
+    for next in first as usize.. {
+        let frame = timeout_at(deadline, frames.wait_for(|frames| frames.len() > next));
+        let Ok(Ok(frame)) = frame
+            .await
+            .map(|held| held.map(|frames| frames[next].clone()))
+        else {
+            return Ok(None);
+        };
+        // The oldest frame in the stream decides, since any of them may still wait for a retransmission.
+        let position = frame.position();
+        deadline = deadline.min(send_deadline(position.timestamp_us));
+        let write = async {
+            let stream = match &mut stream {
+                Some(stream) => stream,
+                None => {
+                    let mut opened = GroupStream(conn.open_uni().await?);
+                    // The oldest group is due first.
+                    opened
+                        .0
+                        .set_priority(i32::try_from(group).map_or(i32::MIN, |group| -group))?;
+                    opened
+                        .0
+                        .write_all(&encode_group_header(track, group, first))
+                        .await?;
+                    stream.insert(opened)
+                }
+            };
+            let mut chunks = [frame.header().clone(), frame.payload().clone()];
+            stream.0.write_all_chunks(&mut chunks).await?;
+            anyhow::Ok(())
+        };
+        if deadline <= Instant::now() {
+            return Ok(None);
+        }
+        match timeout_at(deadline, write).await {
+            Ok(written) => written?,
+            Err(_) => return Ok(None),
+        }
+        if position.flags.ends_group() {
+            break;
+        }
+    }
+    let Some(mut stream) = stream else {
+        return Ok(None);
+    };
+    stream.0.finish()?;
+    match timeout_at(deadline, stream.0.stopped()).await {
+        Ok(acknowledged) => {
+            acknowledged?;
+            Ok(Some(()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// When a frame gets too old to be sent on.
+fn send_deadline(timestamp_us: u64) -> Instant {
+    let left = timestamp_us
+        .saturating_add(FORWARD_AGE_US)
+        .saturating_sub(now_us());
+    // A frame from the future gets no more time than one published now.
+    Instant::now() + Duration::from_micros(left.min(FORWARD_AGE_US))
+}
+
+fn barred(conn: &Connection) -> SessionError {
+    conn.close(CLOSE_VIOLATION, b"barred");
+    anyhow::anyhow!("barred").into()
+}

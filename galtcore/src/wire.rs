@@ -2,51 +2,99 @@
 
 //! Messages other than frames.
 //!
-//! A child opens one bidirectional stream and sends a [`Request`]; the parent answers with a [`Response`]. Each is a
-//! two-byte length followed by the body. The parent then opens one unidirectional stream per group: a group header
+//! The node that dials opens one bidirectional stream and sends [`Request`]s; the other answers with [`Notice`]s. Each
+//! is a two-byte length followed by the body. A parent opens one unidirectional stream per group: a group header
 //! followed by frames.
 
-use thiserror::Error;
+use std::net::{IpAddr, SocketAddr};
 
-use crate::id::{BroadcastId, ChannelId, Track};
+use crate::id::{BroadcastId, ChannelId, PeerId, Track};
+use crate::link::{Candidate, MAX_ADDRS};
 
-pub const ALPN: &[u8] = b"galtland/swarm/1";
-/// Longest body of a control message.
-pub const MAX_CONTROL_LEN: usize = 1024;
-/// Encoded group header: track and group number.
-pub const GROUP_HEADER_LEN: usize = 1 + 8;
+pub const ALPN: &[u8] = b"galtland/swarm/2";
+/// Longest body of a control message. A notice with the longest path and most candidates fits.
+pub const MAX_CONTROL_LEN: usize = 2048;
+/// Longest path from the publisher to a node, both included.
+pub const MAX_PATH: usize = 32;
+/// Most peers named in one message besides the path.
+pub const MAX_NAMED: usize = 8;
+/// Encoded group header: track, group number and number of the first frame sent.
+pub const GROUP_HEADER_LEN: usize = 1 + 8 + 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Request {
-    /// Send `track` from group `from` if still held, otherwise from the oldest held group after it. Without `from`,
-    /// start at the newest group.
-    Subscribe { track: Track, from: Option<u64> },
+/// What a node asks of one it dialed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub track: Track,
+    pub ask: Ask,
+    /// First frame the child lacks, as group and frame number. Without it, start where the parent sees fit.
+    pub resume: Option<(u64, u32)>,
 }
 
-#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    /// Send the stream now. Otherwise only stand by.
+    pub subscribe: bool,
+    /// Children the sender says it can serve.
+    pub slots: u8,
+    /// Peers referred by the receiver that turned out useless to the sender.
+    pub accused: Vec<PeerId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    /// Nodes from the publisher to the sender, both included.
+    pub path: Vec<PeerId>,
+    /// Where to look instead, or as well.
+    pub candidates: Vec<Candidate>,
+    /// Publisher's time of the newest frame the sender has. Only means something in [`NoticeKind::Alive`].
+    pub newest_us: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Response {
+pub enum NoticeKind {
+    /// The stream starts now.
     Accepted,
-    Refused(Refusal),
+    /// The stream starts with a group a second or two from now, when the slot becomes free. The candidate is the child
+    /// that has it until then and was told to move to the receiver.
+    AcceptedLater,
+    /// There is a free slot. The connection stays open for a later subscription.
+    Ready,
+    /// There is no free slot, or no longer.
+    Refused,
+    UnknownTrack,
+    /// Nothing changed, except perhaps the path.
+    Alive,
+    /// The child has to subscribe to the candidate. Its stream from here ends with a group about a second from now.
+    Move,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum Refusal {
-    #[error("the node is full")]
-    Full,
-    #[error("the node does not carry this broadcast")]
-    UnknownTrack,
+impl NoticeKind {
+    const ALL: [Self; 7] = [
+        Self::Accepted,
+        Self::AcceptedLater,
+        Self::Ready,
+        Self::Refused,
+        Self::UnknownTrack,
+        Self::Alive,
+        Self::Move,
+    ];
 }
 
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
-        let Self::Subscribe { track, from } = self;
+        let Self { track, ask, resume } = self;
         let mut out = vec![1];
         out.extend_from_slice(&track.channel.0);
         out.extend_from_slice(&track.broadcast.0.to_be_bytes());
         out.push(track.track);
-        out.push(from.is_some().into());
-        out.extend_from_slice(&from.unwrap_or(0).to_be_bytes());
+        out.push(ask.subscribe.into());
+        out.push(ask.slots);
+        out.push(resume.is_some().into());
+        let (group, frame) = resume.unwrap_or_default();
+        out.extend_from_slice(&group.to_be_bytes());
+        out.extend_from_slice(&frame.to_be_bytes());
+        encode_peers(&mut out, &ask.accused, MAX_NAMED);
         out
     }
 
@@ -60,46 +108,102 @@ impl Request {
             broadcast: BroadcastId(reader.u64()?),
             track: reader.u8()?,
         };
-        let from = match (reader.u8()?, reader.u64()?) {
-            (0, 0) => None,
-            (1, group) => Some(group),
+        let (subscribe, slots) = (reader.bool()?, reader.u8()?);
+        let resume = match (reader.bool()?, reader.u64()?, reader.u32()?) {
+            (false, 0, 0) => None,
+            (true, group, frame) => Some((group, frame)),
             _ => return None,
         };
-        reader.finish(Self::Subscribe { track, from })
+        let ask = Ask {
+            subscribe,
+            slots,
+            accused: reader.peers(MAX_NAMED)?,
+        };
+        reader.finish(Self { track, ask, resume })
     }
 }
 
-impl Response {
+impl Notice {
     pub fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::Accepted => vec![1],
-            Self::Refused(Refusal::Full) => vec![2, 1],
-            Self::Refused(Refusal::UnknownTrack) => vec![2, 2],
+        let mut out = vec![self.kind as u8];
+        encode_peers(&mut out, &self.path, MAX_PATH);
+        let candidates = &self.candidates[..self.candidates.len().min(MAX_NAMED)];
+        out.push(candidates.len() as u8);
+        for Candidate { peer, addrs } in candidates {
+            out.extend_from_slice(&peer.0);
+            encode_addrs(&mut out, addrs);
         }
+        out.extend_from_slice(&self.newest_us.to_be_bytes());
+        out
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        match body {
-            [1] => Some(Self::Accepted),
-            [2, 1] => Some(Self::Refused(Refusal::Full)),
-            [2, 2] => Some(Self::Refused(Refusal::UnknownTrack)),
-            _ => None,
+        let mut reader = Reader::new(body);
+        let kind = *NoticeKind::ALL.get(usize::from(reader.u8()?))?;
+        let path = reader.peers(MAX_PATH)?;
+        let count = usize::from(reader.u8()?);
+        if count > MAX_NAMED {
+            return None;
         }
+        let candidates = (0..count)
+            .map(|_| {
+                Some(Candidate {
+                    peer: PeerId(reader.array()?),
+                    addrs: reader.addrs()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let newest_us = reader.u64()?;
+        reader.finish(Self {
+            kind,
+            path,
+            candidates,
+            newest_us,
+        })
     }
 }
 
-pub fn encode_group_header(track: u8, group: u64) -> [u8; GROUP_HEADER_LEN] {
+pub fn encode_group_header(track: u8, group: u64, first: u32) -> [u8; GROUP_HEADER_LEN] {
     let mut out = [track; GROUP_HEADER_LEN];
-    out[1..].copy_from_slice(&group.to_be_bytes());
+    out[1..9].copy_from_slice(&group.to_be_bytes());
+    out[9..].copy_from_slice(&first.to_be_bytes());
     out
 }
 
-pub fn decode_group_header(raw: [u8; GROUP_HEADER_LEN]) -> (u8, u64) {
-    let [track, group @ ..] = raw;
-    (track, u64::from_be_bytes(group))
+/// Returns the track, the group and the number of the first frame sent.
+pub fn decode_group_header(raw: [u8; GROUP_HEADER_LEN]) -> Option<(u8, u64, u32)> {
+    let mut reader = Reader::new(&raw);
+    let header = (reader.u8()?, reader.u64()?, reader.u32()?);
+    reader.finish(header)
 }
 
-/// Takes fixed-width big-endian fields off the front of a slice.
+fn encode_peers(out: &mut Vec<u8>, peers: &[PeerId], max: usize) {
+    let peers = &peers[..peers.len().min(max)];
+    out.push(peers.len() as u8);
+    for peer in peers {
+        out.extend_from_slice(&peer.0);
+    }
+}
+
+pub(crate) fn encode_addrs(out: &mut Vec<u8>, addrs: &[SocketAddr]) {
+    let addrs = &addrs[..addrs.len().min(MAX_ADDRS)];
+    out.push(addrs.len() as u8);
+    for addr in addrs {
+        match addr.ip() {
+            IpAddr::V4(ip) => {
+                out.push(4);
+                out.extend_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                out.push(6);
+                out.extend_from_slice(&ip.octets());
+            }
+        }
+        out.extend_from_slice(&addr.port().to_be_bytes());
+    }
+}
+
+/// Takes big-endian fields off the front of a slice.
 pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -117,16 +221,44 @@ impl<'a> Reader<'a> {
         self.array().map(u8::from_be_bytes)
     }
 
-    pub(crate) fn u16(&mut self) -> Option<u16> {
-        self.array().map(u16::from_be_bytes)
-    }
-
     pub(crate) fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_be_bytes)
     }
 
     pub(crate) fn u64(&mut self) -> Option<u64> {
         self.array().map(u64::from_be_bytes)
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn peers(&mut self, max: usize) -> Option<Vec<PeerId>> {
+        let count = usize::from(self.u8()?);
+        if count > max {
+            return None;
+        }
+        (0..count).map(|_| self.array().map(PeerId)).collect()
+    }
+
+    pub(crate) fn addrs(&mut self) -> Option<Vec<SocketAddr>> {
+        let count = usize::from(self.u8()?);
+        if count > MAX_ADDRS {
+            return None;
+        }
+        let addr = |_| {
+            let ip: IpAddr = match self.u8()? {
+                4 => self.array::<4>()?.into(),
+                6 => self.array::<16>()?.into(),
+                _ => return None,
+            };
+            Some(SocketAddr::new(ip, self.array().map(u16::from_be_bytes)?))
+        };
+        (0..count).map(addr).collect()
     }
 
     /// Returns `value` if no bytes are left over.
@@ -139,28 +271,48 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
+    fn exact<T: PartialEq + std::fmt::Debug>(
+        value: T,
+        mut body: Vec<u8>,
+        decode: impl Fn(&[u8]) -> Option<T>,
+    ) {
+        assert!(body.len() <= MAX_CONTROL_LEN);
+        assert_eq!(decode(&body), Some(value));
+        assert!((0..body.len()).all(|len| decode(&body[..len]).is_none()));
+        body.push(0);
+        assert_eq!(decode(&body), None);
+    }
+
     #[test]
-    fn control_messages_round_trip_and_reject_any_other_length() {
+    fn the_longest_messages_round_trip_and_no_other_length_does() {
         let track = Track {
             channel: ChannelId([7; 32]),
             broadcast: BroadcastId(9),
             track: 3,
         };
-        for from in [None, Some(0), Some(u64::MAX)] {
-            let request = Request::Subscribe { track, from };
-            let mut body = request.encode();
-            assert_eq!(Request::decode(&body), Some(request));
-            assert!((0..body.len()).all(|len| Request::decode(&body[..len]).is_none()));
-            body.push(0);
-            assert_eq!(Request::decode(&body), None);
+        for resume in [None, Some((0, 0)), Some((u64::MAX, u32::MAX))] {
+            let ask = Ask {
+                subscribe: resume.is_some(),
+                slots: 2,
+                accused: vec![PeerId([1; 32]); MAX_NAMED],
+            };
+            let request = Request { track, ask, resume };
+            exact(request.clone(), request.encode(), Request::decode);
         }
-        for response in [
-            Response::Accepted,
-            Response::Refused(Refusal::Full),
-            Response::Refused(Refusal::UnknownTrack),
-        ] {
-            assert_eq!(Response::decode(&response.encode()), Some(response));
+        for kind in NoticeKind::ALL {
+            let candidate = Candidate {
+                peer: PeerId([2; 32]),
+                addrs: vec![([0; 16], 5).into()],
+            };
+            let notice = Notice {
+                kind,
+                path: vec![PeerId([3; 32]); MAX_PATH],
+                candidates: vec![candidate; MAX_NAMED],
+                newest_us: u64::MAX,
+            };
+            exact(notice.clone(), notice.encode(), Notice::decode);
         }
-        assert_eq!(Response::decode(&[1, 1]), None);
+        assert_eq!(Notice::decode(&[7, 0, 0]), None);
+        assert_eq!(Notice::decode(&[5, MAX_PATH as u8 + 1]), None);
     }
 }

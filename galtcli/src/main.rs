@@ -1,23 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs::File;
-use std::io::{self, LineWriter, Write};
+use std::cell::RefCell;
+use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use galtcli::cache::LiveCache;
-use galtcli::net::{NetConfig, bind, now_us};
+use galtcli::channel;
+use galtcli::log::Log;
+use galtcli::net::{NetConfig, bind};
+use galtcli::node::{self, Config, MEDIA_TRACK, Observed};
 use galtcli::publish::{Signal, generate};
-use galtcli::receive::MEDIA_TRACK;
-use galtcli::serve::Server;
-use galtcli::{channel, watch};
-use galtcore::frame::Frame;
 use galtcore::id::{PeerId, Track};
-use galtcore::link::Link;
+use galtcore::link::{Candidate, Link};
 use tokio::time::sleep;
 use tracing_subscriber::EnvFilter;
 
@@ -33,8 +31,10 @@ struct Cli {
 enum Command {
     /// Publish a generated test signal and print its link.
     Publish(Publish),
-    /// Watch a broadcast.
+    /// Watch a broadcast, and pass it on to others if there is upload to give.
     Watch(Watch),
+    /// Pass a broadcast on without watching it.
+    Relay(Relay),
 }
 
 #[derive(Args)]
@@ -50,9 +50,9 @@ struct Publish {
     /// Stop after this many seconds. Without it, publish until interrupted.
     #[arg(long)]
     seconds: Option<u64>,
-    /// Viewers served at once.
-    #[arg(long, default_value_t = 2)]
-    max_viewers: usize,
+    /// Upload to give, in kbit/s. It decides how many viewers are served directly.
+    #[arg(long, default_value_t = 12_000)]
+    upload_kbit: u32,
     #[command(flatten)]
     node: Node,
 }
@@ -61,6 +61,20 @@ struct Publish {
 struct Watch {
     /// Link printed by the publisher.
     link: Link,
+    /// Upload to give, in kbit/s. Without it, nobody is served.
+    #[arg(long, default_value_t = 0)]
+    upload_kbit: u32,
+    #[command(flatten)]
+    node: Node,
+}
+
+#[derive(Args)]
+struct Relay {
+    /// Link printed by the publisher.
+    link: Link,
+    /// Upload to give, in kbit/s. It decides how many viewers are served.
+    #[arg(long)]
+    upload_kbit: u32,
     #[command(flatten)]
     node: Node,
 }
@@ -73,7 +87,7 @@ struct Node {
     /// Give the kernel one packet at a time, so that simulated loss and interface counters see real packets.
     #[arg(long)]
     no_offload: bool,
-    /// Write a CSV line per frame: local time and publisher time in microseconds, group, frame, payload bytes.
+    /// Write a CSV line for each frame, parent and barred peer.
     #[arg(long)]
     log: Option<PathBuf>,
 }
@@ -83,36 +97,6 @@ impl Node {
         NetConfig {
             bind: self.bind,
             no_offload: self.no_offload,
-        }
-    }
-}
-
-struct FrameLog(Option<LineWriter<File>>);
-
-impl FrameLog {
-    fn create(path: Option<&Path>) -> anyhow::Result<Self> {
-        let file = path
-            .map(File::create)
-            .transpose()
-            .context("could not create the frame log")?;
-        Ok(Self(file.map(LineWriter::new)))
-    }
-
-    fn write(&mut self, frame: &Frame) {
-        let Some(file) = &mut self.0 else { return };
-        let position = frame.position();
-        let line = writeln!(
-            file,
-            "{},{},{},{},{}",
-            now_us(),
-            position.timestamp_us,
-            position.group,
-            position.frame,
-            frame.payload().len()
-        );
-        if let Err(error) = line {
-            tracing::error!("frame log is incomplete: {error}");
-            self.0 = None;
         }
     }
 }
@@ -127,23 +111,34 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Publish(args) => run_publish(args).await,
-        Command::Watch(args) => run_watch(args).await,
+        Command::Watch(Watch {
+            link,
+            upload_kbit,
+            node,
+        }) => {
+            let frames = follow(link, upload_kbit, node).await?;
+            println!("{frames} verified frames");
+            Ok(())
+        }
+        Command::Relay(Relay {
+            link,
+            upload_kbit,
+            node,
+        }) => follow(link, upload_kbit, node).await.map(|_| ()),
     }
 }
 
 async fn run_publish(args: Publish) -> anyhow::Result<()> {
-    const DRAIN: Duration = Duration::from_secs(5);
-
     let Publish {
         key,
         bitrate,
         frames_per_second,
         seconds,
-        max_viewers,
+        upload_kbit,
         node,
     } = args;
     let signal = Signal::new(bitrate, frames_per_second)?;
-    let mut log = FrameLog::create(node.log.as_deref())?;
+    let log = RefCell::new(Log::create(node.log.as_deref())?);
     let (key, broadcast) = channel::open(key.as_deref())?;
     let track = Track {
         channel: key.id(),
@@ -155,8 +150,11 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let link = Link {
         channel: track.channel,
         broadcast,
-        peer: PeerId(*endpoint.id().as_bytes()),
-        addrs,
+        bitrate,
+        root: Candidate {
+            peer: PeerId(*endpoint.id().as_bytes()),
+            addrs,
+        },
     };
     println!("{link}");
 
@@ -173,29 +171,38 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         let _ = stop.send(true);
     });
     let cache = Arc::new(LiveCache::default());
-    let server = Server::new(track, cache.clone(), max_viewers);
-    tokio::join!(
-        generate(&key, &track, signal, &cache, stopped, |frame| log
-            .write(frame)),
-        server.run(&endpoint, DRAIN),
+    let config = Config::new(track, None, link.slots(upload_kbit));
+    let (serving, ()) = tokio::join!(
+        node::run(&endpoint, config, cache.clone(), |observed| log
+            .borrow_mut()
+            .write(&observed)),
+        generate(&key, &track, signal, &cache, stopped, |frame| {
+            log.borrow_mut().write(&Observed::Frame(frame));
+        }),
     );
     endpoint.close().await;
-    Ok(())
+    serving
 }
 
-async fn run_watch(args: Watch) -> anyhow::Result<()> {
-    let Watch { link, node } = args;
-    let mut log = FrameLog::create(node.log.as_deref())?;
+/// Takes part until the broadcast ends or the user interrupts. Returns the number of verified frames.
+async fn follow(link: Link, upload_kbit: u32, node: Node) -> anyhow::Result<u64> {
+    let mut log = Log::create(node.log.as_deref())?;
     let endpoint = bind(node.net()).await?;
-    let mut frames = 0u64;
+    let slots = link.slots(upload_kbit);
+    let track = Track {
+        channel: link.channel,
+        broadcast: link.broadcast,
+        track: MEDIA_TRACK,
+    };
+    let config = Config::new(track, Some(link.root), slots);
+    let mut frames = 0;
     let result = tokio::select! {
-        result = watch::watch(&endpoint, &link, |frame| {
-            frames += 1;
-            log.write(frame);
+        result = node::run(&endpoint, config, Arc::default(), |observed| {
+            frames += u64::from(matches!(observed, Observed::Frame(_)));
+            log.write(&observed);
         }) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
     endpoint.close().await;
-    println!("{frames} verified frames");
-    result
+    result.map(|()| frames)
 }

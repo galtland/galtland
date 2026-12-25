@@ -14,7 +14,7 @@ pub struct ChannelId(pub [u8; 32]);
 pub struct BroadcastId(pub u64);
 
 /// A node's endpoint public key, as authenticated by the transport.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerId(pub [u8; 32]);
 
 /// What a viewer subscribes to. Every signature covers all of it.
