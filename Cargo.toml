@@ -1,17 +1,38 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 [workspace]
-resolver = "2"
-members = [
-    "galtcli",
-    "galtdesktop",
-    "galtbrowser",
-    "galtcore",
-    "appcommon",
-    "nativecommon"
-]
+resolver = "3"
+members = ["galtcore"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+galtcore = { path = "galtcore" }
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+uninlined_format_args = "warn"
+wildcard_imports = "warn"
 
 [profile.release]
-# Tell `rustc` to optimize for small code size.
-opt-level = "s"
+debug = "line-tables-only"
 
+# Signature checks are unusably slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2
