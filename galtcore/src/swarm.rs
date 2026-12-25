@@ -26,7 +26,7 @@ pub type Millis = u64;
 pub const HEARTBEAT: Millis = 200;
 
 /// A parent that sent nothing at all for this long has vanished.
-const SILENT: Millis = 600;
+pub const SILENT: Millis = 600;
 /// A parent that brought no new frame for this long is of no use, whatever else it sends. Longer than it takes the
 /// child of a vanished node to recover, so that its own children stay with it.
 const STARVED: Millis = 1_200;
@@ -181,6 +181,8 @@ struct Child {
     slots: u8,
     reach: Reach,
     role: Role,
+    /// Whether nothing at all came from it lately.
+    is_silent: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -451,6 +453,16 @@ impl Swarm {
             return self.actions.push(Action::Notify(id, notice));
         }
         self.hear(peer, ask, now);
+        if ask.want != Want::Standby {
+            // What this node can see for itself takes no second accuser, and no wait until the transport gives up.
+            let is_gone = |child: &Child| {
+                child.is_silent
+                    && child.role != Role::Standby
+                    && ask.accused.contains(&child.candidate.peer)
+            };
+            let gone = self.children.extract_if(.., |_, child| is_gone(child));
+            self.actions.extend(gone.map(|(id, _)| Action::Drop(id)));
+        }
         let newcomer = Candidate {
             peer,
             relay: ask.relay,
@@ -501,6 +513,7 @@ impl Swarm {
             slots: ask.slots,
             reach: ask.reach,
             role,
+            is_silent: false,
         };
         match ask.want {
             Want::Slot => {
@@ -573,6 +586,13 @@ impl Swarm {
         child.candidate.addrs = addr.into_iter().collect();
         let candidate = child.candidate.clone();
         self.note_open(&candidate, ask);
+    }
+
+    /// Whether nothing at all came from the child for [`SILENT`], not even a sign that it got what was sent to it.
+    pub fn child_silent(&mut self, id: ChildId, is_silent: bool) {
+        if let Some(child) = self.children.get_mut(&id) {
+            child.is_silent = is_silent;
+        }
     }
 
     fn note_open(&mut self, candidate: &Candidate, ask: &Ask) {

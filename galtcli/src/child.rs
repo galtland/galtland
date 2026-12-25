@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -79,11 +80,17 @@ pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: OwnedSe
     };
     let peer = peer_id(&conn);
     let (commands, receiver) = mpsc::unbounded_channel();
-    let connected = Event::ChildConnected { id, peer, commands };
+    let heard_us = Arc::new(AtomicU64::new(now_us()));
+    let connected = Event::ChildConnected {
+        id,
+        peer,
+        commands,
+        heard_us: heard_us.clone(),
+    };
     if shared.events.send(connected).await.is_err() {
         return;
     }
-    let result = talk(&conn, id, receiver, &shared, setup).await;
+    let result = talk(&conn, id, receiver, &heard_us, &shared, setup).await;
     match &result {
         Err(SessionError::Violation(violation)) => {
             conn.close(CLOSE_VIOLATION, violation.to_string().as_bytes());
@@ -103,6 +110,7 @@ async fn talk(
     conn: &Connection,
     id: ChildId,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    heard_us: &AtomicU64,
     shared: &Shared,
     setup: OwnedSemaphorePermit,
 ) -> Result<(), SessionError> {
@@ -125,6 +133,7 @@ async fn talk(
     let (end, end_before) = watch::channel(u64::MAX);
     let mut serving = pin!(None);
     let mut is_dismissed = false;
+    let mut received = 0;
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -157,6 +166,12 @@ async fn talk(
             },
             error = &mut requests => return Err(error),
             _ = heartbeat.tick(), if setup.is_none() => {
+                // It confirms every heartbeat, if nothing else.
+                let datagrams = conn.stats().udp_rx.datagrams;
+                if datagrams != received {
+                    received = datagrams;
+                    heard_us.store(now_us(), Ordering::Relaxed);
+                }
                 let alive = Notice {
                     kind: NoticeKind::Alive,
                     path: path.borrow_and_update().clone(),

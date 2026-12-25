@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use galtcore::frame::{Frame, Position};
@@ -12,7 +13,7 @@ use galtcore::id::{PeerId, Track};
 use galtcore::link::Candidate;
 use galtcore::media::Media;
 use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation, WRONG_CLOCK_US};
-use galtcore::swarm::{Action, ChildId, Millis, ParentId, Swarm};
+use galtcore::swarm::{Action, ChildId, Millis, ParentId, SILENT, Swarm};
 use galtcore::wire::{Notice, NoticeKind, Request};
 use iroh::endpoint::Incoming;
 use iroh::{Endpoint, Watcher};
@@ -58,6 +59,8 @@ pub enum Event {
         id: ChildId,
         peer: PeerId,
         commands: mpsc::UnboundedSender<Command>,
+        /// By [`now_us`], when anything last came from it.
+        heard_us: Arc<AtomicU64>,
     },
     Request {
         id: ChildId,
@@ -234,6 +237,7 @@ struct Node {
 struct Child {
     peer: PeerId,
     commands: mpsc::UnboundedSender<Command>,
+    heard_us: Arc<AtomicU64>,
     resume: Option<(u64, u32)>,
     is_served: bool,
 }
@@ -424,19 +428,29 @@ impl Node {
                 }
                 self.swarm.parent_left(id, now);
             }
-            Event::ChildConnected { id, peer, commands } => {
+            Event::ChildConnected {
+                id,
+                peer,
+                commands,
+                heard_us,
+            } => {
                 if self.swarm.is_barred(&peer) {
                     let _ = commands.send(Command::Bar);
                 }
                 let child = Child {
                     peer,
                     commands,
+                    heard_us,
                     resume: None,
                     is_served: false,
                 };
                 self.children.insert(id, child);
             }
             Event::Request { id, request, addr } => {
+                for (id, child) in &self.children {
+                    let silent_us = now_us().saturating_sub(child.heard_us.load(Ordering::Relaxed));
+                    self.swarm.child_silent(*id, silent_us > SILENT * 1000);
+                }
                 let child = self.children.get_mut(&id)?;
                 let Request { track, ask, resume } = request;
                 if child.is_served {

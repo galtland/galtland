@@ -316,7 +316,11 @@ impl Gate {
         };
         if source.is_some() {
             let _ = self.inputs.send(Input::Gone).await;
-            info!("the source stopped. The link stays valid: viewers go on when it starts again");
+            if ended.is_ok() {
+                info!(
+                    "the source stopped. The link stays valid: viewers go on when it starts again"
+                );
+            }
         }
         ended
     }

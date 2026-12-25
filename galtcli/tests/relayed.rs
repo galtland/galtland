@@ -174,6 +174,34 @@ async fn a_viewer_takes_no_media_through_a_relay() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Otherwise the next attempts to find a direct path to the same node would fail.
+#[tokio::test]
+async fn a_refused_viewer_stays_until_there_is_a_path() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let (parent, viewer) = (relay_only(&url).await?, node(&url).await?);
+    let refuses = async {
+        let conn = parent.accept().await.context("closed")?.await?;
+        let (mut answers, mut requests) = conn.accept_bi().await?;
+        read_control(&mut requests).await?;
+        let refused = Notice {
+            kind: NoticeKind::Refused,
+            path: vec![PeerId(*parent.id().as_bytes())],
+            candidates: Vec::new(),
+            complete_us: 0,
+            clock_us: now_us(),
+        };
+        write_control(&mut answers, &refused.encode()).await?;
+        let stays = timeout(Duration::from_secs(1), conn.closed()).await;
+        assert!(stays.is_err(), "it left at once: {stays:?}");
+        timeout(Duration::from_secs(5), conn.closed()).await?;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = node::run(&viewer, config(&url, Some(&parent)), Arc::default(), |_| {}) => ended,
+        refused = refuses => refused,
+    }
+}
+
 /// The relay brings two nodes together, and one that cannot do without it is told.
 #[tokio::test]
 async fn the_stream_needs_a_direct_path_that_a_relay_helps_to_find() -> anyhow::Result<()> {

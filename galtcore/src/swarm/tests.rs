@@ -879,6 +879,30 @@ fn accusers_need_a_second_one_and_a_clean_record() {
     assert!(takes_slot(5, &[4], 10_000));
 }
 
+/// The publisher sees for itself that a child is gone, so one orphan is enough, even one that cannot upload.
+#[test]
+fn a_silent_child_loses_its_slot_to_its_orphan() {
+    for is_silent in [false, true] {
+        let mut root = Swarm::new(peer(ROOT), None, 1, 0);
+        root.request(ChildId(1), peer(1), Some(addr()), &ask(Want::Stream), 0);
+        root.child_silent(ChildId(1), is_silent);
+        root.poll(0);
+        let mut takes_slot = |id, accused| {
+            let ask = Ask {
+                accused,
+                slots: 0,
+                ..ask(Want::Stream)
+            };
+            root.request(ChildId(id), peer(2), Some(addr()), &ask, 10);
+            let served =
+                |action: &Action| matches!(action, Action::Serve { child, .. } if child.0 == id);
+            root.poll(10).iter().any(served)
+        };
+        assert!(!takes_slot(2, vec![]), "nobody accuses it");
+        assert_eq!(takes_slot(3, vec![peer(1)]), is_silent);
+    }
+}
+
 /// The publisher replaces a child only if that child led nowhere. One that was merely full keeps its place.
 #[test]
 fn being_full_is_no_reason_for_an_accusation() {
