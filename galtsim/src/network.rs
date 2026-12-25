@@ -99,6 +99,13 @@ fn set_everywhere(setting: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Loses every packet from and to the node from now on, without telling anyone.
+pub async fn silence(node: &Device) -> anyhow::Result<()> {
+    let iface = node.iface(IFACE).context("the node has no interface")?;
+    let nothing = LinkCondition::new().random_loss(100.0);
+    iface.set_condition(nothing, LinkDirection::Both).await
+}
+
 /// Bytes the node's network interface has sent.
 pub fn sent_bytes(node: &Device) -> anyhow::Result<u64> {
     node.run_sync(|| {

@@ -2,7 +2,7 @@
 
 //! Turns the nodes' frame logs into numbers. Only the publisher's own log says which frames existed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use anyhow::Context;
@@ -11,6 +11,17 @@ use serde::Serialize;
 /// A frame later than this no longer counts as received.
 pub const DEADLINE_US: u64 = 5_000_000;
 
+/// What a node logged.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NodeLog {
+    pub peer: String,
+    pub frames: Vec<Entry>,
+    /// When the node took which parent.
+    pub parents: Vec<(u64, String)>,
+    /// Which peers the node barred, and why.
+    pub barred: Vec<(String, String)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub logged_us: u64,
@@ -18,27 +29,73 @@ pub struct Entry {
     pub group: u64,
     pub frame: u32,
     pub payload: u64,
+    /// Of the payload the node used.
+    pub hash: u64,
 }
 
-/// Parses a frame log. A last line cut short by killing the node is ignored.
-pub fn parse_log(text: &str) -> anyhow::Result<Vec<Entry>> {
-    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
-    complete
-        .lines()
-        .map(|line| parse_line(line).with_context(|| format!("bad log line {line:?}")))
-        .collect()
+impl NodeLog {
+    /// A last line cut short by killing the node is ignored.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut log = Self::default();
+        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+        for line in complete.lines() {
+            log.add(line)
+                .with_context(|| format!("bad log line {line:?}"))?;
+        }
+        Ok(log)
+    }
+
+    fn add(&mut self, line: &str) -> Option<()> {
+        let fields: Vec<&str> = line.split(',').collect();
+        match fields[..] {
+            ["node", _, peer] => self.peer = peer.to_owned(),
+            ["parent", at, peer] => self.parents.push((at.parse().ok()?, peer.to_owned())),
+            ["barred", _, peer, why] => self.barred.push((peer.to_owned(), why.to_owned())),
+            ["frame", logged, published, group, frame, payload, hash] => self.frames.push(Entry {
+                logged_us: logged.parse().ok()?,
+                published_us: published.parse().ok()?,
+                group: group.parse().ok()?,
+                frame: frame.parse().ok()?,
+                payload: payload.parse().ok()?,
+                hash: u64::from_str_radix(hash, 16).ok()?,
+            }),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub fn parent_at(&self, time_us: u64) -> Option<&str> {
+        let earlier = self.parents.iter().rfind(|(at, _)| *at <= time_us);
+        earlier.map(|(_, parent)| parent.as_str())
+    }
+
+    /// The longest time within `span` without a new frame.
+    pub fn longest_gap_us(&self, span: &Range<u64>) -> u64 {
+        let arrivals = self.frames.iter().map(|entry| entry.logged_us);
+        let mut last = span.start;
+        let mut longest = 0;
+        for arrival in arrivals.filter(|at| span.contains(at)).chain([span.end]) {
+            longest = longest.max(arrival - last);
+            last = arrival;
+        }
+        longest
+    }
 }
 
-fn parse_line(line: &str) -> Option<Entry> {
-    let mut fields = line.split(',');
-    let entry = Entry {
-        logged_us: fields.next()?.parse().ok()?,
-        published_us: fields.next()?.parse().ok()?,
-        group: fields.next()?.parse().ok()?,
-        frame: fields.next()?.parse().ok()?,
-        payload: fields.next()?.parse().ok()?,
-    };
-    fields.next().is_none().then_some(entry)
+/// The longest run of frames within `span` that never arrived, as time on the publisher's clock.
+pub fn longest_hole_us(published: &[Entry], received: &[Entry], span: &Range<u64>) -> u64 {
+    let received: BTreeSet<(u64, u32)> = received.iter().map(|e| (e.group, e.frame)).collect();
+    let mut last = None;
+    let mut longest = 0;
+    for entry in published.iter().filter(|e| span.contains(&e.published_us)) {
+        if received.contains(&(entry.group, entry.frame)) {
+            last = None;
+        } else {
+            let since = *last.get_or_insert(entry.published_us);
+            longest = longest.max(entry.published_us - since + 1);
+        }
+    }
+    longest
 }
 
 /// What one viewer got of the frames published in the measured window.
@@ -126,6 +183,7 @@ mod tests {
             group: 1,
             frame,
             payload: 10,
+            hash: 0xab,
         }
     }
 
@@ -166,8 +224,32 @@ mod tests {
 
     #[test]
     fn a_line_cut_short_is_ignored_but_garbage_is_not() -> anyhow::Result<()> {
-        assert_eq!(parse_log("5,4,1,2,10\n6,5,1")?, [entry(5, 4, 2)]);
-        assert!(parse_log("5,4,1\n").is_err());
+        let text =
+            "node,1,me\nparent,2,a\nframe,5,4,1,2,10,ab\nparent,7,b\nbarred,8,a,why\nframe,6,5,1";
+        let log = NodeLog::parse(text)?;
+        assert_eq!(
+            (log.peer.as_str(), &log.frames[..]),
+            ("me", &[entry(5, 4, 2)][..])
+        );
+        assert_eq!(log.barred, [("a".to_owned(), "why".to_owned())]);
+        let parents = [1, 2, 6, 7].map(|at| log.parent_at(at));
+        assert_eq!(parents, [None, Some("a"), Some("a"), Some("b")]);
+        assert!(NodeLog::parse("frame,5,4,1\n").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn gaps_and_holes_reach_the_end_of_the_span() {
+        let published: Vec<Entry> = (0..10).map(|i| entry(0, u64::from(i) * 10, i)).collect();
+        let received = [0, 1, 2, 6].map(|i| entry(u64::from(i) * 10 + 5, 0, i));
+        let log = NodeLog {
+            frames: received.to_vec(),
+            ..NodeLog::default()
+        };
+        assert_eq!(log.longest_gap_us(&(0..70)), 40);
+        assert_eq!(log.longest_gap_us(&(0..200)), 135);
+        assert_eq!(longest_hole_us(&published, &received, &(0..70)), 21);
+        assert_eq!(longest_hole_us(&published, &received, &(0..200)), 21);
+        assert_eq!(longest_hole_us(&published, &[], &(0..100)), 91);
     }
 }

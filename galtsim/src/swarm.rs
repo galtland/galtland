@@ -1,48 +1,64 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fs;
-use std::ops::Range;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
+use galtcore::random::Random;
 use patchbay::Device;
-use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use crate::host::{HostProbe, HostReport};
-use crate::measure::{DEADLINE_US, Delays, Delivery, Entry, delivery, parse_log, quantile};
-use crate::network::{Link, Network, sent_bytes};
+use crate::host::HostProbe;
+use crate::measure::{DEADLINE_US, NodeLog};
+use crate::network::{Link, Network, sent_bytes, silence};
+use crate::report::{Observations, Silenced, judge};
 use crate::{Verdict, now_us};
 
+pub const FRAMES_PER_SECOND: u32 = 30;
 const BITRATE: u32 = 4_000_000;
-const FRAMES_PER_SECOND: u32 = 30;
 const PUBLISHER: Link = Link {
     up_kbit: 12_000,
     down_kbit: 20_000,
     delay_ms: 10,
     loss_pct: 0.0,
 };
-const MEASURE: Duration = Duration::from_secs(60);
-const MAX_DELAY_P95_US: u64 = 2_000_000;
+const VIEWER_UP_KBIT: u32 = 10_000;
+/// Enough to acknowledge what a leech receives, and nothing else.
+const LEECH_UP_KBIT: u32 = 1_000;
+const JOIN_WITHIN: Duration = Duration::from_secs(10);
+const BEHAVIOURS: [&str; 5] = ["alter", "reorder", "replay", "forge", "stall"];
 
 pub struct Scenario {
-    viewers: usize,
+    pub viewers: usize,
     /// Viewers start at random times within this span.
     join_within: Duration,
-    /// Whether every viewer must get every frame, or must not.
-    full_stream: bool,
+    measure_s: u64,
+    /// Upload the publisher says it has. Its link is the same in every scenario.
+    publisher_claims_kbit: u32,
+    /// Whether viewers pass the stream on.
+    viewers_serve: bool,
+    /// Viewers without upload to give. They join before all others.
+    leeches: usize,
+    /// Whether some peers turn hostile, one for each behaviour.
+    hostile: bool,
+    /// In which second of the measured window how many nodes with children go silent.
+    silence: &'static [(u64, usize)],
+    /// Whether the full-stream check must fail instead.
+    pub is_control: bool,
 }
 
 impl Scenario {
     pub fn control() -> Self {
         Self {
-            viewers: 50,
-            join_within: Duration::from_secs(10),
-            full_stream: false,
+            publisher_claims_kbit: 1_000_000,
+            viewers_serve: false,
+            is_control: true,
+            ..Self::base()
         }
     }
 
@@ -50,64 +66,72 @@ impl Scenario {
         Self {
             viewers: 2,
             join_within: Duration::from_secs(1),
-            full_stream: true,
+            viewers_serve: false,
+            ..Self::base()
+        }
+    }
+
+    pub fn tree() -> Self {
+        Self {
+            viewers: 6,
+            join_within: Duration::from_secs(3),
+            measure_s: 20,
+            ..Self::base()
+        }
+    }
+
+    pub fn base() -> Self {
+        Self {
+            viewers: 50,
+            join_within: JOIN_WITHIN,
+            measure_s: 60,
+            publisher_claims_kbit: PUBLISHER.up_kbit,
+            viewers_serve: true,
+            leeches: 0,
+            hostile: false,
+            silence: &[],
+            is_control: false,
+        }
+    }
+
+    pub fn vanish() -> Self {
+        Self {
+            silence: &[(10, 1), (35, 5)],
+            ..Self::base()
+        }
+    }
+
+    pub fn leeches() -> Self {
+        Self {
+            leeches: 10,
+            ..Self::base()
+        }
+    }
+
+    /// Whether delay is judged. The owner's limit is for swarms where everyone does their part.
+    pub fn judges_delay(&self) -> bool {
+        !self.is_control && self.leeches == 0 && !self.hostile && self.silence.is_empty()
+    }
+
+    pub fn hostile() -> Self {
+        Self {
+            hostile: true,
+            ..Self::base()
         }
     }
 }
 
-#[derive(Debug, Serialize)]
-struct Report {
-    host: HostReport,
-    publisher: PublisherReport,
-    viewers_with_full_stream: usize,
-    /// All viewers and frames together.
-    delay: Delays,
-    checks: Checks,
-    viewers: Vec<ViewerReport>,
-}
-
-/// What each number was judged to be. Which of them must hold depends on the scenario.
-#[derive(Debug, Serialize)]
-struct Checks {
-    full_stream: bool,
-    delay: bool,
-    /// The publisher never sent faster than its link allows.
-    upload_limited: bool,
-    /// The publisher used nearly all of its link.
-    upload_saturated: bool,
-    /// The host and the publisher process kept to their schedules.
-    simulator_kept_up: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct PublisherReport {
-    link: Link,
-    payload_kbit_per_s: f64,
-    /// From interface counters.
-    upload_kbit_per_s: f64,
-    upload_peak_kbit_per_s: f64,
-    upload_over_payload: f64,
-    /// How far frames were behind the publisher's own frame rate.
-    schedule_lag_p99_us: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct ViewerReport {
-    name: String,
-    link: Link,
-    /// From starting the program to its first verified frame.
-    startup_us: Option<u64>,
-    #[serde(flatten)]
-    delivery: Delivery,
-    delay: Delays,
-}
-
-struct Node {
-    name: String,
-    link: Link,
+pub struct Node {
+    pub name: String,
+    pub link: Link,
+    /// Whether it is able to turn hostile, and what it did if so.
+    can_turn: bool,
+    pub hostile: Option<&'static str>,
+    pub started_us: u64,
+    /// Bytes its interface sent within the measured window.
+    pub sent_bytes: u64,
     device: Device,
     log: PathBuf,
-    started_us: u64,
     // Kills the program when dropped.
     process: Option<Child>,
 }
@@ -119,15 +143,18 @@ impl Node {
         Ok(Self {
             name,
             link,
+            can_turn: false,
+            hostile: None,
+            started_us: 0,
+            sent_bytes: 0,
             device,
             log,
-            started_us: 0,
             process: None,
         })
     }
 
-    fn start(&mut self, galt: &Path, args: &[&str]) -> anyhow::Result<&mut Child> {
-        let mut command = Command::new(galt);
+    fn start(&mut self, program: &Path, args: &[&str]) -> anyhow::Result<&mut Child> {
+        let mut command = Command::new(program);
         command
             .args(args)
             .arg("--no-offload")
@@ -143,14 +170,41 @@ impl Node {
         Ok(self.process.insert(process))
     }
 
-    fn has_frames(&self) -> bool {
-        fs::metadata(&self.log).is_ok_and(|log| log.len() > 0)
+    pub fn log(&self) -> anyhow::Result<NodeLog> {
+        let text = fs::read_to_string(&self.log);
+        NodeLog::parse(&text.with_context(|| format!("no log from {}", self.name))?)
     }
 
-    fn entries(&self) -> anyhow::Result<Vec<Entry>> {
-        parse_log(
-            &fs::read_to_string(&self.log).with_context(|| format!("no log from {}", self.name))?,
-        )
+    fn has_frames(&self) -> bool {
+        // The first frame comes after a few short lines.
+        let head = fs::File::open(&self.log).map(|log| log.take(4096));
+        let head = head.and_then(|mut head| {
+            let mut bytes = Vec::new();
+            head.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        head.is_ok_and(|head| String::from_utf8_lossy(&head).contains("\nframe,"))
+    }
+
+    /// The file that makes the node hostile.
+    fn turn(&self) -> PathBuf {
+        self.log.with_extension("turn")
+    }
+
+    /// Where a hostile node writes how its children took it.
+    fn attack_log(&self) -> PathBuf {
+        self.log.with_extension("attacks")
+    }
+
+    /// The children a hostile node attacked, and what each did.
+    pub fn attacks(&self) -> anyhow::Result<Vec<(String, String)>> {
+        if self.hostile.is_none() {
+            return Ok(Vec::new());
+        }
+        let text = fs::read_to_string(self.attack_log())?;
+        let attacks = text.lines().filter_map(|line| line.split_once(','));
+        Ok(attacks
+            .map(|(child, how)| (child.to_owned(), how.to_owned()))
+            .collect())
     }
 }
 
@@ -162,54 +216,92 @@ pub async fn run(
 ) -> anyhow::Result<(Verdict, serde_json::Value)> {
     /// A viewer without a frame this long after the last one started has failed to join.
     const JOIN_GRACE: Duration = Duration::from_secs(10);
+    /// Second of the measured window in which peers turn hostile. Until then the swarm comes to depend on them.
+    const TURN_AT: u64 = 5;
+    /// More than turn, because it takes children to attack. All are honest until then.
+    const CAN_TURN: usize = 4 * BEHAVIOURS.len();
 
     let mut random = Random(seed);
     let network = Network::new().await?;
     let mut publisher = Node::new(&network, "publisher".into(), PUBLISHER, dir).await?;
     let mut viewers = Vec::new();
-    for (index, link) in viewer_links(scenario.viewers, &mut random)
-        .into_iter()
-        .enumerate()
-    {
+    let links = viewer_links(scenario, &mut random);
+    for (index, link) in links.into_iter().enumerate() {
         viewers.push(Node::new(&network, format!("viewer{index:02}"), link, dir).await?);
     }
-    let mut joins: Vec<Duration> = viewers
-        .iter()
-        .map(|_| scenario.join_within.mul_f64(random.fraction()))
-        .collect();
+    let mut order: Vec<usize> = (0..scenario.viewers).collect();
+    random.shuffle(&mut order);
+    for index in order.into_iter().take(CAN_TURN) {
+        viewers[index].can_turn = scenario.hostile;
+    }
+    let within_us = scenario.join_within.as_micros() as u64;
+    let joins = viewers.iter().map(|_| random.below(within_us));
+    let mut joins: Vec<Duration> = joins.map(Duration::from_micros).collect();
     joins.sort_unstable();
 
     let host = HostProbe::start();
-    let max_viewers = scenario.viewers.to_string();
-    let (bitrate, rate) = (BITRATE.to_string(), FRAMES_PER_SECOND.to_string());
+    let bitrate = BITRATE.to_string();
+    let (rate, claim) = (
+        FRAMES_PER_SECOND.to_string(),
+        scenario.publisher_claims_kbit.to_string(),
+    );
     let args = [
         "publish",
         "--bitrate",
         &bitrate,
         "--frames-per-second",
         &rate,
-        "--max-viewers",
-        &max_viewers,
+        "--upload-kbit",
+        &claim,
     ];
     let link = first_line(publisher.start(galt, &args)?).await?;
     let start = Instant::now();
+    let hostile_program = std::env::current_exe()?.with_file_name("galtsim-hostile");
     for (viewer, join) in viewers.iter_mut().zip(joins) {
         sleep_until(start + join).await;
-        viewer.start(galt, &["watch", &link])?;
+        let serves = scenario.viewers_serve && viewer.link.up_kbit != LEECH_UP_KBIT;
+        let claim = if serves { VIEWER_UP_KBIT } else { 0 }.to_string();
+        let mut args = vec![link.as_str(), "--upload-kbit", &claim];
+        if viewer.can_turn {
+            let (turn, attacks) = (viewer.turn(), viewer.attack_log());
+            let turn = turn.to_str().context("paths are plain text")?;
+            let attacks = attacks.to_str().context("paths are plain text")?;
+            args.extend(["--turn", turn, "--attacks", attacks]);
+            viewer.start(&hostile_program, &args)?;
+        } else {
+            args.insert(0, "watch");
+            viewer.start(galt, &args)?;
+        }
     }
     let _ = timeout(JOIN_GRACE, async {
         while !viewers.iter().all(Node::has_frames) {
-            sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(50)).await;
         }
     })
     .await;
 
-    // Everyone who joined holds a frame of the current group or an older one, so owes every frame from now on.
-    let mut samples = vec![(now_us(), sent_bytes(&publisher.device)?)];
+    // Everyone who joined owes every frame from now on.
+    let mut upload = vec![(now_us(), sent_bytes(&publisher.device)?)];
+    for viewer in &mut viewers {
+        viewer.sent_bytes = sent_bytes(&viewer.device)?;
+    }
     let measuring = Instant::now();
-    for second in 1..=MEASURE.as_secs() {
+    let mut silenced: Vec<Silenced> = Vec::new();
+    let mut plans = scenario.silence.iter();
+    let mut plan = plans.next();
+    for second in 1..=scenario.measure_s {
         sleep_until(measuring + Duration::from_secs(second)).await;
-        samples.push((now_us(), sent_bytes(&publisher.device)?));
+        upload.push((now_us(), sent_bytes(&publisher.device)?));
+        if let Some((_, count)) = plan.filter(|(at, _)| *at <= second) {
+            silenced.push(silence_parents(&viewers, &silenced, *count, &mut random).await?);
+            plan = plans.next();
+        }
+        if scenario.hostile && second == TURN_AT {
+            turn_parents(&mut viewers, &mut random)?;
+        }
+    }
+    for viewer in &mut viewers {
+        viewer.sent_bytes = sent_bytes(&viewer.device)? - viewer.sent_bytes;
     }
     sleep(Duration::from_micros(DEADLINE_US)).await;
     for node in viewers.iter_mut().chain([&mut publisher]) {
@@ -220,41 +312,121 @@ pub async fn run(
                 .with_context(|| format!("{} had already stopped", node.name))?;
         }
     }
-
-    let report = report(host.finish()?, &publisher, &viewers, &samples)?;
-    let Checks {
-        full_stream,
-        delay,
-        upload_limited,
-        upload_saturated,
-        simulator_kept_up,
-    } = report.checks;
-    let verdict = if !upload_limited || !simulator_kept_up {
-        Verdict::Invalid
-    } else if scenario.full_stream && full_stream && delay
-        || !scenario.full_stream && !full_stream && upload_saturated
-    {
-        Verdict::Pass
-    } else {
-        Verdict::Fail
-    };
-    Ok((verdict, serde_json::to_value(report)?))
+    judge(
+        scenario,
+        &Observations {
+            host: host.finish()?,
+            publisher,
+            viewers,
+            upload,
+            silenced,
+        },
+    )
 }
 
-/// Link properties of ordinary viewers: the same capacity, a random delay, and loss on every fourth in random order.
-fn viewer_links(count: usize, random: &mut Random) -> Vec<Link> {
-    let mut links: Vec<Link> = (0..count)
-        .map(|index| Link {
-            up_kbit: 10_000,
-            down_kbit: 20_000,
-            delay_ms: 10 + (random.fraction() * 41.0) as u32,
-            loss_pct: if index % 4 == 0 { 0.5 } else { 0.0 },
+/// Who takes the stream from whom right now, by index.
+struct Tree {
+    parents: Vec<Option<usize>>,
+}
+
+impl Tree {
+    fn read(viewers: &[Node]) -> anyhow::Result<Self> {
+        let logs = viewers.iter().map(Node::log);
+        let logs = logs.collect::<anyhow::Result<Vec<_>>>()?;
+        let index = |peer: &str| logs.iter().position(|log| log.peer == peer);
+        let parents = logs.iter().map(|log| index(log.parent_at(u64::MAX)?));
+        Ok(Self {
+            parents: parents.collect(),
         })
-        .collect();
-    for index in (1..links.len()).rev() {
-        links.swap(index, (random.fraction() * (index + 1) as f64) as usize);
     }
-    links
+
+    fn children(&self, parent: usize) -> impl Iterator<Item = usize> {
+        let nodes = self.parents.iter().enumerate();
+        nodes
+            .filter(move |(_, above)| **above == Some(parent))
+            .map(|(index, _)| index)
+    }
+}
+
+/// Turns nodes with children hostile, one for each behaviour.
+fn turn_parents(viewers: &mut [Node], random: &mut Random) -> anyhow::Result<()> {
+    let tree = Tree::read(viewers)?;
+    let able = viewers.iter_mut().enumerate();
+    let able = able.filter(|(index, node)| node.can_turn && tree.children(*index).next().is_some());
+    let mut able: Vec<&mut Node> = able.map(|(_, node)| node).collect();
+    anyhow::ensure!(
+        able.len() >= BEHAVIOURS.len(),
+        "too few of the nodes that can turn have children"
+    );
+    random.shuffle(&mut able);
+    for (node, behaviour) in able.iter_mut().zip(BEHAVIOURS) {
+        // All at once, or a node might read half a name.
+        let draft = node.log.with_extension("draft");
+        fs::write(&draft, behaviour)?;
+        fs::rename(&draft, node.turn())?;
+        node.hostile = Some(behaviour);
+    }
+    Ok(())
+}
+
+/// Cuts off `count` random viewers that serve at least two others, and notes who hangs below them.
+async fn silence_parents(
+    viewers: &[Node],
+    earlier: &[Silenced],
+    count: usize,
+    random: &mut Random,
+) -> anyhow::Result<Silenced> {
+    let tree = Tree::read(viewers)?;
+    let gone = |index: &usize| earlier.iter().any(|event| event.nodes.contains(index));
+    let children = |parent| tree.children(parent).filter(|index| !gone(index));
+    let mut parents: Vec<usize> = (0..viewers.len())
+        .filter(|index| !gone(index) && children(*index).count() >= 2)
+        .collect();
+    random.shuffle(&mut parents);
+    parents.truncate(count);
+    anyhow::ensure!(
+        parents.len() == count,
+        "fewer than {count} viewers have two children"
+    );
+
+    let mut below = Vec::new();
+    let mut queue = parents.clone();
+    while let Some(parent) = queue.pop() {
+        for child in children(parent) {
+            if !below.contains(&child) {
+                below.push(child);
+                queue.push(child);
+            }
+        }
+    }
+    below.retain(|index| !parents.contains(index));
+    let at_us = now_us();
+    for index in &parents {
+        silence(&viewers[*index].device).await?;
+    }
+    Ok(Silenced {
+        at_us,
+        nodes: parents,
+        below,
+    })
+}
+
+/// Leeches come first. Everyone has a random delay, and every fourth, in random order, loses packets.
+fn viewer_links(scenario: &Scenario, random: &mut Random) -> Vec<Link> {
+    let count = scenario.viewers;
+    let mut loses: Vec<bool> = (0..count).map(|index| index % 4 == 0).collect();
+    random.shuffle(&mut loses);
+    let link = |(index, loses)| Link {
+        up_kbit: if index < scenario.leeches {
+            LEECH_UP_KBIT
+        } else {
+            VIEWER_UP_KBIT
+        },
+        down_kbit: 20_000,
+        delay_ms: 10 + random.below(41) as u32,
+        loss_pct: if loses { 0.5 } else { 0.0 },
+    };
+    loses.into_iter().enumerate().map(link).collect()
 }
 
 async fn first_line(process: &mut Child) -> anyhow::Result<String> {
@@ -263,115 +435,4 @@ async fn first_line(process: &mut Child) -> anyhow::Result<String> {
     timeout(Duration::from_secs(10), lines.next_line())
         .await??
         .context("the publisher printed no link")
-}
-
-fn report(
-    host: HostReport,
-    publisher: &Node,
-    viewers: &[Node],
-    samples: &[(u64, u64)],
-) -> anyhow::Result<Report> {
-    /// Allows for the shaper's burst and for sampling a second late.
-    const LIMIT_TOLERANCE: f64 = 1.05;
-    const SATURATED: f64 = 0.85;
-    const MAX_SCHEDULE_LAG_P99_US: u64 = 100_000;
-
-    let [(start_us, first_bytes), .., (end_us, last_bytes)] = *samples else {
-        anyhow::bail!("no samples")
-    };
-    let window_us = start_us..end_us;
-    let published = publisher.entries()?;
-    let viewers = viewers
-        .iter()
-        .map(|viewer| {
-            let received = viewer.entries()?;
-            let delivery = delivery(&published, &received, &window_us);
-            Ok(ViewerReport {
-                name: viewer.name.clone(),
-                link: viewer.link,
-                startup_us: received
-                    .first()
-                    .map(|first| first.logged_us - viewer.started_us),
-                delay: Delays::of(&delivery.delays_us),
-                delivery,
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    let kbit_per_s = |bytes: u64, us: u64| bytes as f64 * 8000.0 / us as f64;
-    let payload: u64 = published
-        .iter()
-        .filter(|entry| window_us.contains(&entry.published_us))
-        .map(|entry| entry.payload)
-        .sum();
-    let payload_kbit_per_s = kbit_per_s(payload, end_us - start_us);
-    let upload_kbit_per_s = kbit_per_s(last_bytes - first_bytes, end_us - start_us);
-    let upload_peak_kbit_per_s = samples
-        .windows(2)
-        .map(|pair| kbit_per_s(pair[1].1 - pair[0].1, pair[1].0 - pair[0].0))
-        .fold(0.0, f64::max);
-    let publisher = PublisherReport {
-        link: publisher.link,
-        payload_kbit_per_s,
-        upload_kbit_per_s,
-        upload_peak_kbit_per_s,
-        upload_over_payload: upload_kbit_per_s / payload_kbit_per_s,
-        schedule_lag_p99_us: schedule_lag_p99_us(&published, &window_us),
-    };
-
-    let delay = Delays::of(viewers.iter().flat_map(|viewer| &viewer.delivery.delays_us));
-    let viewers_with_full_stream = viewers
-        .iter()
-        .filter(|viewer| viewer.delivery.is_full())
-        .count();
-    let limit = f64::from(publisher.link.up_kbit);
-    let checks = Checks {
-        full_stream: viewers_with_full_stream == viewers.len(),
-        delay: delay.p95_us.is_some_and(|p95| p95 < MAX_DELAY_P95_US),
-        upload_limited: upload_peak_kbit_per_s <= limit * LIMIT_TOLERANCE,
-        upload_saturated: upload_kbit_per_s >= limit * SATURATED,
-        simulator_kept_up: host.kept_up()
-            && publisher.schedule_lag_p99_us <= MAX_SCHEDULE_LAG_P99_US,
-    };
-    Ok(Report {
-        host,
-        publisher,
-        viewers_with_full_stream,
-        delay,
-        checks,
-        viewers,
-    })
-}
-
-/// Compares publication times with a perfectly even frame rate anchored at the most punctual frame.
-fn schedule_lag_p99_us(published: &[Entry], window_us: &Range<u64>) -> u64 {
-    let offsets = published
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| window_us.contains(&entry.published_us));
-    let offsets = offsets.map(|(index, entry)| {
-        entry.published_us as i64 - (index as u64 * 1_000_000 / u64::from(FRAMES_PER_SECOND)) as i64
-    });
-    let mut offsets: Vec<i64> = offsets.collect();
-    offsets.sort_unstable();
-    let lags: Vec<u64> = offsets
-        .iter()
-        .map(|offset| offset.abs_diff(offsets[0]))
-        .collect();
-    quantile(&lags, 0.99).unwrap_or(u64::MAX)
-}
-
-/// SplitMix64: small, seedable and the same on every platform.
-struct Random(u64);
-
-impl Random {
-    /// Uniform in `0.0..1.0`.
-    fn fraction(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        mixed ^= mixed >> 31;
-        (mixed >> 11) as f64 / (1u64 << 53) as f64
-    }
 }

@@ -8,6 +8,7 @@ mod host;
 mod links;
 mod measure;
 mod network;
+mod report;
 mod swarm;
 
 use std::fs;
@@ -43,6 +44,16 @@ enum Name {
     Control,
     /// 2 viewers served by the publisher. Must get the full stream in time.
     Small,
+    /// 6 viewers that pass the stream on. Not an acceptance scenario, but quick.
+    Tree,
+    /// 50 viewers that pass the stream on.
+    Base,
+    /// One node with children goes silent, later five at once.
+    Vanish,
+    /// 10 of the 50 viewers have no upload to give and join first.
+    Leeches,
+    /// 5 of the 50 viewers alter, reorder, replay, forge and withhold.
+    Hostile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -93,6 +104,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::Links => links::run().await?,
         Name::Control => swarm::run(&Scenario::control(), seed, &galt, &dir).await?,
         Name::Small => swarm::run(&Scenario::small(), seed, &galt, &dir).await?,
+        Name::Tree => swarm::run(&Scenario::tree(), seed, &galt, &dir).await?,
+        Name::Base => swarm::run(&Scenario::base(), seed, &galt, &dir).await?,
+        Name::Vanish => swarm::run(&Scenario::vanish(), seed, &galt, &dir).await?,
+        Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
+        Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
     };
     let result = serde_json::json!({
         "scenario": name.get_name(),

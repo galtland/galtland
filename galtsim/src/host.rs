@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::measure::quantile;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HostReport {
     pub load_before: String,
     pub load_after: String,

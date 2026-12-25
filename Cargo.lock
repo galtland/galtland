@@ -870,6 +870,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "galtcli",
+ "galtcore",
+ "iroh",
  "patchbay",
  "serde",
  "serde_json",

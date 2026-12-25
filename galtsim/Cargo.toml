@@ -7,10 +7,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+default-run = "galtsim"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+galtcli = { path = "../galtcli" }
+galtcore.workspace = true
+iroh.workspace = true
 patchbay = { version = "0.8.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
