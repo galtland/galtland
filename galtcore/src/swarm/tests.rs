@@ -990,16 +990,20 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
         addrs: vec![addr()],
     };
     // How far ahead the standby says it is, whether it has the frames, and when the parent begins to send.
-    // The last one says for how long the standby only repeats what the parent sent before.
+    // Then for how long the standby only repeats what the parent sent before, and how late the parent is at first. It
+    // catches up by half a second per second.
     let cases = [
-        (900_000, true, 0, 0),
-        (1_100_000, true, 0, 0),
-        (1_100_000, true, 0, 2_000),
-        (1_100_000, false, 0, 0),
-        (0, true, 2_300, 0),
+        (900_000, true, 0, 0, 0),
+        (1_100_000, true, 0, 0, 0),
+        (1_100_000, true, 0, 2_000, 0),
+        (1_100_000, false, 0, 0, 0),
+        (0, true, 2_300, 0, 0),
+        // Only a node that shares nothing waits for that.
+        (0, true, 0, 0, 2_400),
     ];
-    for (ahead_us, is_true, begins, repeats) in cases {
-        let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 2, 0);
+    for (ahead_us, is_true, begins, repeats, late) in cases {
+        let slots = if late > 0 { 0 } else { 2 };
+        let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), slots, 0);
         let mut sessions = BTreeMap::new();
         let mut parents = Vec::new();
         let mut moved = 0;
@@ -1050,7 +1054,9 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
                 assert_eq!(node.notice(session, alive, now), Ok(()));
                 if is_first && now > begins || is_true && !is_first && parent == Some(from) {
                     let is_new = is_first || now >= moved + repeats;
-                    node.frame(session, is_new.then_some(now * 1000 + ahead_us), now);
+                    let late: Millis = if is_first { late } else { 0 };
+                    let sent = now.saturating_sub(late.saturating_sub(now / 2));
+                    node.frame(session, is_new.then_some(sent * 1000 + ahead_us), now);
                 }
             }
         }

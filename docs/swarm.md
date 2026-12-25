@@ -132,8 +132,9 @@ Every node applies these rules on its own. Nobody sees the whole tree.
   the fault moves.
 - **Where to.** A node without a parent turns to the standby that is furthest ahead, or to one that waits like itself.
   It also leaves a working parent for a standby whose progress stays more than a second ahead of its own, and moves back
-  if that one does not deliver. In its first second a new parent is not left for this reason. So a parent that is slow,
-  or keeps back some of the frames, is left as well. If everyone is late, nobody moves.
+  if that one does not deliver. In its first second a new parent is not left for this reason, and in its first 3 by a
+  node that shares nothing: whoever moves is late and first has to catch up, and each move costs a phone data. So a
+  parent that is slow, or keeps back some of the frames, is left as well. If everyone is late, nobody moves.
 - **No loops.** A node refuses a peer that is on its own path, and leaves a parent whose path contains the node.
 - **Failures.** A node that failed is left alone for 1 second, then 2, 4 and so on up to a minute. For the publisher
   the limit is 8 seconds. A peer that takes a child and sends it nothing starts at 16 seconds.
@@ -421,6 +422,19 @@ What a viewer used in the window of `phone`, the worst of its group:
 **Another network**, in `phone`. 66 seconds after the start of the window one phone gets a new address behind a new
 router, and its old paths are dead. It went on after 2.04, 2.17 and 2.28 seconds. iroh notices after about 0.3 seconds,
 and reaching the relay again takes 0.8, or 1.4 if a packet is lost.
+
+A single lost packet decides whether it takes 2 seconds or 3. A private version of the simulator let all six phones
+change networks, one after the other, with seeds 301 to 303. QUIC repeats a packet after three times the round trip that
+it expects on a path not measured yet:
+
+| Expected round trip | Changes | Median gap, s | Worst, s | Over 2.5 s | Over 3 s |
+|---|---|---|---|---|---|
+| 333 ms, the default | 18 | 2.08 | 3.26 | 4 | 2 |
+| 150 ms | 18 | 2.20 | 3.00 | 4 | 0 |
+| 111 ms, in use | 18 | 2.17 | 3.05 | 2 | 1 |
+
+So **about one change in twenty takes longer than 3 seconds**. In those that were looked at, the first packet of the TCP
+connection to the relay was lost, which the operating system repeats after a second. `galt` has no say in that.
 
 This does not show whether two rules above work. Without the rule for another network the phone was still back after
 2.10 seconds, since a standby happened to have a slot, and without the rule for silent parents after 1.84 seconds, since

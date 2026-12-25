@@ -62,6 +62,9 @@ const LOCATE: Millis = 3_000;
 /// So a parent that is late or keeps some frames back is left, but not when everyone is late: moving makes that worse.
 const AHEAD_US: u64 = 1_000_000;
 const AHEAD_FOR: Millis = 1_000;
+/// How long a new parent of a node that shares nothing has before it can be left for that. A node that moves is late,
+/// and first has to catch up. Every move costs a phone data. Nodes that others hang from cannot wait that long.
+const CATCH_UP: Millis = 3_000;
 /// How long the old parent stays as a fallback after such a move: until the new one has served this long, or has
 /// shown that it lied. The old one is short of upload, so no longer than that.
 const TRIAL: Millis = 1_000;
@@ -1158,11 +1161,12 @@ impl Swarm {
         }
         up.handover.take_if(|(_, until)| now > *until);
         // A parent that never brought anything is not late but useless, which is found out soon enough. And next to a
-        // node that has only just begun to get frames, everyone seems to be ahead.
+        // node that has only just begun to get frames from it, everyone seems to be ahead.
+        let settles = if self.slots == 0 { CATCH_UP } else { AHEAD_FOR };
         let has_delivered = up
             .parent
             .as_ref()
-            .is_some_and(|parent| parent.brought.is_some() && now >= parent.since + AHEAD_FOR);
+            .is_some_and(|parent| parent.brought.is_some() && now >= parent.since + settles);
         let is_ahead = |standby: &Peer| {
             let since = standby.ahead_since.filter(|_| has_delivered);
             since.is_some_and(|since| now >= since + AHEAD_FOR)
