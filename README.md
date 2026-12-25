@@ -55,6 +55,7 @@ scripts/sim.sh base        # 50 viewers that serve each other
 scripts/sim.sh vanish      # nodes with children fall silent, first one and then five at once
 scripts/sim.sh leeches     # 10 of 50 cannot upload, and join first
 scripts/sim.sh hostile     # 5 of 50 alter, reorder, replay, forge or withhold frames
+scripts/sim.sh hostile-top # the same with two of them next to the publisher: does not always pass yet
 ```
 
 A scenario takes about 80 seconds, prints a verdict and writes its measurements to `results/` as JSON. Run one at a

@@ -131,17 +131,19 @@ A stream or connection that ends early for any other reason is no violation eith
   fault, so it is at most avoided for a while and never barred. If the child has no standby that is ahead, what was
   withheld stays lost.
 - **Attackers next to the publisher.** The publisher has two slots. If hostile peers hold both, everyone depends on
-  them until one of the publisher's slots is won back, and frames may get too old meanwhile. The tests of the
-  decision logic replay an attack by 5 of 50 nodes on 200 simulated trees. Frames were lost in at most 5% of them,
-  mostly those where attackers sat next to the publisher.
+  them until the slots are won back, which takes up to about 2 seconds. Some viewers further down then still lose the
+  ends of a few groups. This is an open defect: see [Attackers next to the
+  publisher](#attackers-next-to-the-publisher).
 - **Delay.** A peer can hold live media back by seconds. A node moves only once a standby is a second ahead.
-- **False accusations.** They can push a node down the tree, once per accuser at each parent.
+- **False accusations.** Two liars can push a node down by a level, once. In the tests of the decision logic one or two
+  liars cost nobody a frame. Five that work together do cost frames, for 5 to 25 seconds in all, until nobody believes
+  them any more. The publisher cannot tell two liars from the two children of a hostile node.
 - **Referral to strangers.** A referral may name any address. Nodes will send a few connection attempts there.
 - **New identities.** Endpoint keys are free, so a barred peer can return under another key, and one attacker can be
   many peers. Nothing here limits how much of the tree it takes.
 - **A dishonest publisher.** The signature proves who published a frame, not that it is true or harmless.
-- **Exposure of addresses.** Peers see each other's IP addresses, nodes pass on those of their children, and a link
-  contains the publisher's.
+- **Exposure of addresses.** Peers see each other's IP addresses, nodes pass on those of their children and standbys,
+  and a link contains the publisher's.
 - **Reading.** Connections are encrypted, but every node that carries a stream can watch it.
 
 ## Congestion control
@@ -169,23 +171,131 @@ infinitely late in the delay quantiles. Upload comes from the publisher's networ
 
 ### Acceptance
 
-Measured on 2026-12-25.
+Measured on 2026-12-25. `hostile-top` is `hostile` with two of the five attackers in the publisher's slots, one of them
+the one that withholds everything. The other scenarios ran with three seeds, `hostile` with four, and `control` and
+`small` with one, having passed with three before.
 
-| Scenario | Requirement | Median of three seeds | Worst | Met |
+| Scenario | Requirement | Median | Worst | Met |
 |---|---|---|---|---|
 | `base`: 50 viewers, all serve | All get the full stream | 50 of 50 | 50 of 50 | yes |
 | `base` | Publisher uploads at most 3 times the payload | 2.13 | 2.13 | yes |
-| `base` | 95% of all frames within 2 s | 1.39 s | 1.39 s | yes |
-| `vanish`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 0.94 s | 0.97 s | yes |
-| `vanish`: 5 such nodes at once | Reported only | 1.09 s | 1.73 s | - |
+| `base` | 95% of all frames within 2 s | 1.37 s | 1.43 s | yes |
+| `vanish`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 0.83 s | 0.83 s | yes |
+| `vanish`: 5 such nodes at once | Reported only | 2.12 s | 2.28 s | - |
 | `hostile`: 5 of 50 attack | Honest viewers get the full stream | 45 of 45 | 45 of 45 | yes |
-| `hostile` | Bad frames used by an honest node | 0 | 0 | yes |
-| `hostile` | Children that kept a peer after it attacked them | 0 | 0 | yes |
+| `hostile-top`, ten runs | Honest viewers get the full stream | 45 of 45 | 36 of 45 | **no, 4 of 10 runs failed** |
+| `hostile` and `hostile-top` | Bad frames used by an honest node | 0 | 0 | yes |
+| `hostile` and `hostile-top` | Children that kept a peer after it attacked them | 0 | 0 | yes |
 | `leeches`: 10 of 50 have no upload and join first | All get the full stream | 50 of 50 | 50 of 50 | yes |
-| `control`: 50 viewers on the publisher | Must fail | 0 of 50 | 0 of 50 | yes |
-| `small`: 2 viewers on the publisher | Full stream, 95% within 2 s | 0.14 s | 0.14 s | yes |
+| `control`: 50 viewers on the publisher | Must fail | 0 of 50 | - | yes |
+| `small`: 2 viewers on the publisher | Full stream, 95% within 2 s | 0.15 s | - | yes |
 
-These are the results of the second round. **In the first round, 2 of 18 runs failed.** `vanish` with seed 2 had a gap
+Every run. The last five repeat `hostile-top` with the same programs, to see how often it fails. The same seed does not
+give the same tree, since that depends on timing.
+
+| Scenario | Seed | Result | Viewers with full stream | Delay, median / p95 / worst, s | Upload over payload | Host load |
+|---|---|---|---|---|---|---|
+| `hostile` | 6 | pass | 45 of 45 | 0.63 / 1.52 / 3.20 | 2.14 | 17.58 |
+| `hostile-top` | 1 | pass | 45 of 45 | 0.82 / 2.24 / 3.67 | 2.16 | 11.21 |
+| `base` | 1 | pass | 50 of 50 | 0.75 / 1.43 / 2.50 | 2.13 | 10.12 |
+| `vanish` | 1 | pass | 44 of 44 | 0.78 / 1.62 / 3.26 | 2.13 | 6.20 |
+| `leeches` | 1 | pass | 50 of 50 | 0.53 / 1.14 / 2.00 | 2.13 | 3.79 |
+| `hostile` | 1 | pass | 45 of 45 | 0.96 / 1.97 / 3.95 | 2.14 | 3.08 |
+| `hostile-top` | 2 | pass | 45 of 45 | 0.98 / 2.15 / 4.34 | 2.17 | 3.03 |
+| `base` | 2 | pass | 50 of 50 | 0.73 / 1.23 / 2.20 | 2.13 | 4.05 |
+| `vanish` | 2 | pass | 44 of 44 | 0.78 / 1.75 / 3.77 | 2.14 | 3.94 |
+| `leeches` | 2 | pass | 50 of 50 | 0.58 / 1.10 / 2.35 | 2.13 | 5.87 |
+| `hostile` | 2 | pass | 45 of 45 | 0.80 / 1.71 / 3.28 | 2.13 | 5.79 |
+| `hostile-top` | 3 | pass | 45 of 45 | 0.77 / 2.19 / 4.11 | 2.17 | 9.18 |
+| `base` | 3 | pass | 50 of 50 | 0.65 / 1.37 / 2.42 | 2.13 | 9.09 |
+| `vanish` | 3 | pass | 44 of 44 | 0.80 / 1.88 / 3.63 | 2.13 | 5.14 |
+| `leeches` | 3 | pass | 50 of 50 | 0.86 / 1.46 / 2.69 | 2.13 | 5.19 |
+| `hostile` | 3 | pass | 45 of 45 | 0.70 / 1.33 / 2.77 | 2.13 | 6.60 |
+| `hostile-top` | 4 | pass | 45 of 45 | 0.88 / 2.06 / 3.89 | 2.16 | 11.86 |
+| `hostile-top` | 5 | fail | 36 of 45 | 0.61 / 2.82 / missing | 2.17 | 12.66 |
+| `control` | 1 | pass | 0 of 50 | missing / missing / missing | 3.00 | 12.80 |
+| `small` | 1 | pass | 2 of 2 | 0.08 / 0.15 / 0.30 | 2.14 | 5.05 |
+| `hostile-top` | 1 | fail | 41 of 45 | 0.72 / 2.51 / missing | 2.16 | 7.51 |
+| `hostile-top` | 2 | fail | 43 of 45 | 1.02 / 2.69 / missing | 2.17 | 6.56 |
+| `hostile-top` | 3 | fail | 39 of 45 | 1.10 / 2.67 / missing | 2.16 | 7.81 |
+| `hostile-top` | 4 | pass | 45 of 45 | 0.85 / 2.36 / 3.98 | 2.16 | 5.18 |
+| `hostile-top` | 5 | pass | 45 of 45 | 0.76 / 2.98 / 4.25 | 2.21 | 4.74 |
+
+Longest frame gap of the nodes below the silent ones in `vanish`, median / worst in seconds:
+
+| Seed | One node silent | Five more nodes silent |
+|---|---|---|
+| 1 | 0.70 / 0.83 | 0.91 / 2.28 |
+| 2 | 0.83 / 0.83 | 1.13 / 2.12 |
+| 3 | 0.66 / 0.82 | 1.32 / 1.84 |
+
+Below five silent nodes the worst gap was 1.09, 1.73 and 0.98 seconds in the round before, so it became longer. A node
+now waits longer for a parent that is itself without the stream. No viewer lost a frame in these three runs, however.
+
+A gap counts the time without a new frame and the longest run of frames that never came. In `vanish`, the full stream
+and the delay are not required, because the nodes that fall silent take frames with them.
+
+In `hostile`, five of the nodes that have children turn on them 5 seconds into the window: one each alters, reorders,
+replays, forges or withholds frames. In the four runs they attacked 46 children. Of those, 34 barred the attacker and
+12 left it.
+
+In `control` the publisher's link was full at 12 Mbit/s for the whole window. So the simulated limit is real and is what
+stops the stream.
+
+### Attackers next to the publisher
+
+**An earlier version failed `hostile` with seed 6: none of the 45 honest viewers got the full stream.** The median delay
+was 3.21 s, and the publisher sent 2.38 times the payload. Two of the five attackers sat in the publisher's slots. The
+one that forged frames was replaced. It then accused its successor, which had done nothing, and had the slot back 6
+seconds later. Nobody accused the one that withheld everything, because a node only did so after 5 seconds without a
+frame, and none waited that long at a stretch. In `hostile-top` that version gave 1, 0 and 0 of 45 viewers the full
+stream. The rules for accusations and slots above are the answer to this.
+
+What is left:
+
+- Attackers lose the slots 0.5 to 2.2 seconds after they turn, and in these ten runs none got one back.
+- In the four failed runs, 4, 2, 6 and 9 viewers lost between 1 and 44 of 1800 frames each. All of them were the last
+  frames of groups published within 9 seconds of the attack.
+- A group's stream is reset when its first frame is 5 seconds old, so its last frames get only about 4 seconds. Sending
+  them for longer could get an honest node barred, as explained above.
+- A node with two children already uses 88% of its upload. By calculation it can make up only about 0.14 seconds of
+  delay per second, so a branch that fell 2 seconds behind stays behind for many seconds. Every further gap adds to
+  that.
+- Two hostile children of the publisher leave four branches for two slots. The other two end up at the bottom of the
+  tree.
+
+Better choices of parent do not remove these limits. What might: two parents at once, a spare slot at the publisher, or
+a deadline for parts of a group rather than the whole. None of them has been tried.
+
+`hostile-top` ran on every version of the rules while they were being written. Honest viewers with the full stream,
+of 45:
+
+| Version | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Seed 5 |
+|---|---|---|---|---|---|
+| Before the fix | 1 | 0 | 0 | | |
+| 1 | 27 | 36 | 41 | | |
+| 2 | 42 | 45 | 45 | 34, machine disturbed | |
+| 3 | 45 | | | 42 | 22 |
+| 3 again | 45 | 45 | 45 | | 44 |
+| 4 | 25 | 16 | 42 | 23 | 38 |
+| 4 again | 21 | 14 | 31 | | 45 |
+| 5 | 45 | 40 | 43 | 35 | 44 |
+| 6, the final rules | 45 | 24 | 45 | 45 | 45 |
+| Final code | 45 | 45 | 45 | 45 | 36 |
+| Final code again | 41 | 43 | 39 | 45 | 45 |
+
+`hostile` with seed 6 gave 43 with version 1 and 45 with version 2. With seed 1, version 2 gave 45.
+
+The tests of the decision logic replay the attack on simulated trees, with every pair of behaviours in the publisher's
+slots. In a first form of this test, 187 of 220 trees lost frames under the old rules. With the new ones none of the
+440 in the test does. On 1760 others, not used while the rules were written, 12 did. In 10 of those it was a single
+node, which searched for too long. With a third attacker right below the publisher's children it was 22 of 1600. These
+tests send frames without the losses and the group streams of a real link, so they are more favourable than the
+simulator.
+
+### Rounds before that fix
+
+There were two rounds of 18 runs. **In the first, 2 of 18 failed.** `vanish` with seed 2 had a gap
 of 2.20 s, and in `leeches` with seed 2 one viewer missed 4 frames. The simulator was changed before the second round:
 
 - Nodes used to write their logs to disk from the task that forwards media, and the disk of the test machine was
@@ -253,19 +363,12 @@ Longest frame gap of the nodes below the silent ones, median / worst in seconds:
 | first | 2 | 0.93 / 2.20 | 0.92 / 2.21 |
 | first | 3 | 0.75 / 0.81 | 1.58 / 4.44 |
 
-A gap counts the time without a new frame and the longest run of frames that never came. In `vanish`, the full stream
-and the delay are not required, because the nodes that fall silent take frames with them.
-
-In `hostile`, five of the nodes that have children turn on them 5 seconds into the window: one each alters, reorders,
-replays, forges or withholds frames. In the second round they attacked 36 children. Of those, 28 barred the attacker,
-and 7 left the one that only withholds. One had left just before the bad frame arrived.
-
-In `control` the best viewer got 1.2% of the frames in time, and the publisher's link was full at 12.00 Mbit/s for the
-whole window. So the simulated limit is real and is what stops the stream.
+The review then ran `hostile` with seed 6, which failed as described above, and `vanish` with seed 6. That passed: the
+longest gap below one silent node was 0.90 s, and below five it was 7.35 s.
 
 ### Delay by distance from the publisher
 
-All three `base` runs of the second round. The median viewer at each distance, then the worst:
+All three `base` runs of the second round before the fix. The median viewer at each distance, then the worst:
 
 | Nodes to the publisher | Viewers | First frame after, s | Median delay, s | p95 delay, s |
 |---|---|---|---|---|
@@ -308,4 +411,4 @@ Measured with `small` and one seed, before nodes served each other:
   over IPv4.
 - How fairly the congestion controller shares a link with other traffic.
 - More than 50 viewers, viewers that keep coming and going, and links whose capacity changes.
-- More than 5 attackers, or attackers that work together.
+- More than 5 attackers. Attackers that accuse honest nodes together were tested only in the decision logic.

@@ -678,7 +678,8 @@ fn liars_around_the_publisher_do_not_keep_the_others_out() {
 }
 
 /// Five of fifty, all with children, attack at once: whichever they are, or two in the publisher's slots and the others
-/// anywhere but right below. Nobody else loses a frame.
+/// anywhere but right below. Nobody else loses a frame. That holds for these seeds, but not for all: on 1760 other
+/// swarms 12 lost some, see docs/swarm.md.
 #[test]
 fn turncoats_cost_no_frame() {
     let harmed = losing_swarms(40, false);
