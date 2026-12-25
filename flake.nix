@@ -17,14 +17,23 @@
       rust = pkgs.rust-bin.stable."1.96.0".default.override {
         targets = [ "wasm32-unknown-unknown" ];
       };
+      arm64 = pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc;
       # rustfmt.toml uses options that only nightly rustfmt honours. Only the formatter is nightly.
       nightlyRustfmt = pkgs.rust-bin.nightly."2026-05-25".rustfmt;
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
-        # iproute2 (tc) and nftables shape the simulated links.
-        packages = [ rust pkgs.iproute2 pkgs.nftables ];
-        RUSTFMT = "${nightlyRustfmt}/bin/rustfmt";
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          # iproute2 (tc) and nftables shape the simulated links.
+          packages = [ rust pkgs.iproute2 pkgs.nftables ];
+          RUSTFMT = "${nightlyRustfmt}/bin/rustfmt";
+        };
+        # Builds for 64-bit ARM Linux. A shell of its own, since the cross compiler is large.
+        arm64 = pkgs.mkShell {
+          packages = [ (rust.override { targets = [ "aarch64-unknown-linux-gnu" ]; }) arm64 ];
+          CC_aarch64_unknown_linux_gnu = "${arm64.targetPrefix}cc";
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${arm64.targetPrefix}cc";
+        };
       };
     };
 }
