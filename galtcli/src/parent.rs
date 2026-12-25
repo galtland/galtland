@@ -41,9 +41,6 @@ pub async fn run(
     mut requests: mpsc::UnboundedReceiver<Request>,
     events: mpsc::Sender<Event>,
 ) {
-    /// A little less than the other side waits.
-    const LINGER: Duration = Duration::from_millis(1_500);
-
     let result = async {
         let first = requests.recv().await.context("nothing to ask")?;
         let conn = tokio::select! {
@@ -51,11 +48,6 @@ pub async fn run(
             _ = requests.recv() => return Err(anyhow::anyhow!("given up").into()),
         };
         let result = talk(&conn, id, first, requests, &events).await;
-        if result.is_ok() && !is_direct(&conn) {
-            // The next connection to this peer can use a path that is found now. If this one closed first, iroh would not
-            // look for a path again for 5 seconds.
-            let _ = timeout(LINGER, becomes_direct(&conn)).await;
-        }
         match &result {
             Err(SessionError::Violation(violation)) => {
                 conn.close(CLOSE_VIOLATION, violation.to_string().as_bytes());
@@ -106,6 +98,9 @@ async fn talk(
     mut requests: mpsc::UnboundedReceiver<Request>,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), SessionError> {
+    /// A little less than the other side waits.
+    const LINGER: Duration = Duration::from_millis(1_500);
+
     if !is_direct(conn) {
         debug!("a relay introduced this node to {:?}", peer_id(conn));
     }
@@ -130,7 +125,15 @@ async fn talk(
     loop {
         tokio::select! {
             request = requests.recv() => {
-                let Some(request) = request else { return Ok(()) };
+                let Some(request) = request else {
+                    if !is_direct(conn) {
+                        // The next connection to this peer can use a path that is found now. If this one closed first,
+                        // iroh would not look for a path again for 5 seconds. The other side leaves when the streams
+                        // end, so they stay open as well.
+                        let _ = timeout(LINGER, becomes_direct(conn)).await;
+                    }
+                    return Ok(());
+                };
                 write_control(&mut asking, &request.encode()).await?;
                 // A second one only says where this node is.
                 if subscription.is_none() && request.ask.want == Want::Stream {

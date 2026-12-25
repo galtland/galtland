@@ -191,7 +191,8 @@ async fn a_refused_viewer_stays_until_there_is_a_path() -> anyhow::Result<()> {
             clock_us: now_us(),
         };
         write_control(&mut answers, &refused.encode()).await?;
-        let stays = timeout(Duration::from_secs(1), conn.closed()).await;
+        // Its streams stay open too: a real parent leaves when they end.
+        let stays = timeout(Duration::from_secs(1), read_control(&mut requests)).await;
         assert!(stays.is_err(), "it left at once: {stays:?}");
         timeout(Duration::from_secs(5), conn.closed()).await?;
         anyhow::Ok(())
