@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -11,10 +12,11 @@ use bytes::Bytes;
 use galtcli::cache::LiveCache;
 use galtcli::child::{GroupJob, send_group};
 use galtcli::net::{
-    CLOSE_DONE, CLOSE_VIOLATION, NetConfig, bind, now_us, read_control, write_control,
+    CLOSE_DONE, CLOSE_VIOLATION, MAX_STREAMS, MAX_UNREAD, NetConfig, bind, now_us, read_control,
+    write_control,
 };
 use galtcli::node::{self, Config, Observed};
-use galtcore::frame::{FRAME_HEADER_LEN, Flags, Frame, MAX_PAYLOAD, Position};
+use galtcore::frame::{FRAME_HEADER_LEN, Flags, Frame, MAX_PAYLOAD, PART_FRAMES, Position};
 use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
 use galtcore::link::Candidate;
 use galtcore::receive::{CLOCK_SKEW_US, FORWARD_AGE_US, MAX_AGE_US, Violation};
@@ -571,6 +573,194 @@ async fn in_between(
         }
     })
     .await?
+}
+
+/// A whole part of a group, from frame `first` on.
+fn part(group: u64, first: u32, end: Flags) -> Vec<u8> {
+    let last = first + PART_FRAMES - 1;
+    let flags = |number| if number == last { end } else { Flags::NONE };
+    let frames: Vec<_> = (first..=last)
+        .map(|number| encode(&frame(group, number, flags(number))))
+        .collect();
+    resumed_stream(0, group, first, &frames)
+}
+
+/// Parts that overtake each other are played in order. What follows a hole is not played, also when the hole is where a
+/// group should start, and the peer is not to blame for it.
+#[tokio::test]
+async fn frames_are_played_in_order_and_not_after_a_hole() -> anyhow::Result<()> {
+    let (parent, viewer) = (endpoint().await?, endpoint().await?);
+    let send_all = async {
+        let (conn, _reply) = accept(&parent, None).await?;
+        let mut early = send(&conn, &part(0, PART_FRAMES, Flags::END_OF_GROUP)).await?;
+        early.finish()?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        send(&conn, &part(0, 0, Flags::NONE)).await?.finish()?;
+        let mut cut = send(&conn, &stream(0, 1, &[encode(&frame(1, 0, Flags::NONE))])).await?;
+        let useless = send(&conn, &part(1, PART_FRAMES, Flags::END_OF_GROUP)).await?;
+        let _headless = send(&conn, &part(2, PART_FRAMES, Flags::END_OF_GROUP)).await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cut.reset(CLOSE_DONE)?;
+        // The viewer says that it does not want the rest.
+        assert_eq!(useless.stopped().await?, Some(CLOSE_DONE));
+        let last = encode(&frame(3, 0, Flags::END_OF_BROADCAST));
+        send(&conn, &stream(0, 3, &[last])).await?.finish()?;
+        anyhow::Ok(conn.closed().await)
+    };
+    let mut played = Vec::new();
+    let (_, closed) = timeout(LIMIT, async {
+        tokio::join!(
+            watch(&viewer, candidate(&parent), 0, |frame| played
+                .push((frame.position().group, frame.position().frame))),
+            send_all
+        )
+    })
+    .await?;
+    // Groups do not wait for each other. This keeps the order within each.
+    played.sort_by_key(|(group, _)| *group);
+    let mut expected: Vec<_> = (0..2 * PART_FRAMES).map(|number| (0, number)).collect();
+    expected.extend([(1, 0), (3, 0)]);
+    assert_eq!(played, expected);
+    assert!(
+        matches!(closed?, ConnectionError::ApplicationClosed(closed) if closed.error_code == CLOSE_DONE)
+    );
+    Ok(())
+}
+
+/// Runs a publisher with one raw child, which gets what `test` pushes to the cache.
+async fn with_child(
+    test: impl AsyncFnOnce(Arc<LiveCache>, Endpoint) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let publisher = endpoint().await?;
+    let cache = Arc::new(LiveCache::default());
+    timeout(LIMIT, async {
+        tokio::select! {
+            result = publish(&publisher, &cache, 1) => anyhow::bail!("stopped too soon: {result:?}"),
+            result = test(cache.clone(), publisher.clone()) => result,
+        }
+    })
+    .await?
+}
+
+/// The end of a group does not expire with its beginning. A child that stops one stream keeps the others.
+#[tokio::test]
+async fn every_part_has_its_own_deadline() -> anyhow::Result<()> {
+    with_child(async |cache, publisher| {
+        let child = endpoint().await?;
+        let old = now_us() - FORWARD_AGE_US + 1_000_000;
+        for number in 0..PART_FRAMES {
+            cache.push(frame_at(old, 0, number, Flags::NONE));
+        }
+        let (conn, _control) = subscribe_to(&child, &publisher).await?;
+        assert_eq!(
+            read_frames(conn.accept_uni().await?).await?,
+            [0, 1, 2, 3, 4]
+        );
+        cache.push(frame(0, PART_FRAMES, Flags::NONE));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        cache.push(frame(0, PART_FRAMES + 1, Flags::END_OF_GROUP));
+        assert_eq!(read_frames(conn.accept_uni().await?).await?, [5, 6]);
+
+        cache.push(frame(1, 0, Flags::NONE));
+        drop(conn.accept_uni().await?);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cache.push(frame(1, 1, Flags::END_OF_GROUP));
+        cache.push(frame(2, 0, Flags::END_OF_GROUP));
+        assert_eq!(read_frames(conn.accept_uni().await?).await?, [0]);
+        Ok(())
+    })
+    .await
+}
+
+/// A child that joins in the middle of a group starts with the next one.
+#[tokio::test]
+async fn a_new_child_starts_at_the_beginning_of_a_group() -> anyhow::Result<()> {
+    with_child(async |cache, publisher| {
+        let child = endpoint().await?;
+        for number in 0..PART_FRAMES + 1 {
+            cache.push(frame(0, number, Flags::NONE));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (conn, _control) = subscribe_to(&child, &publisher).await?;
+        cache.push(frame(0, PART_FRAMES + 1, Flags::END_OF_GROUP));
+        cache.push(frame(1, 0, Flags::END_OF_GROUP));
+        let mut header = [0; 13];
+        conn.accept_uni().await?.read_exact(&mut header).await?;
+        assert_eq!(header, encode_group_header(0, 1, 0));
+        Ok(())
+    })
+    .await
+}
+
+/// The way to a child is blocked while the last frame of a part waits to be sent. When it opens again the frame is too
+/// old, and a child whose clock is ahead would bar the node for it.
+#[tokio::test]
+async fn frames_that_expire_on_the_way_are_reset() -> anyhow::Result<()> {
+    with_child(async |cache, publisher| {
+        let (ready, is_ready) = tokio::sync::oneshot::channel();
+        // In a thread of its own, so that it can stop answering.
+        let child = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let child = endpoint().await?;
+                let (conn, _control) = subscribe_to(&child, &publisher).await?;
+                let _ = ready.send(());
+                std::thread::sleep(Duration::from_millis(2000));
+                anyhow::Ok(conn.accept_uni().await?.read_to_end(usize::MAX).await)
+            })
+        });
+        is_ready.await?;
+        let position = Position {
+            group: 0,
+            frame: 0,
+            timestamp_us: now_us() - FORWARD_AGE_US + 1_000_000,
+            flags: Flags::END_OF_GROUP,
+        };
+        // Far more than may be under way without an answer.
+        let payload = Bytes::from(vec![7; MAX_PAYLOAD as usize]);
+        cache.push(Frame::sign(&key(), &track(), position, payload));
+        let read = tokio::task::spawn_blocking(|| child.join()).await?;
+        let read = read.expect("the child does not panic")?;
+        assert!(
+            matches!(read, Err(ReadToEndError::Read(ReadError::Reset(_)))),
+            "got {:?} bytes",
+            read.map(|all| all.len())
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A peer opens streams and fills them, and nobody reads.
+#[tokio::test]
+async fn what_a_peer_can_leave_unread_is_bounded() -> anyhow::Result<()> {
+    let (flooder, idle) = (endpoint().await?, endpoint().await?);
+    let accepted = async { anyhow::Ok(idle.accept().await.context("closed")?.accept()?.await?) };
+    let (conn, _unread) = tokio::try_join!(dial(&flooder, &idle), accepted)?;
+    let mut streams = Vec::new();
+    while let Ok(stream) = timeout(Duration::from_millis(500), conn.open_uni()).await {
+        streams.push(stream?);
+    }
+    assert_eq!(streams.len(), MAX_STREAMS as usize);
+    let written = Arc::new(AtomicUsize::new(0));
+    let mut writing = tokio::task::JoinSet::new();
+    for mut stream in streams {
+        let written = written.clone();
+        writing.spawn(async move {
+            while let Ok(more) = stream.write(&[0; 10_000]).await {
+                written.fetch_add(more, Ordering::Relaxed);
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let written = written.load(Ordering::Relaxed);
+    assert!(
+        (MAX_UNREAD as usize / 2..=MAX_UNREAD as usize).contains(&written),
+        "{written}"
+    );
+    Ok(())
 }
 
 async fn send(conn: &Connection, bytes: &[u8]) -> anyhow::Result<SendStream> {

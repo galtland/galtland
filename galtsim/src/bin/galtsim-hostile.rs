@@ -44,7 +44,7 @@ enum Behaviour {
     Alter,
     /// Swap two frames.
     Reorder,
-    /// Send a group again.
+    /// Send a part of a group again.
     Replay,
     /// Sign a frame with another key.
     Forge,
@@ -98,7 +98,8 @@ async fn main() -> anyhow::Result<()> {
     .await
 }
 
-/// Spoils frames 5 and 6 of a group, so that the child has something to play first.
+/// Spoils frames 5 and 6 of what it sends of a group, or repeats its first part, so that the child has something to play
+/// first.
 async fn attack(
     behaviour: Behaviour,
     track: Track,
@@ -120,9 +121,11 @@ async fn attack(
         ..
     } = job;
     let first = first as usize;
-    let (spoiled, mut sent) = (first + SPOILED, Vec::new());
+    let spoiled = first + SPOILED;
     let mut has_attacked = false;
     let mut stream = open(&conn, track, group, first).await?;
+    // What the stream carried so far, and the number of its first frame.
+    let (mut sent, mut start) = (Vec::new(), first);
     for next in first.. {
         let ready = if next == spoiled { next + 1 } else { next };
         let held = frames.wait_for(|frames| {
@@ -152,18 +155,25 @@ async fn attack(
             break;
         }
         sent.push(bytes);
-        if held[next].position().flags.ends_group() {
-            break;
+        let position = held[next].position();
+        if position.ends_part() {
+            let _ = stream.finish();
+            if behaviour == Behaviour::Replay
+                && let Ok(mut again) = open(&conn, track, group, start).await
+            {
+                has_attacked = true;
+                let _ = again.write_all(&sent.concat()).await;
+                let _ = again.finish();
+            }
+            if position.flags.ends_group() {
+                break;
+            }
+            (sent, start) = (Vec::new(), next + 1);
+            match open(&conn, track, group, start).await {
+                Ok(next) => stream = next,
+                Err(_) => break,
+            }
         }
-    }
-    let _ = stream.finish();
-    if behaviour == Behaviour::Replay
-        && let Ok(mut again) = open(&conn, track, group, first).await
-    {
-        has_attacked = true;
-        let _ = again.write_all(&sent.concat()).await;
-        let _ = again.finish();
-        let _ = again.stopped().await;
     }
     if !has_attacked {
         return Ok(());

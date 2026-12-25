@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use galtcore::id::PeerId;
-use galtcore::receive::{GROUP_WINDOW, Violation};
+use galtcore::receive::Violation;
 use galtcore::wire::{ALPN, MAX_CONTROL_LEN};
 use iroh::Endpoint;
 use iroh::endpoint::{
@@ -40,6 +40,11 @@ pub struct NetConfig {
     pub no_offload: bool,
 }
 
+/// Streams with media a peer may have open at once. Five seconds of 60 frames per second need 60.
+pub const MAX_STREAMS: u32 = 64;
+/// Bytes a peer may send on one connection before they are read. Five seconds of 32 Mbit/s.
+pub const MAX_UNREAD: u32 = 20_000_000;
+
 /// Binds an endpoint that talks only to addresses it is given: no relay servers, no address lookup.
 pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     let NetConfig { bind, no_offload } = config;
@@ -53,7 +58,8 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
         .keep_alive_interval(KEEP_ALIVE)
         .default_path_keep_alive_interval(KEEP_ALIVE)
         .max_concurrent_bidi_streams(1u8.into())
-        .max_concurrent_uni_streams(VarInt::from_u32(GROUP_WINDOW as u32))
+        .max_concurrent_uni_streams(MAX_STREAMS.into())
+        .receive_window(MAX_UNREAD.into())
         .congestion_controller_factory(Arc::new(LossTolerantConfig::default()))
         .enable_segmentation_offload(!no_offload)
         .build();

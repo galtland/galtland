@@ -12,7 +12,7 @@ use galtcore::id::PeerId;
 use galtcore::receive::{FORWARD_AGE_US, Violation};
 use galtcore::swarm::{ChildId, HEARTBEAT};
 use galtcore::wire::{Notice, NoticeKind, Request, encode_group_header};
-use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream};
+use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream, WriteError};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval, sleep_until, timeout, timeout_at};
@@ -203,7 +203,7 @@ async fn read_requests(
     }
 }
 
-/// Sends every group from the requested one on, each on its own stream, until the broadcast or the subscription ends.
+/// Sends every group from the requested one on, all at once, until the broadcast or the subscription ends.
 async fn send_groups(
     conn: &Connection,
     shared: &Shared,
@@ -260,19 +260,19 @@ async fn wait_for_group(updates: &mut Updates, group: u64) {
     }
 }
 
-/// A group stream. Dropping an unfinished stream would finish it, which claims that the group is complete and gets
-/// the sender barred. This one resets it, which only says that no more will come.
-struct GroupStream(SendStream);
+/// A stream with a part of a group. Dropping an unfinished stream would finish it, which claims that the part is
+/// complete and gets the sender barred. This one resets it, which only says that no more will come.
+struct PartStream(SendStream);
 
-impl Drop for GroupStream {
+impl Drop for PartStream {
     fn drop(&mut self) {
         // Also discards what is buffered or awaits retransmission. Fails if the child has everything.
         let _ = self.0.reset(CLOSE_DONE);
     }
 }
 
-/// Sends a group as its frames arrive. Gives up when the group leaves the cache, or when a frame gets so old that the
-/// child could take it for a replay.
+/// Sends a group as its frames arrive, each part on its own stream. Gives up a part when a frame in it gets so old that
+/// the child could take it for a replay, and the rest of the group with the first frame that is too old to send.
 pub async fn send_group(job: GroupJob) -> anyhow::Result<()> {
     let evicted = {
         let mut frames = job.frames.clone();
@@ -284,12 +284,12 @@ pub async fn send_group(job: GroupJob) -> anyhow::Result<()> {
         () = evicted => None,
     };
     if sent.is_none() {
-        debug!("group {group} is too old for {:?}", peer_id(&conn));
+        debug!("gave up group {group} for {:?}", peer_id(&conn));
     }
     Ok(())
 }
 
-/// Returns `None` if the group got too old.
+/// Returns `None` if a frame got too old before it was written, or if the child wants no more of the group.
 async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
     let GroupJob {
         conn,
@@ -298,8 +298,11 @@ async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
         first,
         mut frames,
     } = job;
-    let mut deadline = Instant::now() + Duration::from_micros(FORWARD_AGE_US);
+    let age = Duration::from_micros(FORWARD_AGE_US);
+    let mut deadline = Instant::now() + age;
     let mut stream = None;
+    // Parts the child has yet to acknowledge. They are reset if this future is dropped.
+    let mut written = JoinSet::new();
     for next in first as usize.. {
         let frame = timeout_at(deadline, frames.wait_for(|frames| frames.len() > next));
         let Ok(Ok(frame)) = frame
@@ -315,14 +318,15 @@ async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
             let stream = match &mut stream {
                 Some(stream) => stream,
                 None => {
-                    let mut opened = GroupStream(conn.open_uni().await?);
-                    // The oldest group is due first.
+                    let mut opened = PartStream(conn.open_uni().await?);
+                    // The oldest group is due first, and in it the oldest part.
+                    opened.0.set_incremental(false)?;
                     opened
                         .0
                         .set_priority(i32::try_from(group).map_or(i32::MIN, |group| -group))?;
                     opened
                         .0
-                        .write_all(&encode_group_header(track, group, first))
+                        .write_all(&encode_group_header(track, group, position.frame))
                         .await?;
                     stream.insert(opened)
                 }
@@ -335,24 +339,27 @@ async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
             return Ok(None);
         }
         match timeout_at(deadline, write).await {
-            Ok(written) => written?,
+            Ok(Err(error)) if matches!(error.downcast_ref(), Some(WriteError::Stopped(_))) => {
+                return Ok(None);
+            }
+            Ok(result) => result?,
             Err(_) => return Ok(None),
+        }
+        if position.ends_part()
+            && let Some(mut part) = stream.take()
+        {
+            part.0.finish()?;
+            written.spawn(async move {
+                let _ = timeout_at(deadline, part.0.stopped()).await;
+            });
+            deadline = Instant::now() + age;
         }
         if position.flags.ends_group() {
             break;
         }
     }
-    let Some(mut stream) = stream else {
-        return Ok(None);
-    };
-    stream.0.finish()?;
-    match timeout_at(deadline, stream.0.stopped()).await {
-        Ok(acknowledged) => {
-            acknowledged?;
-            Ok(Some(()))
-        }
-        Err(_) => Ok(None),
-    }
+    while written.join_next().await.is_some() {}
+    Ok(Some(()))
 }
 
 /// When a frame gets too old to be sent on.

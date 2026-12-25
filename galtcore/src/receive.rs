@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use crate::frame::{
-    FRAME_HEADER_LEN, Header, MAX_FRAMES_PER_GROUP, MAX_PAYLOAD, Position, VerifiedHeader,
+    FRAME_HEADER_LEN, Header, MAX_FRAMES_PER_GROUP, MAX_PAYLOAD, PART_FRAMES, Position,
+    VerifiedHeader,
 };
 use crate::id::Track;
 
@@ -32,7 +33,7 @@ pub enum Violation {
     Oversized,
     #[error("frame or group out of place")]
     Position,
-    #[error("group sent twice")]
+    #[error("part of a group sent twice")]
     Repeated,
     #[error("bad signature")]
     Signature,
@@ -42,7 +43,7 @@ pub enum Violation {
     Stale,
     #[error("frame timestamp in the future")]
     Future,
-    #[error("group ended before its signed last frame")]
+    #[error("part of a group ended before its last frame")]
     Truncated,
     #[error("stream the protocol does not allow")]
     UnexpectedStream,
@@ -56,15 +57,15 @@ impl Violation {
     }
 }
 
-/// Checks the frames of one group stream from one peer.
-pub struct GroupReader {
+/// Checks the frames of one stream, which carries one part of a group.
+pub struct PartReader {
     track: Track,
     group: u64,
     next_frame: u32,
     ended: bool,
 }
 
-impl GroupReader {
+impl PartReader {
     /// Expects frames from number `first` on.
     pub fn new(track: Track, group: u64, first: u32) -> Self {
         Self {
@@ -102,36 +103,71 @@ impl GroupReader {
             return Err(Violation::Stale);
         }
         self.next_frame += 1;
-        self.ended = position.flags.ends_group();
+        self.ended = position.ends_part();
         Ok(header)
     }
 
-    /// Whether the signed last frame of the group was accepted.
+    /// Whether the last frame of the part was accepted.
     pub fn ended(&self) -> bool {
         self.ended
     }
 }
 
-/// Which groups were opened on one connection. A group is sent at most once.
+/// Which parts of groups were opened on one connection, and whose turn it is. A part is sent at most once. Parts may
+/// overtake each other on the way, but frames are passed on in order.
 ///
 /// Groups too far behind the newest are not tracked. They may be honest ones overtaken on the way, and old frames in
 /// them are refused for their age.
 #[derive(Default)]
 pub struct GroupWindow {
-    opened: BTreeSet<u64>,
+    groups: BTreeMap<u64, Parts>,
+}
+
+struct Parts {
+    opened: BTreeSet<u32>,
+    /// The first frame not passed on yet. `u32::MAX` if no more will be.
+    next: u32,
 }
 
 impl GroupWindow {
-    pub fn open(&mut self, group: u64) -> Result<(), Violation> {
-        let newest = self
-            .opened
-            .last()
-            .map_or(group, |newest| group.max(*newest));
-        if newest - group < GROUP_WINDOW && !self.opened.insert(group) {
-            return Err(Violation::Repeated);
+    /// Opens the part that begins with frame `first`. `start` is the first frame wanted of this group.
+    pub fn open(&mut self, group: u64, first: u32, start: u32) -> Result<(), Violation> {
+        let begins_part = first == start || first > start && first.is_multiple_of(PART_FRAMES);
+        if !begins_part || first >= MAX_FRAMES_PER_GROUP {
+            return Err(Violation::Position);
         }
-        self.opened.retain(|opened| newest - opened < GROUP_WINDOW);
+        let newest = self
+            .groups
+            .last_key_value()
+            .map_or(group, |(newest, _)| group.max(*newest));
+        if newest - group < GROUP_WINDOW {
+            let parts = self.groups.entry(group).or_insert_with(|| Parts {
+                opened: BTreeSet::new(),
+                next: start,
+            });
+            if !parts.opened.insert(first / PART_FRAMES) {
+                return Err(Violation::Repeated);
+            }
+        }
+        self.groups.retain(|group, _| newest - group < GROUP_WINDOW);
         Ok(())
+    }
+
+    /// Whether the part that begins with frame `first` can be passed on. `None` while earlier frames may still come,
+    /// false once they will not.
+    pub fn turn(&self, group: u64, first: u32) -> Option<bool> {
+        match self.groups.get(&group) {
+            Some(parts) if parts.next < first => None,
+            Some(parts) => Some(parts.next == first),
+            None => Some(true),
+        }
+    }
+
+    /// Records that the frames of a group before `next` were passed on, or with `None` that no more will be.
+    pub fn pass(&mut self, group: u64, next: Option<u32>) {
+        if let Some(parts) = self.groups.get_mut(&group) {
+            parts.next = next.unwrap_or(u32::MAX);
+        }
     }
 }
 
@@ -244,7 +280,7 @@ mod tests {
         payload: &[u8],
         now_us: u64,
     ) -> Result<Frame, Violation> {
-        GroupReader::new(track, 3, 0)
+        PartReader::new(track, 3, 0)
             .accept_header(
                 header
                     .try_into()
@@ -310,9 +346,7 @@ mod tests {
             .try_into()
             .expect("a frame header has a fixed length");
         assert_eq!(
-            GroupReader::new(track(), 4, 0)
-                .accept_header(raw, NOW)
-                .err(),
+            PartReader::new(track(), 4, 0).accept_header(raw, NOW).err(),
             Some(Violation::Signature)
         );
     }
@@ -353,7 +387,7 @@ mod tests {
     /// Everything here is correctly signed, so only the position and size checks can refuse it.
     #[test]
     fn signed_frames_out_of_place_are_refused() {
-        let accept = |reader: &mut GroupReader, frame: &Frame| {
+        let accept = |reader: &mut PartReader, frame: &Frame| {
             let raw = frame
                 .header()
                 .as_ref()
@@ -361,7 +395,7 @@ mod tests {
                 .expect("a frame header has a fixed length");
             reader.accept_header(raw, NOW).map(|_| ())
         };
-        let mut reader = GroupReader::new(track(), 3, 0);
+        let mut reader = PartReader::new(track(), 3, 0);
         assert_eq!(
             accept(&mut reader, &signed(position(1), b"")),
             Err(Violation::Position)
@@ -385,7 +419,7 @@ mod tests {
             Err(Violation::Position)
         );
 
-        reader = GroupReader::new(track(), 3, MAX_FRAMES_PER_GROUP);
+        reader = PartReader::new(track(), 3, MAX_FRAMES_PER_GROUP);
         assert_eq!(
             accept(&mut reader, &signed(position(MAX_FRAMES_PER_GROUP), b"")),
             Err(Violation::Position)
@@ -394,21 +428,33 @@ mod tests {
         let oversized = Bytes::from(vec![0; MAX_PAYLOAD as usize + 1]);
         let oversized = Frame::sign(&key(), &track(), position(0), oversized);
         assert_eq!(
-            accept(&mut GroupReader::new(track(), 3, 0), &oversized),
+            accept(&mut PartReader::new(track(), 3, 0), &oversized),
             Err(Violation::Oversized)
         );
     }
 
     #[test]
-    fn a_group_opens_once_per_connection() {
+    fn a_part_opens_once_per_connection() {
+        const NEXT: u32 = PART_FRAMES;
+
         let mut window = GroupWindow::default();
-        assert_eq!(window.open(100), Ok(()));
-        assert_eq!(window.open(99), Ok(()));
-        assert_eq!(window.open(100), Err(Violation::Repeated));
-        assert_eq!(window.open(u64::MAX), Ok(()));
+        assert_eq!(window.open(100, 0, 0), Ok(()));
+        assert_eq!(window.open(100, NEXT, 0), Ok(()));
+        assert_eq!(window.open(99, 0, 0), Ok(()));
+        assert_eq!(window.open(100, 0, 0), Err(Violation::Repeated));
+        assert_eq!(window.open(100, NEXT, 0), Err(Violation::Repeated));
+        // Parts that overlap would repeat frames.
+        assert_eq!(window.open(100, NEXT + 1, 0), Err(Violation::Position));
+        // A resumed group starts anywhere, but not before the frame that was asked for.
+        assert_eq!(window.open(101, NEXT + 1, NEXT + 1), Ok(()));
+        assert_eq!(window.open(101, NEXT, NEXT + 1), Err(Violation::Position));
+        assert_eq!(window.open(101, 2 * NEXT, NEXT + 1), Ok(()));
+        let beyond = MAX_FRAMES_PER_GROUP.next_multiple_of(PART_FRAMES);
+        assert_eq!(window.open(100, beyond, 0), Err(Violation::Position));
+        assert_eq!(window.open(u64::MAX, 0, 0), Ok(()));
         // Far behind now, so it may have been overtaken on the way.
-        assert_eq!(window.open(100), Ok(()));
-        assert_eq!(window.opened.len(), 1);
+        assert_eq!(window.open(100, 0, 0), Ok(()));
+        assert_eq!(window.groups.len(), 1);
     }
 
     /// What a node may still send is live for every honest receiver, a second later and with clocks as far apart as

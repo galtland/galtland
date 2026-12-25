@@ -3,22 +3,22 @@
 //! Messages other than frames.
 //!
 //! The node that dials opens one bidirectional stream and sends [`Request`]s; the other answers with [`Notice`]s. Each
-//! is a two-byte length followed by the body. A parent opens one unidirectional stream per group: a group header
-//! followed by frames.
+//! is a two-byte length followed by the body. A parent opens one unidirectional stream for each part of a group: a group
+//! header followed by the frames of that part.
 
 use std::net::{IpAddr, SocketAddr};
 
 use crate::id::{BroadcastId, ChannelId, PeerId, Track};
 use crate::link::{Candidate, MAX_ADDRS};
 
-pub const ALPN: &[u8] = b"galtland/swarm/2";
+pub const ALPN: &[u8] = b"galtland/swarm/3";
 /// Longest body of a control message. A notice with the longest path and most candidates fits.
 pub const MAX_CONTROL_LEN: usize = 2048;
 /// Longest path from the publisher to a node, both included.
 pub const MAX_PATH: usize = 32;
 /// Most peers named in one message besides the path.
 pub const MAX_NAMED: usize = 8;
-/// Encoded group header: track, group number and number of the first frame sent.
+/// Encoded group header: track, group number and number of the first frame in the stream.
 pub const GROUP_HEADER_LEN: usize = 1 + 8 + 4;
 
 /// What a node asks of one it dialed.
@@ -171,7 +171,7 @@ pub fn encode_group_header(track: u8, group: u64, first: u32) -> [u8; GROUP_HEAD
     out
 }
 
-/// Returns the track, the group and the number of the first frame sent.
+/// Returns the track, the group and the number of the first frame in the stream.
 pub fn decode_group_header(raw: [u8; GROUP_HEADER_LEN]) -> Option<(u8, u64, u32)> {
     let mut reader = Reader::new(&raw);
     let header = (reader.u8()?, reader.u64()?, reader.u32()?);

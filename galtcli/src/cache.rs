@@ -28,8 +28,8 @@ struct State {
 struct Group {
     frames: watch::Sender<Vec<Frame>>,
     bytes: usize,
-    /// Publisher's time of the first frame, and this node's when it came.
-    published_us: u64,
+    /// Publisher's time of the newest frame, and this node's when the first came.
+    newest_us: u64,
     arrived_us: u64,
 }
 
@@ -47,7 +47,7 @@ impl LiveCache {
                 let group = Group {
                     frames: watch::Sender::default(),
                     bytes: 0,
-                    published_us: position.timestamp_us,
+                    newest_us: position.timestamp_us,
                     arrived_us: now_us,
                 };
                 state.groups.insert(position.group, group);
@@ -56,6 +56,7 @@ impl LiveCache {
                 let is_next = group.frames.borrow().len() == position.frame as usize;
                 if is_next {
                     group.frames.send_modify(|frames| frames.push(frame));
+                    group.newest_us = position.timestamp_us;
                     group.bytes += bytes;
                     state.bytes += bytes;
                 }
@@ -114,13 +115,7 @@ impl State {
         };
         self.groups.len() > GROUP_WINDOW as usize
             || self.bytes > LiveCache::MAX_BYTES && self.groups.len() > 1
-            || oldest.is_expired(now_us)
-    }
-}
-
-impl Group {
-    fn is_expired(&self, now_us: u64) -> bool {
-        self.published_us.saturating_add(FORWARD_AGE_US) < now_us
+            || oldest.newest_us.saturating_add(FORWARD_AGE_US) < now_us
     }
 }
 
@@ -144,13 +139,11 @@ impl Updates {
         })
     }
 
-    /// The groups from `start` on that are still fit to send, and whether the broadcast has ended.
+    /// The groups held from `start` on, and whether the broadcast has ended.
     pub fn groups(&mut self, start: u64) -> (Vec<(u64, GroupFrames)>, bool) {
-        let now_us = now_us();
         let state = self.0.borrow_and_update();
         let groups = state.groups.range(start..);
         let groups = groups
-            .filter(|(_, group)| !group.is_expired(now_us))
             .map(|(number, group)| (*number, group.frames.subscribe()))
             .collect();
         (groups, state.finished)

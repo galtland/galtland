@@ -11,6 +11,9 @@ use crate::wire::Reader;
 pub const MAX_PAYLOAD: u32 = 1024 * 1024;
 /// Most frames in one group.
 pub const MAX_FRAMES_PER_GROUP: u32 = 1024;
+/// Frames in one part of a group. Each part travels on a stream of its own, so a frame is given up for its own age or
+/// that of a frame at most this many places before it.
+pub const PART_FRAMES: u32 = 5;
 /// Encoded frame header: number, timestamp, flags, payload length, payload hash, signature.
 pub const FRAME_HEADER_LEN: usize = 4 + 8 + 1 + 4 + 32 + 64;
 
@@ -49,6 +52,13 @@ pub struct Position {
     /// Publisher's clock, in microseconds since the Unix epoch.
     pub timestamp_us: u64,
     pub flags: Flags,
+}
+
+impl Position {
+    /// Whether this is the last frame of its part. A group's last part may be shorter than the others.
+    pub fn ends_part(self) -> bool {
+        self.flags.ends_group() || self.frame % PART_FRAMES == PART_FRAMES - 1
+    }
 }
 
 /// A frame header as claimed by a peer. Nothing in it is trusted before [`Header::verify`].

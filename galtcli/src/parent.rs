@@ -3,18 +3,19 @@
 //! A connection this node opened: ask another node to stand by or to send the stream, and verify what it sends.
 
 use std::pin::pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
-use galtcore::frame::{FRAME_HEADER_LEN, Frame};
+use galtcore::frame::{FRAME_HEADER_LEN, Frame, Position};
 use galtcore::id::Track;
 use galtcore::link::Candidate;
-use galtcore::receive::{GroupReader, GroupWindow, Violation};
+use galtcore::receive::{FORWARD_AGE_US, GroupWindow, PartReader, Violation};
 use galtcore::swarm::ParentId;
 use galtcore::wire::{ALPN, GROUP_HEADER_LEN, Notice, Request, decode_group_header};
 use iroh::endpoint::{Connection, ReadError, RecvStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::debug;
@@ -83,8 +84,8 @@ async fn talk(
     let mut answers = pin!(read_notices(&mut answers, id, events));
     write_control(&mut asking, &first.encode()).await?;
     let mut subscription = first.ask.subscribe.then_some(first);
-    let window = Arc::new(Mutex::new(GroupWindow::default()));
-    let mut groups = JoinSet::new();
+    let window = Arc::new(watch::Sender::new(GroupWindow::default()));
+    let mut parts = JoinSet::new();
     loop {
         tokio::select! {
             request = requests.recv() => {
@@ -103,9 +104,9 @@ async fn talk(
                     window: window.clone(),
                     events: events.clone(),
                 };
-                groups.spawn(reader.read_group(stream));
+                parts.spawn(reader.read_part(stream));
             }
-            Some(group) = groups.join_next() => group.context("a group reader crashed")??,
+            Some(part) = parts.join_next() => part.context("a stream reader crashed")??,
             error = unexpected_bi(conn) => return Err(error),
         }
     }
@@ -144,18 +145,18 @@ struct Reader {
     id: ParentId,
     track: Track,
     resume: Option<(u64, u32)>,
-    window: Arc<Mutex<GroupWindow>>,
+    window: Arc<watch::Sender<GroupWindow>>,
     events: mpsc::Sender<Event>,
 }
 
 impl Reader {
-    /// Reads one group stream. A reset is the parent skipping a late group, and no fault.
-    async fn read_group(self, mut stream: RecvStream) -> Result<(), SessionError> {
-        match self.read_frames(&mut stream).await {
+    /// Reads one stream. A reset is the parent giving up frames that are late, and no fault.
+    async fn read_part(self, mut stream: RecvStream) -> Result<(), SessionError> {
+        match self.read_stream(&mut stream).await {
             Err(SessionError::Lost(error))
                 if matches!(error.downcast_ref(), Some(ReadError::Reset(_))) =>
             {
-                debug!("the parent skipped a group");
+                debug!("the parent gave up a part of a group");
                 Ok(())
             }
             Err(SessionError::Violation(violation)) if violation.is_publishers() => {
@@ -166,7 +167,7 @@ impl Reader {
         }
     }
 
-    async fn read_frames(&self, stream: &mut RecvStream) -> Result<(), SessionError> {
+    async fn read_stream(&self, stream: &mut RecvStream) -> Result<(), SessionError> {
         let mut raw = [0; GROUP_HEADER_LEN];
         read_exact(stream, &mut raw).await?;
         let (track, group, first) = decode_group_header(raw).ok_or(Violation::Malformed)?;
@@ -174,15 +175,44 @@ impl Reader {
             return Err(Violation::Malformed.into());
         }
         let resume = self.resume.filter(|(resumed, _)| *resumed == group);
-        if first != resume.map_or(0, |(_, frame)| frame) {
-            return Err(Violation::Position.into());
-        }
+        let start = resume.map_or(0, |(_, frame)| frame);
+        let mut opened = Ok(());
         self.window
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .open(group)?;
+            .send_modify(|window| opened = window.open(group, first, start));
+        opened?;
+        if !self.wait_for_turn(group, first).await {
+            debug!("ignoring a part of a group with a hole before it");
+            return Ok(());
+        }
+        let read = self.read_frames(stream, group, first).await;
+        let next = read.as_ref().ok().copied().flatten();
+        self.window.send_modify(|window| window.pass(group, next));
+        read?;
+        match stream.read(&mut [0]).await {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(Violation::Position.into()),
+            Err(error) => Err(SessionError::Lost(error.into())),
+        }
+    }
 
-        let mut reader = GroupReader::new(self.track, group, first);
+    /// Waits until the frames before `first` were passed on. Returns whether they were.
+    async fn wait_for_turn(&self, group: u64, first: u32) -> bool {
+        let mut window = self.window.subscribe();
+        let turn = window.wait_for(|window| window.turn(group, first).is_some());
+        // No honest parent still sends what is older than this part by the end of this time.
+        let turn = timeout(Duration::from_micros(FORWARD_AGE_US), turn).await;
+        matches!(turn, Ok(Ok(window)) if window.turn(group, first) == Some(true))
+    }
+
+    /// Reads and reports the frames of a part. Returns the number of the one after it, if the group has more.
+    async fn read_frames(
+        &self,
+        stream: &mut RecvStream,
+        group: u64,
+        first: u32,
+    ) -> Result<Option<u32>, SessionError> {
+        let mut reader = PartReader::new(self.track, group, first);
+        let mut next = Some(first);
         while !reader.ended() {
             let mut raw = [0; FRAME_HEADER_LEN];
             read_exact(stream, &mut raw).await?;
@@ -191,12 +221,14 @@ impl Reader {
             let mut payload = vec![0; header.payload_len()];
             read_exact(stream, &mut payload).await?;
             let frame: Frame = header.with_payload(payload.into())?;
+            let Position {
+                frame: number,
+                flags,
+                ..
+            } = frame.position();
+            next = (!flags.ends_group()).then_some(number + 1);
             report(&self.events, Event::Frame { id: self.id, frame }).await?;
         }
-        match stream.read(&mut [0]).await {
-            Ok(None) => Ok(()),
-            Ok(Some(_)) => Err(Violation::Position.into()),
-            Err(error) => Err(SessionError::Lost(error.into())),
-        }
+        Ok(next)
     }
 }
