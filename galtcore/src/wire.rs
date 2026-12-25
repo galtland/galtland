@@ -278,12 +278,29 @@ impl<'a> Reader<'a> {
         self.array().map(u8::from_be_bytes)
     }
 
+    pub(crate) fn u16(&mut self) -> Option<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+
     pub(crate) fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_be_bytes)
     }
 
     pub(crate) fn u64(&mut self) -> Option<u64> {
         self.array().map(u64::from_be_bytes)
+    }
+
+    /// As many bytes as the number before them says.
+    pub(crate) fn u16_prefixed(&mut self) -> Option<&'a [u8]> {
+        let len = self.u16()?;
+        let (head, tail) = self.0.split_at_checked(len.into())?;
+        self.0 = tail;
+        Some(head)
+    }
+
+    /// Everything that is left.
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        self.0
     }
 
     fn bool(&mut self) -> Option<bool> {
@@ -329,7 +346,7 @@ impl<'a> Reader<'a> {
                 6 => self.array::<16>()?.into(),
                 _ => return None,
             };
-            Some(SocketAddr::new(ip, self.array().map(u16::from_be_bytes)?))
+            Some(SocketAddr::new(ip, self.u16()?))
         };
         (0..count).map(addr).collect()
     }

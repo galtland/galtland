@@ -41,6 +41,11 @@ impl ChannelKey {
     pub fn id(&self) -> ChannelId {
         ChannelId(self.0.verifying_key().to_bytes())
     }
+
+    /// Another secret that stays the same for this channel, and does not give the key away.
+    pub fn derive(&self, purpose: &str) -> [u8; 32] {
+        blake3::derive_key(purpose, self.0.as_bytes())
+    }
 }
 
 impl RelayId {

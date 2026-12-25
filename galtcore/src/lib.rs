@@ -6,6 +6,7 @@
 pub mod frame;
 pub mod id;
 pub mod link;
+pub mod media;
 pub mod peers;
 pub mod random;
 pub mod receive;
