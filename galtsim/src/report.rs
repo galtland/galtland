@@ -10,12 +10,14 @@ use serde::Serialize;
 use crate::Verdict;
 use crate::host::HostReport;
 use crate::measure::{Delays, Delivery, Entry, NodeLog, delivery, longest_hole_us};
-use crate::network::Link;
+use crate::network::{Access, Link};
 use crate::swarm::{FRAMES_PER_SECOND, Node, Scenario};
 
 const MAX_DELAY_P95_US: u64 = 2_000_000;
 const MAX_UPLOAD_OVER_PAYLOAD: f64 = 3.0;
 const MAX_GAP_US: u64 = 2_000_000;
+/// What two nodes send through a relay to find a direct path: 17 to 23 kB without loss, measured without any media.
+const INTRODUCTION_BYTES: u64 = 30_000;
 
 pub struct Observations {
     pub host: HostReport,
@@ -24,6 +26,18 @@ pub struct Observations {
     /// Bytes on the publisher's interface over time.
     pub upload: Vec<(u64, u64)>,
     pub silenced: Vec<Silenced>,
+    /// If there are relays.
+    pub relayed: Option<Relayed>,
+}
+
+/// What the relays carried from node to node, by their own count.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Relayed {
+    pub in_window_bytes: u64,
+    /// From the start of the run to its end.
+    pub total_bytes: u64,
+    /// How often two nodes connected through a relay, by the nodes' count.
+    pub introductions: usize,
 }
 
 /// Viewers that were cut off at the same moment, by index.
@@ -48,6 +62,7 @@ struct Report {
     depth: BTreeMap<usize, usize>,
     silenced: Vec<SilencedReport>,
     attacks: Vec<AttackReport>,
+    relayed: Option<Relayed>,
     viewers: Vec<ViewerReport>,
 }
 
@@ -76,6 +91,7 @@ struct ViewerReport {
     name: String,
     peer: String,
     link: Link,
+    access: Access,
     hostile: Option<&'static str>,
     was_silenced: bool,
     /// From starting the program to its first verified frame.
@@ -130,6 +146,7 @@ pub fn judge(
         viewers,
         upload,
         silenced,
+        relayed,
     } = observations;
     let window_us = match &upload[..] {
         [(start, _), .., (end, _)] => *start..*end,
@@ -140,7 +157,10 @@ pub fn judge(
     let logs = viewers.iter().map(Node::log);
     let logs = logs.collect::<anyhow::Result<Vec<_>>>()?;
 
-    let was_silenced = |index| silenced.iter().any(|event| event.nodes.contains(&index));
+    let was_silenced = |index| {
+        let mut events = silenced.iter();
+        events.any(|event| window_us.contains(&event.at_us) && event.nodes.contains(&index))
+    };
     let judged: Vec<usize> = (0..viewers.len())
         .filter(|index| viewers[*index].hostile.is_none() && !was_silenced(*index))
         .collect();
@@ -156,6 +176,7 @@ pub fn judge(
                 name: viewer.name.clone(),
                 peer: log.peer.clone(),
                 link: viewer.link,
+                access: viewer.access,
                 hostile: viewer.hostile,
                 was_silenced: was_silenced(index),
                 startup_us: first.map(|first| first.logged_us - viewer.started_us),
@@ -219,7 +240,11 @@ pub fn judge(
         check("the publisher stayed within its link", valid[0], true),
         check("the host kept up", valid[1], true),
         // While nodes vanish, the frame gap is judged instead.
-        check("full stream", full_stream != is_control, !has_silence),
+        check(
+            "full stream",
+            full_stream != is_control,
+            !scenario.disturbs_window(),
+        ),
         check(
             "95% of frames within 2 s",
             delay.p95_us.is_some_and(|p95| p95 < MAX_DELAY_P95_US),
@@ -241,6 +266,13 @@ pub fn judge(
                 .flat_map(|event| &event.gaps_us)
                 .all(|gap| *gap <= MAX_GAP_US),
             has_silence,
+        ),
+        check(
+            "no media went through a relay",
+            relayed.is_none_or(|relayed| {
+                relayed.total_bytes <= relayed.introductions as u64 * INTRODUCTION_BYTES
+            }),
+            relayed.is_some(),
         ),
         check(
             "no bad frame was played",
@@ -292,6 +324,7 @@ pub fn judge(
         depth: depths,
         silenced,
         attacks,
+        relayed: *relayed,
         viewers: reports,
     };
     println!(
@@ -310,6 +343,9 @@ pub fn judge(
             event.below,
             event.gap
         );
+    }
+    if let Some(relayed) = &report.relayed {
+        println!("{relayed:?}");
     }
     for attack in &report.attacks {
         println!("{attack:?}");

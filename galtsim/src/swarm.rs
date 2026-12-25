@@ -15,8 +15,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::host::HostProbe;
 use crate::measure::{DEADLINE_US, NodeLog};
-use crate::network::{Link, Network, sent_bytes, silence};
-use crate::report::{Observations, Silenced, judge};
+use crate::network::{Access, Link, Network, sent_bytes, silence};
+use crate::relay::Relay;
+use crate::report::{Observations, Relayed, Silenced, judge};
 use crate::{Verdict, now_us};
 
 pub const FRAMES_PER_SECOND: u32 = 30;
@@ -33,6 +34,16 @@ const LEECH_UP_KBIT: u32 = 1_000;
 const JOIN_WITHIN: Duration = Duration::from_secs(10);
 const BEHAVIOURS: [&str; 5] = ["alter", "reorder", "replay", "forge", "stall"];
 
+/// Which nodes go silent. All have at least two children.
+#[derive(Clone, Copy)]
+enum Silence {
+    /// This many, wherever they are.
+    Any(usize),
+    /// One that has its stream from another viewer. Those below a child of the publisher take any pause for an attack,
+    /// so they get away in time even if nobody notices silence as such.
+    Deep,
+}
+
 pub struct Scenario {
     pub viewers: usize,
     /// Viewers start at random times within this span.
@@ -48,8 +59,11 @@ pub struct Scenario {
     hostile: bool,
     /// Whether two of those hold the publisher's slots, one of them the one that withholds.
     hostile_top: bool,
-    /// In which second of the measured window how many nodes with children go silent.
-    silence: &'static [(u64, usize)],
+    /// How many seconds after the measured window opens which nodes go silent. If that is after the window, only the
+    /// gaps are judged.
+    silence: &'static [(u64, Silence)],
+    /// What viewers are behind. If there is anything, the publisher is behind a home router, and there are two relays.
+    routers: &'static [(Access, usize)],
     /// Whether the full-stream check must fail instead.
     pub is_control: bool,
 }
@@ -93,13 +107,28 @@ impl Scenario {
             hostile: false,
             hostile_top: false,
             silence: &[],
+            routers: &[],
             is_control: false,
         }
     }
 
     pub fn vanish() -> Self {
         Self {
-            silence: &[(10, 1), (35, 5)],
+            silence: &[(10, Silence::Deep), (35, Silence::Any(5))],
+            ..Self::base()
+        }
+    }
+
+    pub fn nat() -> Self {
+        Self {
+            viewers: 20,
+            silence: &[(66, Silence::Any(1))],
+            routers: &[
+                (Access::Home, 12),
+                (Access::Carrier, 4),
+                (Access::Symmetric, 2),
+                (Access::Public, 2),
+            ],
             ..Self::base()
         }
     }
@@ -113,7 +142,12 @@ impl Scenario {
 
     /// Whether delay is judged. The owner's limit is for swarms where everyone does their part.
     pub fn judges_delay(&self) -> bool {
-        !self.is_control && self.leeches == 0 && !self.hostile && self.silence.is_empty()
+        !self.is_control && self.leeches == 0 && !self.hostile && !self.disturbs_window()
+    }
+
+    /// Whether nodes go silent while the full stream is measured.
+    pub fn disturbs_window(&self) -> bool {
+        self.silence.iter().any(|(at, _)| *at <= self.measure_s)
     }
 
     pub fn hostile() -> Self {
@@ -134,6 +168,7 @@ impl Scenario {
 pub struct Node {
     pub name: String,
     pub link: Link,
+    pub access: Access,
     /// Whether it is able to turn hostile, and what it did if so.
     can_turn: bool,
     pub hostile: Option<&'static str>,
@@ -150,12 +185,19 @@ pub struct Node {
 }
 
 impl Node {
-    async fn new(network: &Network, name: String, link: Link, dir: &Path) -> anyhow::Result<Self> {
-        let device = network.add(&name, link).await?;
+    async fn new(
+        network: &Network,
+        name: String,
+        link: Link,
+        access: Access,
+        dir: &Path,
+    ) -> anyhow::Result<Self> {
+        let device = network.add_behind(&name, link, access).await?;
         let path = dir.join(&name);
         Ok(Self {
             name,
             link,
+            access,
             can_turn: false,
             hostile: None,
             started_us: 0,
@@ -172,9 +214,10 @@ impl Node {
         let mut command = Command::new(program);
         command
             .args(args)
-            .args(["--no-offload", "--no-relay"])
+            .arg("--no-offload")
             .args(["--log", "/dev/stdout"]);
         command
+            .env("RUST_LOG", "warn,galtcli=debug")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -189,7 +232,7 @@ impl Node {
 
     /// The first line the publisher prints. Its log follows.
     async fn link(&self) -> anyhow::Result<String> {
-        let printed = timeout(Duration::from_secs(10), async {
+        let printed = timeout(Duration::from_secs(15), async {
             loop {
                 if let Some((link, _)) = self.stdout.text().split_once('\n') {
                     return link.to_owned();
@@ -213,6 +256,11 @@ impl Node {
 
     fn has_frames(&self) -> bool {
         self.stdout.contains(b"\nframe,")
+    }
+
+    /// How often a relay connected it to another node.
+    pub fn introductions(&self) -> usize {
+        self.stderr.text().matches("a relay introduced").count()
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -288,14 +336,30 @@ pub async fn run(
     const CAN_TURN: usize = 4 * BEHAVIOURS.len();
     /// The publisher's children are among the first to join.
     const EARLY: usize = 5;
+    /// How long to watch the others after a node went silent.
+    const RECOVERY_S: u64 = 20;
 
     let mut random = Random(seed);
     let network = Network::new().await?;
-    let mut publisher = Node::new(&network, "publisher".into(), PUBLISHER, dir).await?;
+    let mut routers: Vec<Access> = scenario
+        .routers
+        .iter()
+        .flat_map(|(access, count)| std::iter::repeat_n(*access, *count))
+        .collect();
+    random.shuffle(&mut routers);
+    let mut relays = Vec::new();
+    let mut access = Access::Public;
+    if !routers.is_empty() {
+        relays.push(Relay::start(&network, "relay0", 10, dir).await?);
+        relays.push(Relay::start(&network, "relay1", 30, dir).await?);
+        access = Access::Home;
+    }
+    let mut publisher = Node::new(&network, "publisher".into(), PUBLISHER, access, dir).await?;
     let mut viewers = Vec::new();
     let links = viewer_links(scenario, &mut random);
     for (index, link) in links.into_iter().enumerate() {
-        viewers.push(Node::new(&network, format!("viewer{index:02}"), link, dir).await?);
+        let access = routers.get(index).copied().unwrap_or(Access::Public);
+        viewers.push(Node::new(&network, format!("viewer{index:02}"), link, access, dir).await?);
     }
     let mut order: Vec<usize> = (0..scenario.viewers).collect();
     random.shuffle(&mut order);
@@ -316,7 +380,15 @@ pub async fn run(
         FRAMES_PER_SECOND.to_string(),
         scenario.publisher_claims_kbit.to_string(),
     );
-    let args = [
+    let mut relay_args = Vec::new();
+    for relay in &relays {
+        let ca = relay.ca.to_str().context("paths are plain text")?;
+        relay_args.extend(["--relay", &relay.url, "--relay-ca", ca]);
+    }
+    if relays.is_empty() {
+        relay_args.push("--no-relay");
+    }
+    let mut args = vec![
         "publish",
         "--bitrate",
         &bitrate,
@@ -325,6 +397,7 @@ pub async fn run(
         "--upload-kbit",
         &claim,
     ];
+    args.extend(&relay_args);
     publisher.start(galt, &args)?;
     let link = publisher.link().await?;
     let start = Instant::now();
@@ -342,6 +415,7 @@ pub async fn run(
             viewer.start(&hostile_program, &args)?;
         } else {
             args.insert(0, "watch");
+            args.extend(&relay_args);
             viewer.start(galt, &args)?;
         }
     }
@@ -357,24 +431,33 @@ pub async fn run(
     for viewer in &mut viewers {
         viewer.sent_bytes = sent_bytes(&viewer.device)?;
     }
+    let relayed = || relays.iter().map(Relay::relayed_bytes).sum::<u64>();
+    let relayed_before = relayed();
+    let mut relayed_in_window = 0;
     let measuring = Instant::now();
     let mut silenced: Vec<Silenced> = Vec::new();
     let mut plans = scenario.silence.iter();
     let mut plan = plans.next();
-    for second in 1..=scenario.measure_s {
+    let last_silence = scenario.silence.last().map_or(0, |(at, _)| at + RECOVERY_S);
+    for second in 1..=scenario.measure_s.max(last_silence) {
         sleep_until(measuring + Duration::from_secs(second)).await;
-        upload.push((now_us(), sent_bytes(&publisher.device)?));
-        if let Some((_, count)) = plan.filter(|(at, _)| *at <= second) {
-            silenced.push(silence_parents(&viewers, &silenced, *count, &mut random).await?);
+        if second <= scenario.measure_s {
+            upload.push((now_us(), sent_bytes(&publisher.device)?));
+        }
+        if second == scenario.measure_s {
+            relayed_in_window = relayed() - relayed_before;
+            for viewer in &mut viewers {
+                viewer.sent_bytes = sent_bytes(&viewer.device)? - viewer.sent_bytes;
+            }
+        }
+        if let Some((_, which)) = plan.filter(|(at, _)| *at <= second) {
+            silenced.push(silence_parents(&viewers, &silenced, *which, &mut random).await?);
             plan = plans.next();
         }
         if scenario.hostile && second == TURN_AT {
             let top = scenario.hostile_top.then(|| publisher.log());
             turn_parents(&mut viewers, top.transpose()?, &mut random)?;
         }
-    }
-    for viewer in &mut viewers {
-        viewer.sent_bytes = sent_bytes(&viewer.device)? - viewer.sent_bytes;
     }
     sleep(Duration::from_micros(DEADLINE_US)).await;
     for node in viewers.iter_mut().chain([&mut publisher]) {
@@ -386,6 +469,7 @@ pub async fn run(
         }
         node.save()?;
     }
+    let introductions = viewers.iter().map(Node::introductions).sum();
     judge(
         scenario,
         &Observations {
@@ -394,6 +478,11 @@ pub async fn run(
             viewers,
             upload,
             silenced,
+            relayed: (!relays.is_empty()).then_some(Relayed {
+                in_window_bytes: relayed_in_window,
+                total_bytes: relayed(),
+                introductions,
+            }),
         },
     )
 }
@@ -463,24 +552,29 @@ fn turn_parents(
     Ok(())
 }
 
-/// Cuts off `count` random viewers that serve at least two others, and notes who hangs below them.
+/// Cuts off random viewers that serve at least two others, and notes who hangs below them.
 async fn silence_parents(
     viewers: &[Node],
     earlier: &[Silenced],
-    count: usize,
+    which: Silence,
     random: &mut Random,
 ) -> anyhow::Result<Silenced> {
     let tree = Tree::read(viewers)?;
+    let (count, is_deep) = match which {
+        Silence::Any(count) => (count, false),
+        Silence::Deep => (1, true),
+    };
     let gone = |index: &usize| earlier.iter().any(|event| event.nodes.contains(index));
     let children = |parent| tree.children(parent).filter(|index| !gone(index));
     let mut parents: Vec<usize> = (0..viewers.len())
         .filter(|index| !gone(index) && children(*index).count() >= 2)
+        .filter(|index| !is_deep || tree.parents[*index].is_some())
         .collect();
     random.shuffle(&mut parents);
     parents.truncate(count);
     anyhow::ensure!(
         parents.len() == count,
-        "fewer than {count} viewers have two children"
+        "fewer than {count} such viewers have two children"
     );
 
     let mut below = Vec::new();

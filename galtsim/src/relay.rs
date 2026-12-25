@@ -12,7 +12,7 @@ use crate::network::{Link, Network};
 /// An iroh relay server on a public address of the simulated network.
 pub struct Relay {
     /// Stops when dropped.
-    _server: Server,
+    server: Server,
     pub url: String,
     /// Certificate that nodes have to trust.
     pub ca: PathBuf,
@@ -58,9 +58,14 @@ impl Relay {
         )));
         let server = device.spawn(async move |_| Server::spawn(config).await)?;
         Ok(Self {
-            _server: server.await??,
+            server: server.await??,
             url: format!("https://{ip}/"),
             ca,
         })
+    }
+
+    /// Bytes that nodes sent to each other through this relay so far, by its own count.
+    pub fn relayed_bytes(&self) -> u64 {
+        self.server.metrics().server.bytes_recv.get()
     }
 }

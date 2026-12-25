@@ -54,6 +54,8 @@ enum Name {
     Base,
     /// One node with children goes silent, later five at once.
     Vanish,
+    /// Which routers let two nodes connect directly. Then 20 viewers behind such routers, and one that goes silent.
+    Nat,
     /// 10 of the 50 viewers have no upload to give and join first.
     Leeches,
     /// 5 of the 50 viewers alter, reorder, replay, forge and withhold.
@@ -114,6 +116,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::Tree => swarm::run(&Scenario::tree(), seed, &galt, &dir).await?,
         Name::Base => swarm::run(&Scenario::base(), seed, &galt, &dir).await?,
         Name::Vanish => swarm::run(&Scenario::vanish(), seed, &galt, &dir).await?,
+        Name::Nat => {
+            let (pairs_verdict, pairs) = pairs::run(seed, &dir).await?;
+            let (verdict, swarm) = swarm::run(&Scenario::nat(), seed, &galt, &dir).await?;
+            let verdict = if pairs_verdict == Verdict::Pass {
+                verdict
+            } else {
+                pairs_verdict
+            };
+            (verdict, serde_json::json!({"pairs": pairs, "swarm": swarm}))
+        }
         Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
         Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
         Name::HostileTop => swarm::run(&Scenario::hostile_top(), seed, &galt, &dir).await?,

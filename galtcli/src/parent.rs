@@ -23,7 +23,7 @@ use tracing::debug;
 
 use crate::net::{
     CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, becomes_relayed,
-    is_direct, now_us, read_control, read_exact, unexpected_bi, write_control,
+    is_direct, now_us, peer_id, read_control, read_exact, unexpected_bi, write_control,
 };
 use crate::node::Event;
 use crate::relays::Relays;
@@ -98,6 +98,9 @@ async fn talk(
     mut requests: mpsc::UnboundedReceiver<Request>,
     events: &mpsc::Sender<Event>,
 ) -> Result<(), SessionError> {
+    if !is_direct(conn) {
+        debug!("a relay introduced this node to {:?}", peer_id(conn));
+    }
     let (mut asking, answers) = conn
         .open_bi()
         .await
