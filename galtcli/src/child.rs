@@ -21,8 +21,8 @@ use tracing::debug;
 
 use crate::cache::{GroupFrames, LiveCache, Updates};
 use crate::net::{
-    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, becomes_relayed,
-    direct_addr, now_us, peer_id, read_control, unexpected_bi, unexpected_uni, write_control,
+    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, direct_addr, now_us,
+    peer_id, read_control, stops_being_direct, unexpected_bi, unexpected_uni, write_control,
 };
 use crate::node::Event;
 
@@ -237,7 +237,7 @@ async fn serve(
     tokio::select! {
         // First, because each packet that is sent afterwards may go through the relay.
         biased;
-        () = becomes_relayed(conn) => Err(anyhow::anyhow!("the direct path is gone").into()),
+        () = stops_being_direct(conn) => Err(anyhow::anyhow!("the direct path is gone").into()),
         sent = send_groups(conn, shared, resume, begin, end_before) => sent,
     }
 }

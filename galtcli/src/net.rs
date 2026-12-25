@@ -126,28 +126,26 @@ pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
 }
 
 pub fn is_direct(conn: &Connection) -> bool {
-    conn.paths().iter().any(|path| is_in_use(&path, true))
+    conn.paths().iter().any(|path| carries_directly(&path))
 }
 
-fn is_in_use(path: &Path<'_>, is_direct: bool) -> bool {
-    path.is_selected() && path.is_ip() == is_direct
+fn carries_directly(path: &Path<'_>) -> bool {
+    path.is_selected() && path.is_ip()
 }
 
 /// Waits until packets go straight to the peer.
 pub async fn becomes_direct(conn: &Connection) {
-    wait_for_path(conn, true).await;
-}
-
-/// Waits until packets go through a relay.
-pub async fn becomes_relayed(conn: &Connection) {
-    wait_for_path(conn, false).await;
-}
-
-async fn wait_for_path(conn: &Connection, is_direct: bool) {
     let mut paths = conn.paths_stream();
-    let path = paths.wait_any(|path| is_in_use(path, is_direct)).await;
-    if path.is_none() {
+    if paths.wait_any(carries_directly).await.is_none() {
         // The connection ended, which others notice.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Waits until packets go through a relay, or nowhere: right after a change of network a connection can have no path.
+pub async fn stops_being_direct(conn: &Connection) {
+    let mut paths = conn.paths_stream();
+    if paths.wait_none(carries_directly).await.is_none() {
         std::future::pending::<()>().await;
     }
 }

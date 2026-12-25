@@ -22,8 +22,8 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use crate::net::{
-    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, becomes_relayed,
-    is_direct, now_us, peer_id, read_control, read_exact, unexpected_bi, write_control,
+    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, is_direct, now_us,
+    peer_id, read_control, read_exact, stops_being_direct, unexpected_bi, write_control,
 };
 use crate::node::Event;
 use crate::relays::Relays;
@@ -185,7 +185,7 @@ async fn talk(
                     None => {}
                 }
             }
-            () = becomes_relayed(conn), if was_direct => {
+            () = stops_being_direct(conn), if was_direct => {
                 return Err(anyhow::anyhow!("the direct path is gone").into());
             }
             // The first answer tells whether the clocks agree, by which frames are judged.

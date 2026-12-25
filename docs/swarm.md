@@ -62,7 +62,7 @@ messages on. Then both send, and the connection moves to the direct path. The ir
   that up in its list and ignores what it does not find. So nobody can make it connect to a server of their choice.
 - **No media through relays.** Over a relayed connection a node only asks whether there is a slot, which reserves
   nothing. It asks for the stream once the path is direct. The parent waits for the direct path as well before it
-  sends, and either side ends the session when the path becomes relayed. A standby counts once its path is direct.
+  sends, and either side ends the session when it no longer is. A standby counts once its path is direct.
 - **Reach.** A node learns from the relays how others see it. It is **open** if its public address is its own,
   **confined** if its router uses another port for each destination (symmetric NAT), and **usual** otherwise. A confined
   node can have a direct path only to an open one. Nodes do not refer it to others, and it serves nobody.
