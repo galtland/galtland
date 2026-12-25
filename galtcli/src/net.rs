@@ -9,7 +9,8 @@ use galtcore::id::{PeerId, RelayId};
 use galtcore::receive::Violation;
 use galtcore::wire::{ALPN, MAX_CONTROL_LEN, Reach};
 use iroh::endpoint::{
-    Connection, Path, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
+    AckFrequencyConfig, Connection, Path, QuicTransportConfig, ReadExactError, RecvStream,
+    SendStream, VarInt, presets,
 };
 use iroh::unstable_net_report::NetReport;
 use iroh::{Endpoint, TransportAddr, Watcher};
@@ -62,7 +63,12 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     /// The path that carries the connection is never quiet. This is for the relayed one behind it.
     const PATH_KEEP_ALIVE: Duration = Duration::from_secs(5);
 
+    // By default every second packet is acknowledged, which is nearly all that a viewer without children sends. A gap in
+    // the packets is still reported at once.
+    let mut acks = AckFrequencyConfig::default();
+    acks.ack_eliciting_threshold(9u8.into());
     let transport = QuicTransportConfig::builder()
+        .ack_frequency_config(Some(acks))
         .max_idle_timeout(Some(IDLE.try_into()?))
         .default_path_max_idle_timeout(IDLE)
         .keep_alive_interval(KEEP_ALIVE)
