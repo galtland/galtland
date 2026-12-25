@@ -63,12 +63,16 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     const KEEP_ALIVE: Duration = Duration::from_secs(1);
     /// The path that carries the connection is never quiet. This is for the relayed one behind it.
     const PATH_KEEP_ALIVE: Duration = Duration::from_secs(5);
+    /// A packet that is lost before the round trip of a path was measured is sent again after three times this, and once
+    /// more after nine times. By default the first repeat takes a second. iroh uses this value towards relays.
+    const EXPECTED_ROUND_TRIP: Duration = Duration::from_millis(111);
 
     // By default every second packet is acknowledged, which is nearly all that a viewer without children sends. A gap in
     // the packets is still reported at once.
     let mut acks = AckFrequencyConfig::default();
     acks.ack_eliciting_threshold(9u8.into());
     let transport = QuicTransportConfig::builder()
+        .initial_rtt(EXPECTED_ROUND_TRIP)
         .ack_frequency_config(Some(acks))
         .max_idle_timeout(Some(IDLE.try_into()?))
         .default_path_max_idle_timeout(IDLE)
