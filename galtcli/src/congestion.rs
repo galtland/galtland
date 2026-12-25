@@ -12,9 +12,24 @@ use std::time::Instant;
 use iroh::endpoint::{Controller, ControllerFactory, ControllerMetrics, RttEstimator};
 use noq_proto::congestion::CubicConfig;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LossTolerantConfig {
     cubic: Arc<CubicConfig>,
+}
+
+impl Default for LossTolerantConfig {
+    fn default() -> Self {
+        /// A tenth of a second at 10 Mbit/s, or two large first frames. A node takes a child only if its upload has
+        /// room for one more copy, so there is no rate to find out from next to nothing. Starting there put every new
+        /// child about a second behind, and its own children further.
+        const INITIAL_WINDOW: u64 = 128 * 1024;
+
+        let mut cubic = CubicConfig::default();
+        cubic.initial_window(INITIAL_WINDOW);
+        Self {
+            cubic: Arc::new(cubic),
+        }
+    }
 }
 
 impl ControllerFactory for LossTolerantConfig {
@@ -55,10 +70,15 @@ impl RecentLoss {
         }
     }
 
-    /// Records a loss. Returns whether there is too much of it to be chance.
+    /// Records a loss. Returns whether there is too much of it to be chance. That uses the evidence up: otherwise each
+    /// of the chance losses right after a real one would slow the sender down again.
     fn on_loss(&mut self, bytes: u64) -> bool {
         self.lost += bytes;
-        self.lost > self.acked.max(Self::MEMORY) / Self::TOLERATED
+        let is_heavy = self.lost > self.acked.max(Self::MEMORY) / Self::TOLERATED;
+        if is_heavy {
+            self.lost = 0;
+        }
+        is_heavy
     }
 }
 
@@ -147,15 +167,16 @@ mod tests {
     fn only_heavy_loss_is_congestion() {
         let mut recent = RecentLoss::default();
         assert_eq!(congestion_events(&mut recent, 200, 20_000), 0);
-        assert!(congestion_events(&mut recent, 20, 20_000) > 500);
-        // A link that recovers is trusted again.
-        congestion_events(&mut recent, 200, 5_000);
+        assert!(congestion_events(&mut recent, 20, 20_000) > 50);
+        // A link that recovers is trusted again at once.
         assert_eq!(congestion_events(&mut recent, 200, 20_000), 0);
     }
 
     #[test]
-    fn a_burst_is_congestion_even_on_a_new_connection() {
+    fn a_burst_is_congestion_once() {
         let mut recent = RecentLoss::default();
+        assert!(!recent.on_loss(PACKET));
+        assert!(recent.on_loss(20 * PACKET));
         assert!(!recent.on_loss(PACKET));
         assert!(recent.on_loss(20 * PACKET));
     }
