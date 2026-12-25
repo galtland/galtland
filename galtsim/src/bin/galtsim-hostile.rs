@@ -13,7 +13,7 @@ use galtcli::child::{GroupJob, send_group};
 use galtcli::log::Log;
 use galtcli::net::{CLOSE_VIOLATION, NetConfig, bind, now_us, peer_id};
 use galtcli::node::{self, Config, MEDIA_TRACK};
-use galtcore::frame::{Frame, Position};
+use galtcore::frame::{Frame, PART_FRAMES, Position};
 use galtcore::id::{ChannelKey, Track};
 use galtcore::link::Link;
 use galtcore::wire::encode_group_header;
@@ -44,7 +44,7 @@ enum Behaviour {
     Alter,
     /// Swap two frames.
     Reorder,
-    /// Send a part of a group again.
+    /// Send the first part of a group again when the group is over.
     Replay,
     /// Sign a frame with another key.
     Forge,
@@ -98,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     .await
 }
 
-/// Spoils frames 5 and 6 of what it sends of a group, or repeats its first part, so that the child has something to play
+/// Spoils frames 5 and 6 of what it sends of a group, or repeats what it sent, so that the child has something to play
 /// first.
 async fn attack(
     behaviour: Behaviour,
@@ -124,8 +124,7 @@ async fn attack(
     let spoiled = first + SPOILED;
     let mut has_attacked = false;
     let mut stream = open(&conn, track, group, first).await?;
-    // What the stream carried so far, and the number of its first frame.
-    let (mut sent, mut start) = (Vec::new(), first);
+    let mut sent = Vec::new();
     for next in first.. {
         let ready = if next == spoiled { next + 1 } else { next };
         let held = frames.wait_for(|frames| {
@@ -158,22 +157,23 @@ async fn attack(
         let position = held[next].position();
         if position.ends_part() {
             let _ = stream.finish();
-            if behaviour == Behaviour::Replay
-                && let Ok(mut again) = open(&conn, track, group, start).await
-            {
-                has_attacked = true;
-                let _ = again.write_all(&sent.concat()).await;
-                let _ = again.finish();
-            }
             if position.flags.ends_group() {
                 break;
             }
-            (sent, start) = (Vec::new(), next + 1);
-            match open(&conn, track, group, start).await {
+            match open(&conn, track, group, next + 1).await {
                 Ok(next) => stream = next,
                 Err(_) => break,
             }
         }
+    }
+    if behaviour == Behaviour::Replay
+        && let Ok(mut again) = open(&conn, track, group, first).await
+    {
+        has_attacked = true;
+        sent.truncate(PART_FRAMES as usize - first % PART_FRAMES as usize);
+        let _ = again.write_all(&sent.concat()).await;
+        let _ = again.finish();
+        let _ = again.stopped().await;
     }
     if !has_attacked {
         return Ok(());
