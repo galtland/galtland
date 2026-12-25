@@ -46,6 +46,8 @@ pub struct Scenario {
     leeches: usize,
     /// Whether some peers turn hostile, one for each behaviour.
     hostile: bool,
+    /// Whether two of those hold the publisher's slots, one of them the one that withholds.
+    hostile_top: bool,
     /// In which second of the measured window how many nodes with children go silent.
     silence: &'static [(u64, usize)],
     /// Whether the full-stream check must fail instead.
@@ -89,6 +91,7 @@ impl Scenario {
             viewers_serve: true,
             leeches: 0,
             hostile: false,
+            hostile_top: false,
             silence: &[],
             is_control: false,
         }
@@ -117,6 +120,13 @@ impl Scenario {
         Self {
             hostile: true,
             ..Self::base()
+        }
+    }
+
+    pub fn hostile_top() -> Self {
+        Self {
+            hostile_top: true,
+            ..Self::hostile()
         }
     }
 }
@@ -276,6 +286,8 @@ pub async fn run(
     const TURN_AT: u64 = 5;
     /// More than turn, because it takes children to attack. All are honest until then.
     const CAN_TURN: usize = 4 * BEHAVIOURS.len();
+    /// The publisher's children are among the first to join.
+    const EARLY: usize = 5;
 
     let mut random = Random(seed);
     let network = Network::new().await?;
@@ -287,6 +299,9 @@ pub async fn run(
     }
     let mut order: Vec<usize> = (0..scenario.viewers).collect();
     random.shuffle(&mut order);
+    if scenario.hostile_top {
+        order.sort_by_key(|index| *index >= EARLY);
+    }
     for index in order.into_iter().take(CAN_TURN) {
         viewers[index].can_turn = scenario.hostile;
     }
@@ -354,7 +369,8 @@ pub async fn run(
             plan = plans.next();
         }
         if scenario.hostile && second == TURN_AT {
-            turn_parents(&mut viewers, &mut random)?;
+            let top = scenario.hostile_top.then(|| publisher.log());
+            turn_parents(&mut viewers, top.transpose()?, &mut random)?;
         }
     }
     for viewer in &mut viewers {
@@ -406,18 +422,38 @@ impl Tree {
     }
 }
 
-/// Turns nodes with children hostile, one for each behaviour.
-fn turn_parents(viewers: &mut [Node], random: &mut Random) -> anyhow::Result<()> {
+/// Turns nodes with children hostile, one for each behaviour. With the publisher's log, its children come first.
+fn turn_parents(
+    viewers: &mut [Node],
+    publisher: Option<NodeLog>,
+    random: &mut Random,
+) -> anyhow::Result<()> {
     let tree = Tree::read(viewers)?;
-    let able = viewers.iter_mut().enumerate();
-    let able = able.filter(|(index, node)| node.can_turn && tree.children(*index).next().is_some());
-    let mut able: Vec<&mut Node> = able.map(|(_, node)| node).collect();
+    let able = (0..viewers.len()).filter(|index| viewers[*index].can_turn);
+    let mut able: Vec<usize> = able
+        .filter(|index| tree.children(*index).next().is_some())
+        .collect();
     anyhow::ensure!(
         able.len() >= BEHAVIOURS.len(),
         "too few of the nodes that can turn have children"
     );
     random.shuffle(&mut able);
-    for (node, behaviour) in able.iter_mut().zip(BEHAVIOURS) {
+    let mut behaviours = BEHAVIOURS;
+    if let Some(publisher) = publisher {
+        // The one that withholds, then any other.
+        random.shuffle(&mut behaviours[..4]);
+        behaviours.reverse();
+        let logs = viewers.iter().map(Node::log);
+        let logs = logs.collect::<anyhow::Result<Vec<_>>>()?;
+        let is_top = |index: &usize| logs[*index].parent_at(u64::MAX) == Some(&*publisher.peer);
+        able.sort_by_key(|index| !is_top(index));
+        anyhow::ensure!(
+            able.iter().take_while(|index| is_top(index)).count() == 2,
+            "the publisher's children cannot both turn"
+        );
+    }
+    for (index, behaviour) in able.into_iter().zip(behaviours) {
+        let node = &mut viewers[index];
         // All at once, or a node might read half a name.
         let draft = node.path.with_extension("draft");
         fs::write(&draft, behaviour)?;

@@ -54,6 +54,8 @@ enum Name {
     Leeches,
     /// 5 of the 50 viewers alter, reorder, replay, forge and withhold.
     Hostile,
+    /// The same, with two of the 5 in the publisher's slots.
+    HostileTop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -109,6 +111,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::Vanish => swarm::run(&Scenario::vanish(), seed, &galt, &dir).await?,
         Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
         Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
+        Name::HostileTop => swarm::run(&Scenario::hostile_top(), seed, &galt, &dir).await?,
     };
     let result = serde_json::json!({
         "scenario": name.get_name(),
