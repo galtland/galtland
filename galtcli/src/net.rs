@@ -45,8 +45,9 @@ pub struct NetConfig {
     pub relays: Relays,
 }
 
-/// Streams with media a peer may have open at once. Five seconds of 60 frames per second need 60.
-pub const MAX_STREAMS: u32 = 64;
+/// Streams with media a peer may have open at once. Five seconds of 60 pictures and 47 pieces of
+/// sound per second need 107.
+pub const MAX_STREAMS: u32 = 128;
 /// Bytes a peer may send on one connection before they are read. Five seconds of 32 Mbit/s.
 pub const MAX_UNREAD: u32 = 20_000_000;
 

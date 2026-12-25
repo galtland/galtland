@@ -28,7 +28,8 @@ struct State {
 struct Group {
     frames: watch::Sender<Vec<Frame>>,
     bytes: usize,
-    /// Publisher's time of the newest frame, and this node's when the first came.
+    /// Publisher's time of the first and the newest frame, and this node's when the first came.
+    begun_us: u64,
     newest_us: u64,
     arrived_us: u64,
 }
@@ -47,6 +48,7 @@ impl LiveCache {
                 let group = Group {
                     frames: watch::Sender::default(),
                     bytes: 0,
+                    begun_us: position.timestamp_us,
                     newest_us: position.timestamp_us,
                     arrived_us: now_us,
                 };
@@ -95,20 +97,33 @@ impl LiveCache {
         Updates(self.state.subscribe())
     }
 
-    /// A group to hand a child over with: far enough ahead to find the new parent before it starts, and no further.
+    /// A group to hand a child over with: far enough ahead to find the new parent before it starts, unless the new child
+    /// would have to wait for it for too long.
     pub fn handover_group(&self) -> u64 {
         const LEAD_US: u64 = 600_000;
-        const GROUP_US: u64 = 1_000_000;
+        const MAX_WAIT_US: u64 = 1_600_000;
 
         let state = self.state.borrow();
         state.groups.last_key_value().map_or(0, |(group, newest)| {
             let elapsed = now_us().saturating_sub(newest.arrived_us);
-            group.saturating_add(if elapsed + LEAD_US <= GROUP_US { 1 } else { 2 })
+            let group_us = state.group_us();
+            let left = group_us.saturating_sub(elapsed);
+            let is_next = left >= LEAD_US || left + group_us > MAX_WAIT_US;
+            group.saturating_add(if is_next { 1 } else { 2 })
         })
     }
 }
 
 impl State {
+    /// How long the last complete group was.
+    fn group_us(&self) -> u64 {
+        const USUAL_US: u64 = 1_000_000;
+
+        let mut begun = self.groups.values().rev().map(|group| group.begun_us);
+        let newest = begun.next().zip(begun.next());
+        newest.map_or(USUAL_US, |(newest, before)| newest.saturating_sub(before))
+    }
+
     fn has_excess(&self, now_us: u64) -> bool {
         let Some((_, oldest)) = self.groups.first_key_value() else {
             return false;
@@ -128,14 +143,18 @@ impl Updates {
     }
 
     /// Where a child that has nothing yet should start: at the newest group if that has only just begun, or else at
-    /// the next. Catching up with half a group would put it, and every node after it, behind from the start.
+    /// the next. Catching up with half a group would put it, and every node after it, behind from the start. But no
+    /// child waits for the next group for much more than a second.
     pub fn entry(&self) -> u64 {
         const JUST_BEGUN_US: u64 = 300_000;
+        const MAX_WAIT_US: u64 = 1_000_000;
 
         let state = self.0.borrow();
         state.groups.last_key_value().map_or(0, |(group, newest)| {
-            let has_just_begun = now_us().saturating_sub(newest.arrived_us) <= JUST_BEGUN_US;
-            group.saturating_add(u64::from(!has_just_begun))
+            let elapsed = now_us().saturating_sub(newest.arrived_us);
+            let is_early =
+                elapsed <= JUST_BEGUN_US.max(state.group_us().saturating_sub(MAX_WAIT_US));
+            group.saturating_add(u64::from(!is_early))
         })
     }
 
@@ -160,5 +179,52 @@ impl Updates {
         while !self.0.borrow_and_update().finished {
             self.changed().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use galtcore::frame::{Flags, Position};
+    use galtcore::id::{BroadcastId, ChannelKey, Track};
+
+    use super::*;
+
+    #[test]
+    fn nobody_waits_long_for_a_long_group() {
+        const SECOND: u64 = 1_000_000;
+
+        let key = ChannelKey::from_bytes(&[1; 32]);
+        let track = Track {
+            channel: key.id(),
+            broadcast: BroadcastId(7),
+            track: 0,
+        };
+        let begun_us = now_us();
+        let caches = [1, 2].map(|group_s| {
+            let cache = LiveCache::default();
+            for group in 0..2 {
+                let position = Position {
+                    group,
+                    frame: 0,
+                    timestamp_us: begun_us - (1 - group) * group_s * SECOND,
+                    flags: Flags::END_OF_GROUP,
+                };
+                cache.push(Frame::sign(&key, &track, position, Bytes::new()));
+            }
+            cache
+        });
+        let starts = || {
+            caches
+                .each_ref()
+                .map(|c| (c.updates().entry(), c.handover_group()))
+        };
+        assert_eq!(starts(), [(1, 2), (1, 2)]);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(starts(), [(2, 3), (1, 2)]);
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(starts()[1], (2, 2));
     }
 }
