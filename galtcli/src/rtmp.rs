@@ -563,10 +563,21 @@ mod tests {
         let malformed = RtmpError::Malformed;
         let size = |size: u32| message(kind::SET_CHUNK_SIZE, &size.to_be_bytes());
         let hello = [vec![3; 1 + 2 * HANDSHAKE_LEN], size(65536)].concat();
-        for head in [&[OBJECT, 0, 1, b'a'][..], &[10, 0, 0, 0, 1]] {
-            let nested = command(&[string("publish"), number(1.0), head.repeat(3000)]);
-            let input = [&hello[..], &nested].concat();
-            assert_eq!(run(&input, 4096), Err(malformed("command")));
+        // Whole values, so that nothing but their depth is wrong.
+        let nested = |head: &[u8], tail: &[u8], depth| {
+            let value = [head.repeat(depth), vec![NULL], tail.repeat(depth)].concat();
+            let publish = [string("publish"), number(1.0), value, string("key")];
+            run(&[&hello[..], &command(&publish)].concat(), 4096)
+        };
+        for (head, tail) in [
+            (&[OBJECT, 0, 1, b'a'][..], OBJECT_END),
+            (&[10, 0, 0, 0, 1], &[]),
+        ] {
+            assert_eq!(
+                nested(head, tail, 8),
+                Ok(vec![Event::Publish("key".into())])
+            );
+            assert_eq!(nested(head, tail, 9), Err(malformed("command")));
         }
         let endless = [&[10][..], &u32::MAX.to_be_bytes()].concat();
         let endless = command(&[string("publish"), number(1.0), endless]);
