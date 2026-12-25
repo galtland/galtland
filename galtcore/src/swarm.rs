@@ -102,6 +102,9 @@ const EXPECTED: Millis = 2_000;
 const FAREWELL: Millis = 5_000;
 /// The longest pause between searches for a standby.
 const SEARCH_MAX: Millis = 8_000;
+/// How many a phone with one standby asks for a second before it pauses. Each refusal names more to ask, so without this
+/// it would go on for ever in a tree without a free slot, at 8 kB for each.
+const ROUND: u32 = 4;
 
 /// A connection this node opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -224,6 +227,7 @@ struct Up {
     last_new: Millis,
     /// Publisher's time up to which this node has the stream without a hole.
     complete_us: u64,
+    searched: u32,
     search_at: Millis,
     search_pause: Millis,
     root_unknown: bool,
@@ -313,6 +317,7 @@ impl Swarm {
                 started: None,
                 last_new: 0,
                 complete_us: 0,
+                searched: 0,
                 search_at: 0,
                 search_pause: REFUSED,
                 root_unknown: false,
@@ -1319,8 +1324,15 @@ impl Swarm {
         if up.insists && needs_parent {
             return None;
         }
-        while let Some(to) = up.untried.pop() {
+        // Nobody hangs from a node that shares nothing, and one standby will do for a while.
+        let is_patient = !needs_parent && self.slots == 0 && !up.standbys.is_empty();
+        if is_patient && now < up.search_at {
+            return None;
+        }
+        while !is_patient || up.searched < ROUND {
+            let Some(to) = up.untried.pop() else { break };
             if usable(up, &to.peer) && !known(up, &to.peer) {
+                up.searched += u32::from(is_patient);
                 return Some(to);
             }
         }
@@ -1328,6 +1340,7 @@ impl Swarm {
             return None;
         }
         if !needs_parent {
+            up.searched = 0;
             up.search_at = now + up.search_pause;
             up.search_pause = (2 * up.search_pause).min(SEARCH_MAX);
         }
