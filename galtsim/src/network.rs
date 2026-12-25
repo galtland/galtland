@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fs;
+use std::net::Ipv4Addr;
+use std::process::Command;
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use patchbay::{Device, IfaceConfig, Lab, LinkCondition, LinkDirection, NodeId, RouterPreset};
 use serde::Serialize;
 
@@ -32,10 +34,11 @@ impl Link {
     }
 }
 
-/// Nodes around one router that itself limits nothing.
+/// Nodes around one router that itself limits nothing. They reach each other only through it.
 pub struct Network {
     lab: Lab,
     router: NodeId,
+    gateway: Ipv4Addr,
 }
 
 impl Network {
@@ -43,19 +46,57 @@ impl Network {
         let lab = Lab::new().await?;
         let router = lab
             .add_router("core")
-            .preset(RouterPreset::Public)
+            .preset(RouterPreset::PublicV4)
             .build()
-            .await?
-            .id();
-        Ok(Self { lab, router })
+            .await?;
+        // Otherwise the router tells the nodes that they could reach each other directly.
+        router.run_sync(|| set_everywhere("send_redirects", "0"))?;
+        Ok(Self {
+            gateway: router.downstream_gw().context("no gateway")?,
+            router: router.id(),
+            lab,
+        })
     }
 
     pub async fn add(&self, name: &str, link: Link) -> anyhow::Result<Device> {
         let iface = IfaceConfig::routed(self.router)
             .condition(link.condition(link.up_kbit), LinkDirection::Egress)
             .condition(link.condition(link.down_kbit), LinkDirection::Ingress);
-        self.lab.add_device(name).iface(IFACE, iface).build().await
+        let node = self
+            .lab
+            .add_device(name)
+            .iface(IFACE, iface)
+            .build()
+            .await?;
+        let gateway = self.gateway;
+        node.run_sync(move || route_through(gateway))?;
+        Ok(node)
     }
+}
+
+/// Makes the gateway the only neighbour of the node whose namespace this runs in.
+///
+/// All namespaces share the kernel's table of neighbours, which holds 1024 by default. Fifty nodes
+/// that all talk to each other directly overflow it, and then packets to new peers are lost.
+fn route_through(gateway: Ipv4Addr) -> anyhow::Result<()> {
+    let [a, b, c, _] = gateway.octets();
+    let network = format!("{a}.{b}.{c}.0/24");
+    let gateway = gateway.to_string();
+    ip(&["route", "add", &gateway, "dev", IFACE])?;
+    ip(&["route", "del", &network, "dev", IFACE])
+}
+
+fn ip(args: &[&str]) -> anyhow::Result<()> {
+    let status = Command::new("ip").args(args).status()?;
+    ensure!(status.success(), "ip {args:?} failed");
+    Ok(())
+}
+
+fn set_everywhere(setting: &str, value: &str) -> anyhow::Result<()> {
+    for interface in fs::read_dir("/proc/sys/net/ipv4/conf")? {
+        fs::write(interface?.path().join(setting), value)?;
+    }
+    Ok(())
 }
 
 /// Bytes the node's network interface has sent.
