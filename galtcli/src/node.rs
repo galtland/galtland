@@ -10,6 +10,7 @@ use std::time::Duration;
 use galtcore::frame::{Frame, Position};
 use galtcore::id::{PeerId, Track};
 use galtcore::link::Candidate;
+use galtcore::media::Media;
 use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation, WRONG_CLOCK_US};
 use galtcore::swarm::{Action, ChildId, Millis, ParentId, Swarm};
 use galtcore::wire::{Notice, NoticeKind, Request};
@@ -78,6 +79,8 @@ pub enum Observed<'a> {
     Started(PeerId),
     /// A verified frame, once.
     Frame(&'a Frame),
+    /// Media that goes to the player.
+    Played(Position, &'a Media),
     Parent(PeerId),
     Barred(PeerId, Violation),
 }

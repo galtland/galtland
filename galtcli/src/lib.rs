@@ -11,6 +11,7 @@ pub mod log;
 pub mod net;
 pub mod node;
 mod parent;
+pub mod play;
 pub mod publish;
 pub mod relays;
 pub mod rtmp;

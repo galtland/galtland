@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Context;
+use galtcore::media::Media;
 
 use crate::net::now_us;
 use crate::node::Observed;
@@ -16,6 +17,7 @@ use crate::node::Observed;
 ///
 /// - `node`, time, own peer id
 /// - `frame`, time, publisher's time, group, frame, payload bytes, payload hash
+/// - `played`, time, publisher's time, `key`, `video` or `audio`, time in the broadcast in milliseconds
 /// - `parent`, time, peer
 /// - `barred`, time, peer, reason
 ///
@@ -65,6 +67,15 @@ impl Log {
                     frame.payload().len(),
                     &hash[..16]
                 )
+            }
+            Observed::Played(position, media) => {
+                let (kind, time_ms) = match media {
+                    Media::Nothing => ("nothing", 0),
+                    Media::Key(_, video) => ("key", video.time_ms),
+                    Media::Video(video) => ("video", video.time_ms),
+                    Media::Audio(audio) => ("audio", audio.time_ms),
+                };
+                format!("played,{now},{},{kind},{time_ms}", position.timestamp_us)
             }
             Observed::Started(peer) => format!("node,{now},{peer:?}"),
             Observed::Parent(peer) => format!("parent,{now},{peer:?}"),

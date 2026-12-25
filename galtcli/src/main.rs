@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use galtcli::cache::LiveCache;
 use galtcli::log::Log;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
 use galtcli::node::{self, Config, MEDIA_TRACK, Observed};
+use galtcli::play::{self, Queue};
 use galtcli::publish::{Publisher, Signal, forward, generate};
 use galtcli::relays::Relays;
 use galtcli::summary::Summary;
@@ -25,7 +27,7 @@ use iroh::RelayUrl;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
-use tracing::warn;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// Experimental peer-to-peer live streaming.
@@ -40,7 +42,9 @@ struct Cli {
 enum Command {
     /// Publish from OBS with --rtmp, or else a generated test signal, and print the link to share.
     Publish(Publish),
-    /// Watch a broadcast, and pass it on to others if there is upload to give.
+    /// Play a broadcast in a window, and pass it on to others if there is upload to give.
+    Play(Watch),
+    /// Take part like `play`, but show no picture. Prints what arrived.
     Watch(Watch),
     /// Pass a broadcast on without watching it.
     Relay(Relay),
@@ -144,12 +148,15 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Publish(args) => run_publish(args).await,
+        Command::Play(args) => run_play(args).await,
         Command::Watch(Watch {
             link,
             upload_kbit,
             node,
         }) => {
-            let (summary, result) = follow(link, upload_kbit, node).await?;
+            let log = RefCell::new(Log::create(node.log.as_deref())?);
+            let (summary, result) =
+                follow(link, upload_kbit, node, &log, |_| {}, interrupted()).await?;
             println!("{summary}");
             result
         }
@@ -157,8 +164,51 @@ async fn main() -> anyhow::Result<()> {
             link,
             upload_kbit,
             node,
-        }) => follow(link, upload_kbit, node).await?.1,
+        }) => {
+            let log = RefCell::new(Log::create(node.log.as_deref())?);
+            let followed = follow(link, upload_kbit, node, &log, |_| {}, interrupted());
+            followed.await?.1
+        }
     }
+}
+
+async fn interrupted() -> anyhow::Result<()> {
+    Ok(tokio::signal::ctrl_c().await?)
+}
+
+async fn run_play(args: Watch) -> anyhow::Result<()> {
+    /// For what the player holds when the broadcast ends.
+    const PLAY_OUT: Duration = Duration::from_secs(10);
+
+    let Watch {
+        link,
+        upload_kbit,
+        node,
+    } = args;
+    play::check().await?;
+    let log = RefCell::new(Log::create(node.log.as_deref())?);
+    let queue = Queue::default();
+    let mut playing = pin!(play::run(&queue, |position, media| {
+        log.borrow_mut().write(&Observed::Played(position, media));
+    }));
+    let mut is_closed = false;
+    info!("looking for the broadcast. A window opens with the first picture");
+    let until = async {
+        let result = tokio::select! {
+            result = &mut playing => result,
+            result = interrupted() => result,
+        };
+        is_closed = true;
+        result
+    };
+    let show = |frame: &Frame| queue.push(frame);
+    let (_, result) = follow(link, upload_kbit, node, &log, show, until).await?;
+    result?;
+    queue.close();
+    if !is_closed && let Ok(played) = timeout(PLAY_OUT, playing).await {
+        return played;
+    }
+    Ok(())
 }
 
 async fn run_publish(args: Publish) -> anyhow::Result<()> {
@@ -194,7 +244,10 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let net = node.net()?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
-    if !relays.is_empty() && timeout(LOCATE, is_located(&endpoint)).await.is_err() {
+    if !relays.is_empty()
+        && timeout(LOCATE, is_located(&endpoint)).await.is_err()
+        && home_relay(&endpoint).is_none()
+    {
         warn!("no relay answers. Viewers on other networks may not reach this link");
     }
     let addrs = endpoint.addr().ip_addrs().copied().collect();
@@ -270,13 +323,16 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     serving
 }
 
-/// Takes part until the broadcast ends or the user interrupts. Returns what arrived until then, and how it ended.
+/// Takes part until the broadcast ends or `until` does. Returns what arrived until then, and how it ended. `show` sees
+/// every frame.
 async fn follow(
     link: Link,
     upload_kbit: u32,
     node: Node,
+    log: &RefCell<Log>,
+    show: impl Fn(&Frame),
+    until: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<(Summary, anyhow::Result<()>)> {
-    let mut log = Log::create(node.log.as_deref())?;
     let net = node.net()?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
@@ -295,10 +351,11 @@ async fn follow(
         result = node::run(&endpoint, config, Arc::default(), |observed| {
             if let Observed::Frame(frame) = observed {
                 summary.frame(frame.position(), now_us());
+                show(frame);
             }
-            log.write(&observed);
+            log.borrow_mut().write(&observed);
         }) => result,
-        _ = tokio::signal::ctrl_c() => Ok(()),
+        result = until => result,
     };
     summary.finish(&endpoint, now_us());
     endpoint.close().await;
