@@ -57,3 +57,28 @@ pub fn open(key_file: Option<&Path>) -> anyhow::Result<(ChannelKey, BroadcastId)
     fs::rename(&new_file, &last_file).context("could not record the broadcast id")?;
     Ok((ChannelKey::from_bytes(&secret), broadcast))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_key_file_keeps_the_channel_and_broadcast_ids_grow() -> anyhow::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("galt-channel-{}-{}", std::process::id(), now_us()));
+        fs::create_dir(&dir)?;
+        let file = dir.join("key");
+        let (first_key, first) = open(Some(&file))?;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        // As if the clock had been far ahead during an earlier run.
+        let ahead = first.0 + 1_000_000_000_000;
+        fs::write(dir.join("key.broadcast"), ahead.to_string())?;
+        let (second_key, second) = open(Some(&file))?;
+        assert_eq!(first_key.id(), second_key.id());
+        assert_eq!(second, BroadcastId(ahead + 1));
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

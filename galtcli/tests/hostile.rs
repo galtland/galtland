@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Real nodes over loopback against peers that break the protocol at one hop.
+//! Real nodes over loopback against peers that misbehave at one hop.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::Context;
 use bytes::Bytes;
 use galtcli::cache::LiveCache;
-use galtcli::net::{CLOSE_VIOLATION, NetConfig, bind, now_us, read_control, write_control};
+use galtcli::net::{
+    CLOSE_DONE, CLOSE_VIOLATION, NetConfig, bind, now_us, read_control, write_control,
+};
 use galtcli::serve::Server;
 use galtcli::watch::watch;
 use galtcore::frame::{Flags, Frame, MAX_PAYLOAD, Position};
@@ -16,7 +18,7 @@ use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
 use galtcore::link::Link;
 use galtcore::receive::{CLOCK_SKEW_US, MAX_AGE_US, Violation};
 use galtcore::wire::{ALPN, Request, Response, encode_group_header};
-use iroh::endpoint::{Connection, ConnectionError};
+use iroh::endpoint::{Connection, ConnectionError, ReadError, ReadToEndError};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::time::timeout;
 
@@ -388,5 +390,83 @@ async fn publishers_reject_bad_children() -> anyhow::Result<()> {
         Ok(conn)
     });
     tokio::try_join!(malformed, oversized, pushing_media)?;
+    Ok(())
+}
+
+/// One child subscribes and then never reads. The other still gets every group at once, and the parent gives up on
+/// groups the first one is too late for.
+#[tokio::test]
+async fn a_stalled_child_delays_nobody() -> anyhow::Result<()> {
+    const GROUPS: u64 = 8;
+
+    let (publisher, stalled, viewer) = (endpoint().await?, endpoint().await?, endpoint().await?);
+    let cache = Arc::new(LiveCache::default());
+    let server = Server::new(track(), cache.clone(), 2);
+    let link = link(&publisher);
+    let (played, mut plays) = tokio::sync::mpsc::unbounded_channel();
+    // Two of these exceed what a stream may carry unread.
+    let payload = Bytes::from(vec![7; MAX_PAYLOAD as usize]);
+    let push = |group, frame, flags| {
+        let position = Position {
+            group,
+            frame,
+            timestamp_us: now_us(),
+            flags,
+        };
+        cache.push(Frame::sign(&key(), &track(), position, payload.clone()));
+    };
+    let test = async {
+        let conn = dial(&stalled, &publisher).await?;
+        let (mut request, mut reply) = conn.open_bi().await?;
+        write_control(
+            &mut request,
+            &Request::Subscribe {
+                track: track(),
+                from: None,
+            }
+            .encode(),
+        )
+        .await?;
+        assert_eq!(
+            Response::decode(&read_control(&mut reply).await?),
+            Some(Response::Accepted)
+        );
+        for group in 0..GROUPS {
+            push(group, 0, Flags::NONE);
+            let last = if group + 1 == GROUPS {
+                Flags::END_OF_BROADCAST
+            } else {
+                Flags::END_OF_GROUP
+            };
+            push(group, 1, last);
+            for frame in 0..2 {
+                assert_eq!(plays.recv().await, Some((group, frame)));
+            }
+        }
+        let oldest = conn
+            .accept_uni()
+            .await?
+            .read_to_end(4 * MAX_PAYLOAD as usize)
+            .await;
+        assert!(
+            matches!(oldest, Err(ReadToEndError::Read(ReadError::Reset(_)))),
+            "{oldest:?}"
+        );
+        conn.close(CLOSE_DONE, b"");
+        anyhow::Ok(())
+    };
+    timeout(LIMIT, async {
+        tokio::try_join!(
+            async {
+                server.run(&publisher, Duration::from_secs(5)).await;
+                anyhow::Ok(())
+            },
+            watch(&viewer, &link, |frame| {
+                let _ = played.send((frame.position().group, frame.position().frame));
+            }),
+            test
+        )
+    })
+    .await??;
     Ok(())
 }

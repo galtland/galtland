@@ -2,7 +2,7 @@
 
 //! Congestion control for a stream that has to cross links that lose a few packets for no reason.
 //!
-//! CUBIC takes every loss for congestion: at 0.5% random loss and 90 ms round trip it stays near 2 Mbit/s however
+//! CUBIC takes every loss for congestion: at 0.5% random loss and 90 ms round trip it cannot sustain 4 Mbit/s however
 //! fast the link is. A full queue loses far more than that, so loss below a threshold is not passed on to it.
 
 use std::any::Any;
@@ -27,6 +27,7 @@ impl ControllerFactory for LossTolerantConfig {
     }
 }
 
+/// Does not forward spurious losses: CUBIC would undo its last reaction, which may have been to another, real one.
 #[derive(Debug)]
 struct LossTolerant {
     cubic: Box<dyn Controller>,
