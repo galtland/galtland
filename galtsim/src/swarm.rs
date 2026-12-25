@@ -211,6 +211,8 @@ pub struct Node {
     /// What its interface carried and its process used within the measured window.
     pub traffic: Traffic,
     pub usage: Usage,
+    /// Whether its program ended by itself.
+    pub has_ended: bool,
     cgroup: Option<PathBuf>,
     device: Device,
     /// Where its files go, without an extension.
@@ -242,6 +244,7 @@ impl Node {
             limited: None,
             traffic: Traffic::default(),
             usage: Usage::default(),
+            has_ended: false,
             cgroup: None,
             device,
             path,
@@ -324,7 +327,7 @@ impl Node {
         };
         let (before, now) = (self.usage, self.used()?);
         self.usage = Usage {
-            cpu_ms: now.cpu_ms - before.cpu_ms,
+            cpu_ms: now.cpu_ms.saturating_sub(before.cpu_ms),
             wakeups: now.wakeups.saturating_sub(before.wakeups),
             ..now
         };
@@ -332,10 +335,22 @@ impl Node {
         Ok(())
     }
 
-    fn used(&self) -> anyhow::Result<Usage> {
+    fn used(&mut self) -> anyhow::Result<Usage> {
+        self.look_after()?;
         let process = self.process.as_ref().and_then(Child::id);
-        let process = process.with_context(|| format!("{} has stopped", self.name))?;
-        Usage::read(process)
+        process.map_or_else(|| Ok(Usage::default()), Usage::read)
+    }
+
+    /// Notices if the program ended by itself.
+    fn look_after(&mut self) -> anyhow::Result<()> {
+        if let Some(process) = &mut self.process
+            && let Some(status) = process.try_wait()?
+        {
+            println!("{} ended by itself: {status}", self.name);
+            self.has_ended = true;
+            self.process = None;
+        }
+        Ok(())
     }
 
     /// How often a relay connected it to another node.
@@ -567,11 +582,11 @@ pub async fn run(
     }
     sleep(Duration::from_micros(DEADLINE_US)).await;
     for node in viewers.iter_mut().chain([&mut publisher]) {
+        node.look_after()?;
+    }
+    for node in viewers.iter_mut().chain([&mut publisher]) {
         if let Some(mut process) = node.process.take() {
-            process
-                .kill()
-                .await
-                .with_context(|| format!("{} had already stopped", node.name))?;
+            process.kill().await?;
         }
         node.save()?;
     }

@@ -181,6 +181,7 @@ pub fn judge(
         [(start, _), .., (end, _)] => *start..*end,
         _ => anyhow::bail!("no samples"),
     };
+    let has_ended = viewers.iter().chain([publisher]).any(|node| node.has_ended);
     let publisher_log = publisher.log()?;
     let published = &publisher_log.frames;
     let logs = viewers.iter().map(Node::log);
@@ -285,6 +286,7 @@ pub fn judge(
     let checks = vec![
         check("the publisher stayed within its link", valid[0], true),
         check("the host kept up", valid[1], true),
+        check("every program ran to the end", !has_ended, !is_control),
         // While nodes vanish, the frame gap is judged instead.
         check(
             "full stream",
