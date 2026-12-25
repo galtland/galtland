@@ -423,9 +423,9 @@ run on such a machine.
 | `base` | 1.6 | 3.0 |
 | `leeches` | 1.9 | 5.8 |
 
-The slowest viewers of `nat` and `phone` are behind symmetric NAT. They depend on the two public viewers, and wait
-longer if they join before those have the stream. The one that took 10.8 seconds also needed three attempts for a direct
-path.
+The slowest viewers of `nat` and `phone`, 7.3 and 10.8 seconds, both with seed 2, were behind symmetric NAT. Such a
+viewer depends on the two public ones, and joined before they had the stream. The one that took 10.8 seconds also needed
+three attempts for a direct path. With the other seeds nobody took more than 5.6 seconds.
 
 ### Attackers next to the publisher
 
