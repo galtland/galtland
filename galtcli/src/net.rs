@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
@@ -12,6 +13,8 @@ use iroh::endpoint::{
     Connection, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
 };
 use thiserror::Error;
+
+use crate::congestion::LossTolerantConfig;
 
 /// Close code for an orderly end.
 pub const CLOSE_DONE: VarInt = VarInt::from_u32(0);
@@ -45,6 +48,7 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(1u8.into())
         .max_concurrent_uni_streams(VarInt::from_u32(GROUP_WINDOW as u32))
+        .congestion_controller_factory(Arc::new(LossTolerantConfig::default()))
         .enable_segmentation_offload(!no_offload)
         .build();
     let mut builder = Endpoint::builder(presets::Minimal)

@@ -19,6 +19,8 @@ bytes.workspace = true
 clap.workspace = true
 galtcore.workspace = true
 iroh.workspace = true
+# Only for its congestion controllers. Must be the version iroh uses.
+noq-proto = { version = "1.7.0", default-features = false }
 thiserror = "2"
 tokio.workspace = true
 tracing.workspace = true

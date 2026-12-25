@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Congestion control for a stream that has to cross links that lose a few packets for no reason.
+//!
+//! CUBIC takes every loss for congestion: at 0.5% random loss and 90 ms round trip it stays near 2 Mbit/s however
+//! fast the link is. A full queue loses far more than that, so loss below a threshold is not passed on to it.
+
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Instant;
+
+use iroh::endpoint::{Controller, ControllerFactory, ControllerMetrics, RttEstimator};
+use noq_proto::congestion::CubicConfig;
+
+#[derive(Debug, Default)]
+pub struct LossTolerantConfig {
+    cubic: Arc<CubicConfig>,
+}
+
+impl ControllerFactory for LossTolerantConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let cubic = self.cubic.clone().build(now, current_mtu);
+        Box::new(LossTolerant {
+            cubic,
+            recent: RecentLoss::default(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct LossTolerant {
+    cubic: Box<dyn Controller>,
+    recent: RecentLoss,
+}
+
+/// Bytes acknowledged and lost lately, older ones counting less.
+#[derive(Clone, Copy, Debug, Default)]
+struct RecentLoss {
+    acked: u64,
+    lost: u64,
+}
+
+impl RecentLoss {
+    /// About a second of the streams this is for, so that one unlucky round trip does not decide.
+    const MEMORY: u64 = 512 * 1024;
+    /// The same 2% that BBR tolerates.
+    const TOLERATED: u64 = 50;
+
+    fn on_ack(&mut self, bytes: u64) {
+        self.acked += bytes;
+        if self.acked > 2 * Self::MEMORY {
+            self.acked /= 2;
+            self.lost /= 2;
+        }
+    }
+
+    /// Records a loss. Returns whether there is too much of it to be chance.
+    fn on_loss(&mut self, bytes: u64) -> bool {
+        self.lost += bytes;
+        self.lost > self.acked.max(Self::MEMORY) / Self::TOLERATED
+    }
+}
+
+impl Controller for LossTolerant {
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.recent.on_ack(bytes);
+        self.cubic.on_ack(now, sent, bytes, pn, app_limited, rtt);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost_pn: u64,
+    ) {
+        if self.recent.on_loss(lost_bytes) || is_persistent_congestion || is_ecn {
+            self.cubic.on_congestion_event(
+                now,
+                sent,
+                is_persistent_congestion,
+                is_ecn,
+                lost_bytes,
+                largest_lost_pn,
+            );
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.cubic.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.cubic.window()
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        self.cubic.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            cubic: self.cubic.clone_box(),
+            recent: self.recent,
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.cubic.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PACKET: u64 = 1400;
+
+    /// Loses every `nth` packet for `packets` packets. Returns how many losses were taken for congestion.
+    fn congestion_events(recent: &mut RecentLoss, nth: u64, packets: u64) -> usize {
+        let lost = (1..=packets).filter(|packet| {
+            if packet.is_multiple_of(nth) {
+                return recent.on_loss(PACKET);
+            }
+            recent.on_ack(PACKET);
+            false
+        });
+        lost.count()
+    }
+
+    #[test]
+    fn only_heavy_loss_is_congestion() {
+        let mut recent = RecentLoss::default();
+        assert_eq!(congestion_events(&mut recent, 200, 20_000), 0);
+        assert!(congestion_events(&mut recent, 20, 20_000) > 500);
+        // A link that recovers is trusted again.
+        congestion_events(&mut recent, 200, 5_000);
+        assert_eq!(congestion_events(&mut recent, 200, 20_000), 0);
+    }
+
+    #[test]
+    fn a_burst_is_congestion_even_on_a_new_connection() {
+        let mut recent = RecentLoss::default();
+        assert!(!recent.on_loss(PACKET));
+        assert!(recent.on_loss(20 * PACKET));
+    }
+}

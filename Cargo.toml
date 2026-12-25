@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["galtcore", "galtcli"]
+members = ["galtcore", "galtcli", "galtsim"]
 
 [workspace.package]
 version = "0.1.0"

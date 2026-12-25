@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand, value_parser};
+use clap::{Args, Parser, Subcommand};
 use galtcli::cache::LiveCache;
 use galtcli::net::{NetConfig, bind, now_us};
 use galtcli::publish::{Signal, generate};
@@ -43,9 +43,9 @@ struct Publish {
     #[arg(long)]
     key: Option<PathBuf>,
     /// Payload bits per second.
-    #[arg(long, default_value_t = 4_000_000, value_parser = value_parser!(u32).range(100_000..=100_000_000))]
+    #[arg(long, default_value_t = 4_000_000)]
     bitrate: u32,
-    #[arg(long, default_value_t = 30, value_parser = value_parser!(u32).range(2..=240))]
+    #[arg(long, default_value_t = 30)]
     frames_per_second: u32,
     /// Stop after this many seconds. Without it, publish until interrupted.
     #[arg(long)]
@@ -142,6 +142,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         max_viewers,
         node,
     } = args;
+    let signal = Signal::new(bitrate, frames_per_second)?;
     let mut log = FrameLog::create(node.log.as_deref())?;
     let (key, broadcast) = channel::open(key.as_deref())?;
     let track = Track {
@@ -173,10 +174,6 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     });
     let cache = Arc::new(LiveCache::default());
     let server = Server::new(track, cache.clone(), max_viewers);
-    let signal = Signal {
-        bitrate,
-        frames_per_second,
-    };
     tokio::join!(
         generate(&key, &track, signal, &cache, stopped, |frame| log
             .write(frame)),

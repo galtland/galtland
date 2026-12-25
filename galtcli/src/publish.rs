@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use galtcore::frame::{Flags, Frame, Position};
+use galtcore::frame::{Flags, Frame, MAX_FRAMES_PER_GROUP, MAX_PAYLOAD, Position};
 use galtcore::id::{ChannelKey, Track};
 use tokio::sync::watch;
 use tokio::time::interval;
@@ -14,14 +14,31 @@ use crate::net::now_us;
 /// A generated stream: one-second groups whose first frame is larger, as a video keyframe would be.
 #[derive(Clone, Copy, Debug)]
 pub struct Signal {
-    /// Payload bits per second.
-    pub bitrate: u32,
-    pub frames_per_second: u32,
+    bitrate: u32,
+    frames_per_second: u32,
 }
 
 impl Signal {
     /// Size of a group's first frame, in ordinary frames.
     const FIRST_FRAME_WEIGHT: u32 = 4;
+
+    /// `bitrate` counts payload bits per second. Fails if viewers would refuse the frames.
+    pub fn new(bitrate: u32, frames_per_second: u32) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=MAX_FRAMES_PER_GROUP).contains(&frames_per_second),
+            "{frames_per_second} frames per second is out of range"
+        );
+        let signal = Self {
+            bitrate,
+            frames_per_second,
+        };
+        let largest = signal.payload_len(0);
+        anyhow::ensure!(
+            largest <= MAX_PAYLOAD as usize,
+            "at this bitrate and frame rate a frame has {largest} bytes, more than the limit of {MAX_PAYLOAD}"
+        );
+        Ok(signal)
+    }
 
     fn payload_len(self, frame: u32) -> usize {
         let group = self.bitrate / 8;
@@ -81,11 +98,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_group_carries_exactly_one_second_of_payload() {
-        let signal = Signal {
-            bitrate: 4_000_000,
-            frames_per_second: 30,
-        };
+    fn a_group_carries_exactly_one_second_of_payload() -> anyhow::Result<()> {
+        let signal = Signal::new(4_000_000, 30)?;
         assert_eq!(
             (0..30)
                 .map(|frame| signal.payload_len(frame))
@@ -93,5 +107,12 @@ mod tests {
             500_000
         );
         assert!(signal.payload_len(0) > 3 * signal.payload_len(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_signal_viewers_would_refuse_is_an_error() {
+        assert!(Signal::new(100_000_000, 2).is_err());
+        assert!(Signal::new(4_000_000, 0).is_err());
     }
 }
