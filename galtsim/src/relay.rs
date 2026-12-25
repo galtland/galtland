@@ -9,7 +9,6 @@ use rustls::pki_types::PrivatePkcs8KeyDer;
 
 use crate::network::{Link, Network};
 
-
 /// An iroh relay server on a public address of the simulated network.
 pub struct Relay {
     /// Stops when dropped.

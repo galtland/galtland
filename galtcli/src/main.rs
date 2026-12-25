@@ -11,12 +11,16 @@ use clap::{Args, Parser, Subcommand};
 use galtcli::cache::LiveCache;
 use galtcli::channel;
 use galtcli::log::Log;
-use galtcli::net::{NetConfig, bind};
+use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
 use galtcli::node::{self, Config, MEDIA_TRACK, Observed};
 use galtcli::publish::{Signal, generate};
+use galtcli::relays::Relays;
+use galtcli::summary::Summary;
 use galtcore::id::{PeerId, Track};
 use galtcore::link::{Candidate, Link};
-use tokio::time::sleep;
+use iroh::RelayUrl;
+use tokio::time::{sleep, timeout};
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 /// Experimental peer-to-peer live streaming.
@@ -87,18 +91,34 @@ struct Node {
     /// Give the kernel one packet at a time, so that simulated loss and interface counters see real packets.
     #[arg(long)]
     no_offload: bool,
+    /// Contact these relay servers and no others. They introduce nodes behind home routers to each other, and carry no
+    /// video. Without this, the public ones of the iroh project are used. All nodes of a broadcast need the same list.
+    #[arg(long = "relay", value_name = "URL")]
+    relays: Vec<RelayUrl>,
+    /// Trust the certificate in this DER file instead of the public authorities, for relays of your own.
+    #[arg(long, value_name = "FILE", requires = "relays")]
+    relay_ca: Vec<PathBuf>,
+    /// Contact no relay. Only nodes with public addresses, or on the same network, can then be reached.
+    #[arg(long, conflicts_with = "relays")]
+    no_relay: bool,
     /// Write a CSV line for each frame, parent and barred peer.
     #[arg(long)]
     log: Option<PathBuf>,
 }
 
 impl Node {
-    fn net(&self) -> NetConfig {
-        NetConfig {
+    fn net(&self) -> anyhow::Result<NetConfig> {
+        let relays = match &self.relays[..] {
+            _ if self.no_relay => Relays::default(),
+            [] => Relays::public(),
+            urls => Relays::new(urls.iter().cloned()),
+        };
+        let mut authorities = self.relay_ca.iter();
+        Ok(NetConfig {
             bind: self.bind,
             no_offload: self.no_offload,
-            ..NetConfig::default()
-        }
+            relays: authorities.try_fold(relays, |relays, file| relays.with_ca(file))?,
+        })
     }
 }
 
@@ -117,19 +137,22 @@ async fn main() -> anyhow::Result<()> {
             upload_kbit,
             node,
         }) => {
-            let frames = follow(link, upload_kbit, node).await?;
-            println!("{frames} verified frames");
-            Ok(())
+            let (summary, result) = follow(link, upload_kbit, node).await?;
+            println!("{summary}");
+            result
         }
         Command::Relay(Relay {
             link,
             upload_kbit,
             node,
-        }) => follow(link, upload_kbit, node).await.map(|_| ()),
+        }) => follow(link, upload_kbit, node).await?.1,
     }
 }
 
 async fn run_publish(args: Publish) -> anyhow::Result<()> {
+    /// The link has to say where to ask for this node.
+    const LOCATE: Duration = Duration::from_secs(10);
+
     let Publish {
         key,
         bitrate,
@@ -146,7 +169,12 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         broadcast,
         track: MEDIA_TRACK,
     };
-    let endpoint = bind(node.net()).await?;
+    let net = node.net()?;
+    let relays = net.relays.clone();
+    let endpoint = bind(net).await?;
+    if !relays.is_empty() && timeout(LOCATE, is_located(&endpoint)).await.is_err() {
+        warn!("no relay answers. Viewers on other networks may not reach this link");
+    }
     let addrs = endpoint.addr().ip_addrs().copied().collect();
     let link = Link {
         channel: track.channel,
@@ -154,6 +182,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         bitrate,
         root: Candidate {
             peer: PeerId(*endpoint.id().as_bytes()),
+            relay: home_relay(&endpoint),
             addrs,
         },
     };
@@ -172,7 +201,10 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         let _ = stop.send(true);
     });
     let cache = Arc::new(LiveCache::default());
-    let config = Config::new(track, None, link.slots(upload_kbit));
+    let config = Config {
+        relays,
+        ..Config::new(track, None, link.slots(upload_kbit))
+    };
     let (serving, ()) = tokio::join!(
         node::run(&endpoint, config, cache.clone(), |observed| log
             .borrow_mut()
@@ -185,25 +217,37 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     serving
 }
 
-/// Takes part until the broadcast ends or the user interrupts. Returns the number of verified frames.
-async fn follow(link: Link, upload_kbit: u32, node: Node) -> anyhow::Result<u64> {
+/// Takes part until the broadcast ends or the user interrupts. Returns what arrived until then, and how it ended.
+async fn follow(
+    link: Link,
+    upload_kbit: u32,
+    node: Node,
+) -> anyhow::Result<(Summary, anyhow::Result<()>)> {
     let mut log = Log::create(node.log.as_deref())?;
-    let endpoint = bind(node.net()).await?;
+    let net = node.net()?;
+    let relays = net.relays.clone();
+    let endpoint = bind(net).await?;
     let slots = link.slots(upload_kbit);
     let track = Track {
         channel: link.channel,
         broadcast: link.broadcast,
         track: MEDIA_TRACK,
     };
-    let config = Config::new(track, Some(link.root), slots);
-    let mut frames = 0;
+    let config = Config {
+        relays,
+        ..Config::new(track, Some(link.root), slots)
+    };
+    let mut summary = Summary::default();
     let result = tokio::select! {
         result = node::run(&endpoint, config, Arc::default(), |observed| {
-            frames += u64::from(matches!(observed, Observed::Frame(_)));
+            if let Observed::Frame(frame) = observed {
+                summary.frame(frame.position(), now_us());
+            }
             log.write(&observed);
         }) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
+    summary.finish(&endpoint, now_us());
     endpoint.close().await;
-    result.map(|()| frames)
+    Ok((summary, result))
 }

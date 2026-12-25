@@ -20,7 +20,7 @@ use galtcore::frame::{FRAME_HEADER_LEN, Flags, Frame, MAX_PAYLOAD, PART_FRAMES, 
 use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
 use galtcore::link::Candidate;
 use galtcore::receive::{CLOCK_SKEW_US, FORWARD_AGE_US, MAX_AGE_US, Violation};
-use galtcore::wire::{ALPN, Ask, Notice, NoticeKind, Request, encode_group_header};
+use galtcore::wire::{ALPN, Ask, Notice, NoticeKind, Reach, Request, Want, encode_group_header};
 use iroh::endpoint::{
     Connection, ConnectionError, ReadError, ReadToEndError, RecvStream, SendStream,
 };
@@ -52,6 +52,7 @@ async fn endpoint() -> anyhow::Result<Endpoint> {
 fn candidate(endpoint: &Endpoint) -> Candidate {
     Candidate {
         peer: PeerId(*endpoint.id().as_bytes()),
+        relay: None,
         addrs: endpoint.bound_sockets(),
     }
 }
@@ -84,6 +85,7 @@ fn notice(kind: NoticeKind) -> Vec<u8> {
         path: vec![PeerId([9; 32])],
         candidates: Vec::new(),
         complete_us: 0,
+        clock_us: now_us(),
     }
     .encode()
 }
@@ -94,8 +96,10 @@ fn subscribe() -> Vec<u8> {
 
 fn request(slots: u8, accused: Vec<PeerId>) -> Vec<u8> {
     let ask = Ask {
-        subscribe: true,
+        want: Want::Stream,
         slots,
+        reach: Reach::Usual,
+        relay: None,
         accused,
     };
     Request {
@@ -164,7 +168,7 @@ async fn accept(
             continue;
         };
         let request = Request::decode(&request).context("no request")?;
-        if !request.ask.subscribe {
+        if request.ask.want != Want::Stream {
             let _ = write_control(&mut reply, &notice(NoticeKind::Refused)).await;
             conn.closed().await;
             continue;
@@ -255,6 +259,45 @@ async fn assert_viewer_rejects(
     };
     assert_eq!(closed.error_code, CLOSE_VIOLATION, "{name}");
     assert_eq!(closed.reason, why.to_string(), "{name}");
+    Ok(())
+}
+
+/// The publisher is honest and only seems to send frames from the future.
+#[tokio::test]
+async fn a_wrong_clock_is_told_and_blamed_on_nobody() -> anyhow::Result<()> {
+    let (publisher, viewer) = (endpoint().await?, endpoint().await?);
+    let ahead_us = CLOCK_SKEW_US + 500_000;
+    let config = Config::new(track(), Some(candidate(&publisher)), 0);
+    let mut barred = 0;
+    let watches = node::run(&viewer, config, Arc::default(), |seen| {
+        barred += u32::from(matches!(seen, Observed::Barred(..)));
+    });
+    let serves = async {
+        let conn = publisher.accept().await.context("closed")?.await?;
+        let (mut answers, _requests) = conn.accept_bi().await?;
+        let accepted = Notice {
+            clock_us: now_us() + ahead_us,
+            ..Notice::decode(&notice(NoticeKind::Accepted)).context("no notice")?
+        };
+        write_control(&mut answers, &accepted.encode()).await?;
+        let frame = frame_at(now_us() + ahead_us, 0, 0, Flags::END_OF_GROUP);
+        let mut media = conn.open_uni().await?;
+        media.write_all(&stream(0, 0, &[encode(&frame)])).await?;
+        anyhow::Ok(conn.closed().await)
+    };
+    let (told, _) = timeout(Duration::from_secs(10), async {
+        tokio::join!(watches, serves)
+    })
+    .await?;
+    let told = told
+        .err()
+        .context("the viewer reported success")?
+        .to_string();
+    assert!(
+        told.contains("clock is 2.") && told.contains("behind"),
+        "{told}"
+    );
+    assert_eq!(barred, 0);
     Ok(())
 }
 

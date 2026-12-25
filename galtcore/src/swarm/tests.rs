@@ -111,6 +111,17 @@ fn addr() -> SocketAddr {
     ([10, 0, 0, 1], 1).into()
 }
 
+/// What an ordinary node asks.
+fn ask(want: Want) -> Ask {
+    Ask {
+        want,
+        slots: 2,
+        reach: Reach::Usual,
+        relay: None,
+        accused: Vec::new(),
+    }
+}
+
 impl World {
     fn new(seed: u64) -> Self {
         let mut world = Self {
@@ -132,6 +143,7 @@ impl World {
         let index = self.nodes.len();
         let root = (index != ROOT).then(|| Candidate {
             peer: peer(ROOT),
+            relay: None,
             addrs: vec![addr()],
         });
         let seed = self.random.bits();
@@ -279,9 +291,8 @@ impl World {
             .iter()
             .filter(|child| self.nodes[**child].nature == Nature::Honest);
         let ask = Ask {
-            subscribe: true,
-            slots: 2,
             accused: honest.map(|child| peer(*child)).collect(),
+            ..ask(Want::Stream)
         };
         self.next_conn += 1;
         let id = self.next_conn;
@@ -330,6 +341,7 @@ impl World {
                 path: path.clone(),
                 candidates: Vec::new(),
                 complete_us,
+                clock_us: 0,
             };
             self.post(id, Message::Notice(notice));
         }
@@ -354,7 +366,7 @@ impl World {
                 match node.nature {
                     Nature::Honest | Nature::Forger | Nature::Withholder => {
                         node.swarm
-                            .request(ChildId(id), peer(dialer), addr(), &ask, now);
+                            .request(ChildId(id), peer(dialer), Some(addr()), &ask, now);
                     }
                     nature => self.lie(id, nature, listener, &ask),
                 }
@@ -397,7 +409,7 @@ impl World {
     }
 
     fn lie(&mut self, id: u64, nature: Nature, listener: usize, ask: &Ask) {
-        let kind = match (nature, ask.subscribe) {
+        let kind = match (nature, ask.want == Want::Stream) {
             (Nature::Refuser, _) => NoticeKind::Refused,
             (_, true) => NoticeKind::Accepted,
             (_, false) => NoticeKind::Ready,
@@ -405,6 +417,7 @@ impl World {
         let nobody = 200 + self.random.below(50) as usize;
         let candidate = Candidate {
             peer: peer(nobody),
+            relay: None,
             addrs: vec![addr()],
         };
         let notice = Notice {
@@ -412,6 +425,7 @@ impl World {
             path: vec![peer(ROOT), peer(listener)],
             candidates: vec![candidate],
             complete_us: 0,
+            clock_us: 0,
         };
         self.post(id, Message::Notice(notice));
     }
@@ -786,16 +800,14 @@ fn false_accusations_are_believed_once() {
 #[test]
 fn neither_end_accepts_a_loop() {
     let subscribe = Ask {
-        subscribe: true,
-        slots: 2,
-        accused: Vec::new(),
+        ..ask(Want::Stream)
     };
     let mut world = World::new(0);
     world.join(2, Nature::Honest);
     world.run(1_000);
     let node = &mut world.nodes[1].swarm;
     assert_eq!(node.path(), [peer(0), peer(1)]);
-    node.request(ChildId(99), peer(0), addr(), &subscribe, world.now);
+    node.request(ChildId(99), peer(0), Some(addr()), &subscribe, world.now);
     let answer = node.poll(world.now);
     let refused = |action: &Action| matches!(action, Action::Notify(ChildId(99), notice) if notice.kind == NoticeKind::Refused);
     assert!(answer.iter().any(refused), "{answer:?}");
@@ -805,6 +817,7 @@ fn neither_end_accepts_a_loop() {
         path: vec![peer(0), peer(1), peer(2)],
         candidates: Vec::new(),
         complete_us: 0,
+        clock_us: 0,
     };
     let parent = node.up.as_ref().and_then(|up| up.parent.as_ref());
     let session = parent
@@ -822,11 +835,10 @@ fn a_barred_peer_loses_every_connection() {
     world.run(1_000);
     let node = &mut world.nodes[1].swarm;
     let standby = Ask {
-        subscribe: false,
         slots: 0,
-        accused: Vec::new(),
+        ..ask(Want::Standby)
     };
-    node.request(ChildId(99), peer(7), addr(), &standby, world.now);
+    node.request(ChildId(99), peer(7), Some(addr()), &standby, world.now);
     node.poll(world.now);
     node.bar(peer(ROOT));
     node.bar(peer(7));
@@ -847,11 +859,10 @@ fn accusers_need_a_second_one_and_a_clean_record() {
     let mut takes_slot = |from: usize, accused: &[usize], now| {
         calls += 1;
         let ask = Ask {
-            subscribe: true,
-            slots: 2,
             accused: accused.iter().map(|index| peer(*index)).collect(),
+            ..ask(Want::Stream)
         };
-        root.request(ChildId(calls), peer(from), addr(), &ask, now);
+        root.request(ChildId(calls), peer(from), Some(addr()), &ask, now);
         let served = |action: &Action| matches!(action, Action::Serve { .. });
         root.poll(now).iter().any(served)
     };
@@ -871,6 +882,7 @@ fn accusers_need_a_second_one_and_a_clean_record() {
 fn being_full_is_no_reason_for_an_accusation() {
     let candidate = |index| Candidate {
         peer: peer(index),
+        relay: None,
         addrs: vec![addr()],
     };
     // Whether the node that 7 names answers.
@@ -897,6 +909,7 @@ fn being_full_is_no_reason_for_an_accusation() {
                     // 9 names itself, so the search never finds out where it ends.
                     candidates: vec![candidate(named)],
                     complete_us: 0,
+                    clock_us: 0,
                 };
                 assert_eq!(node.notice(session, notice, now), Ok(()));
             }
@@ -912,6 +925,7 @@ fn being_full_is_no_reason_for_an_accusation() {
 fn a_child_of_the_publisher_cannot_hide() {
     let candidate = |index| Candidate {
         peer: peer(index),
+        relay: None,
         addrs: vec![addr()],
     };
     let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 2, 0);
@@ -933,6 +947,7 @@ fn a_child_of_the_publisher_cannot_hide() {
                 path,
                 candidates: vec![candidate(7)],
                 complete_us: 0,
+                clock_us: 0,
             };
             assert_eq!(node.notice(session, notice, now), Ok(()));
         }
@@ -945,6 +960,7 @@ fn a_child_of_the_publisher_cannot_hide() {
 fn a_late_node_moves_only_to_one_that_is_ahead() {
     let candidate = |index| Candidate {
         peer: peer(index),
+        relay: None,
         addrs: vec![addr()],
     };
     // How far ahead the standby says it is, and whether it has the frames.
@@ -968,7 +984,7 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
                 };
                 let from = sessions[&session];
                 let notice = Notice {
-                    kind: match ask.subscribe {
+                    kind: match ask.want == Want::Stream {
                         _ if from == peer(ROOT) => NoticeKind::Refused,
                         true => NoticeKind::Accepted,
                         false => NoticeKind::Ready,
@@ -976,6 +992,7 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
                     path: vec![peer(ROOT), from],
                     candidates: vec![candidate(7), candidate(8)],
                     complete_us: 0,
+                    clock_us: 0,
                 };
                 assert_eq!(node.notice(session, notice, now), Ok(()));
             }
@@ -991,6 +1008,7 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
                     path: vec![peer(ROOT), from],
                     candidates: Vec::new(),
                     complete_us: now * 1000 + ahead_us,
+                    clock_us: 0,
                 };
                 assert_eq!(node.notice(session, alive, now), Ok(()));
                 if is_first || is_true && parent == Some(from) {
@@ -1030,6 +1048,98 @@ fn children_of_a_vanished_node_recover_within_two_seconds() {
         world.longest_gap()
     });
     assert!(worst <= 2_000, "the longest gap was {worst} ms");
+}
+
+/// Two of twenty viewers can only be served by the two with public addresses, which others would like to use too. The
+/// publisher is behind a home router. Then a node with children vanishes.
+#[test]
+fn everyone_finds_a_parent_with_a_direct_path() {
+    let worst = worst_of(200, |seed| {
+        let mut world = World::new(seed);
+        let mut reaches = [Reach::Usual; 20];
+        (reaches[0], reaches[1]) = (Reach::Open, Reach::Open);
+        (reaches[2], reaches[3]) = (Reach::Confined, Reach::Confined);
+        world.random.shuffle(&mut reaches);
+        for reach in reaches {
+            world.join(2, Nature::Honest);
+            if let Some(node) = world.nodes.last_mut() {
+                node.swarm.locate(None, reach);
+            }
+            let pause = world.random.below(1_000);
+            world.run(pause);
+        }
+        world.run(15_000);
+        for index in 1..=20 {
+            assert!(world.has_stream(index), "seed {seed}: {index} is left out");
+            let parent = world.nodes[index]
+                .swarm
+                .parent()
+                .expect("it has the stream");
+            let above = &world.nodes[usize::from(parent.0[0])].swarm;
+            assert!(above.reach.joins(world.nodes[index].swarm.reach));
+        }
+        assert_eq!(world.losers(), 0, "seed {seed}: being moved cost a frame");
+        for node in &mut world.nodes {
+            node.longest_gap = 0;
+        }
+        let parents: Vec<usize> = (1..=20).filter(|index| world.load(*index) == 2).collect();
+        let victim = parents[world.random.below(parents.len() as u64) as usize];
+        world.vanish(victim);
+        world.run(10_000);
+        world.longest_gap()
+    });
+    assert!(worst <= 2_000, "the longest gap was {worst} ms");
+}
+
+/// A viewer with a public address makes room for a node that few others can serve. The publisher does not.
+#[test]
+fn confined_nodes_take_the_slots_that_others_can_do_without() {
+    let asks = |root_is_asked: bool, is_open: bool| {
+        let mut world = World::new(0);
+        world.join(1, Nature::Honest);
+        world.run(1_000);
+        let node = &mut world.nodes[usize::from(!root_is_asked)].swarm;
+        node.slots = 1;
+        node.locate(None, if is_open { Reach::Open } else { Reach::Usual });
+        if !root_is_asked {
+            node.request(
+                ChildId(98),
+                peer(8),
+                Some(addr()),
+                &ask(Want::Stream),
+                world.now,
+            );
+        }
+        let confined = Ask {
+            reach: Reach::Confined,
+            ..ask(Want::Stream)
+        };
+        node.poll(world.now);
+        node.request(ChildId(99), peer(9), Some(addr()), &confined, world.now);
+        node.poll(world.now)
+    };
+    let takes = |actions: &[Action]| {
+        let served = |action: &Action| {
+            matches!(
+                action,
+                Action::Serve {
+                    child: ChildId(99),
+                    ..
+                }
+            )
+        };
+        actions.iter().any(served)
+    };
+    let actions = asks(false, true);
+    assert!(takes(&actions), "{actions:?}");
+    // The two cannot have a direct path, so neither is sent to the other.
+    let moved = |action: &Action| matches!(action, Action::Notify(ChildId(98), notice) if notice.kind == NoticeKind::Move && notice.candidates.is_empty());
+    assert!(actions.iter().any(moved), "{actions:?}");
+    assert!(
+        !takes(&asks(false, false)),
+        "they cannot have a direct path"
+    );
+    assert!(!takes(&asks(true, true)));
 }
 
 impl World {

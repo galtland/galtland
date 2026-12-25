@@ -10,20 +10,21 @@ use std::time::Duration;
 use galtcore::frame::{Frame, Position};
 use galtcore::id::{PeerId, Track};
 use galtcore::link::Candidate;
-use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation};
+use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation, WRONG_CLOCK_US};
 use galtcore::swarm::{Action, ChildId, Millis, ParentId, Swarm};
 use galtcore::wire::{Notice, NoticeKind, Request};
-use iroh::Endpoint;
 use iroh::endpoint::Incoming;
+use iroh::{Endpoint, Watcher};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tracing::{debug, info, warn};
 
 use crate::cache::LiveCache;
 use crate::child::{self, Command, GroupSender, Shared, send_group};
-use crate::net::{SessionError, now_us};
+use crate::net::{SessionError, home_relay, is_located, now_us, reach};
 use crate::parent;
+use crate::relays::Relays;
 
 /// Media track of a broadcast. The only one so far.
 pub const MEDIA_TRACK: u8 = 0;
@@ -34,6 +35,15 @@ pub enum Event {
         id: ParentId,
         notice: Notice,
     },
+    /// By how much this node's clock is ahead of the parent's, at the very least.
+    Clock {
+        id: ParentId,
+        ahead_us: i64,
+    },
+    /// The parent can take this node, but their path is not direct yet.
+    Punching(ParentId),
+    /// The path to a parent is direct.
+    Direct,
     Frame {
         id: ParentId,
         frame: Frame,
@@ -46,12 +56,13 @@ pub enum Event {
     ChildConnected {
         id: ChildId,
         peer: PeerId,
-        addr: SocketAddr,
         commands: mpsc::UnboundedSender<Command>,
     },
     Request {
         id: ChildId,
         request: Request,
+        /// Where the child is, if the path to it is direct.
+        addr: Option<SocketAddr>,
     },
     ChildLeft {
         id: ChildId,
@@ -77,6 +88,8 @@ pub struct Config {
     pub root: Option<Candidate>,
     /// Children served at once.
     pub slots: u8,
+    /// Those that the endpoint was bound with.
+    pub relays: Relays,
     pub send_group: GroupSender,
 }
 
@@ -86,6 +99,7 @@ impl Config {
             track,
             root,
             slots,
+            relays: Relays::default(),
             send_group: Arc::new(|job| Box::pin(send_group(job))),
         }
     }
@@ -93,7 +107,8 @@ impl Config {
 
 /// Takes part in a broadcast until its signed end, and until the children have what is left of it.
 ///
-/// Fails when no node is left that could have the stream.
+/// Fails when no node is left that could have the stream, when none can be reached directly, or when this node's clock is
+/// wrong.
 pub async fn run(
     endpoint: &Endpoint,
     config: Config,
@@ -105,8 +120,17 @@ pub async fn run(
     const MAX_SETUPS: usize = 64;
     /// How long to wait for groups still in flight once the last frame is here.
     const LAST_GROUPS: Duration = Duration::from_secs(5);
+    /// How long to wait for relays before asking for the stream. Afterwards the node asks those it can reach without.
+    const LOCATE: Duration = Duration::from_secs(3);
+    /// Long enough to be sent from node to node a few times.
+    const NO_PATH: Duration = Duration::from_secs(30);
 
     let is_publisher = config.root.is_none();
+    if !config.relays.is_empty() && timeout(LOCATE, is_located(endpoint)).await.is_err() {
+        warn!("no relay answers. Nodes behind other routers may be out of reach");
+    }
+    let mut addrs = endpoint.watch_addr();
+    let mut reports = endpoint.net_report();
     let (mut node, mut events) = Node::new(endpoint, config, cache.clone());
     observe(Observed::Started(PeerId(*endpoint.id().as_bytes())));
     let setups = Arc::new(Semaphore::new(MAX_SETUPS));
@@ -115,7 +139,23 @@ pub async fn run(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last: Option<(u64, Instant)> = None;
     loop {
+        node.locate();
         node.decide(&mut observe);
+        if let Some(ahead_us) = node.clock_error_us {
+            let (seconds, way) = (
+                ahead_us.unsigned_abs() as f64 / 1e6,
+                if ahead_us > 0 { "ahead of" } else { "behind" },
+            );
+            anyhow::bail!(
+                "this computer's clock is {seconds:.1} s {way} the publisher's. Set the clock and try again"
+            );
+        }
+        if !is_publisher && !node.was_direct && node.started.elapsed() > NO_PATH {
+            anyhow::bail!(
+                "no direct connection to any node was possible. Relays only introduce nodes, they carry no video. The \
+                 router or network here may block direct connections"
+            );
+        }
         if node.swarm.is_unknown() {
             anyhow::bail!("the publisher does not know this broadcast");
         }
@@ -141,6 +181,8 @@ pub async fn run(
                 }
             }
             Some(_) = node.tasks.join_next() => {}
+            Ok(_) = addrs.updated() => {}
+            Ok(_) = reports.updated() => {}
             _ = ticks.tick() => {}
             () = updates.finished(), if is_publisher => break,
             () = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
@@ -155,6 +197,7 @@ pub async fn run(
 
 struct Node {
     endpoint: Endpoint,
+    relays: Arc<Relays>,
     track: Track,
     swarm: Swarm,
     timeline: Timeline,
@@ -168,11 +211,15 @@ struct Node {
     /// Every connection. They end when this is dropped.
     tasks: JoinSet<()>,
     started: Instant,
+    root: Option<PeerId>,
+    /// Whether any path to another node was ever direct.
+    was_direct: bool,
+    /// How far this node's clock is ahead of the publisher's, if that is too far.
+    clock_error_us: Option<i64>,
 }
 
 struct Child {
     peer: PeerId,
-    addr: SocketAddr,
     commands: mpsc::UnboundedSender<Command>,
     resume: Option<(u64, u32)>,
     is_served: bool,
@@ -188,8 +235,10 @@ impl Node {
             track,
             root,
             slots,
+            relays,
             send_group,
         } = config;
+        let publisher = root.as_ref().map(|root| root.peer);
         let me = PeerId(*endpoint.id().as_bytes());
         let (events, receiver) = mpsc::channel(256);
         let path = watch::Sender::default();
@@ -202,6 +251,7 @@ impl Node {
         };
         let node = Self {
             endpoint: endpoint.clone(),
+            relays: Arc::new(relays),
             track,
             swarm: Swarm::new(me, root, slots, now_us()),
             timeline: Timeline::default(),
@@ -214,6 +264,9 @@ impl Node {
             next_child: 0,
             tasks: JoinSet::new(),
             started: Instant::now(),
+            root: publisher,
+            was_direct: false,
+            clock_error_us: None,
         };
         (node, receiver)
     }
@@ -228,6 +281,13 @@ impl Node {
         let id = ChildId(self.next_child);
         self.tasks
             .spawn(child::run(id, incoming, self.shared.clone(), setup));
+    }
+
+    /// Takes in what the relays found out about this node.
+    fn locate(&mut self) {
+        let report = self.endpoint.net_report().get();
+        let reach = report.as_ref().map(reach).unwrap_or_default();
+        self.swarm.locate(home_relay(&self.endpoint), reach);
     }
 
     /// Carries out what is due.
@@ -255,13 +315,14 @@ impl Node {
     fn perform(&mut self, action: Action) {
         match action {
             Action::Connect { session, to, ask } => {
-                debug!("asking {:?}, subscribe: {}", to.peer, ask.subscribe);
+                debug!("asking {:?}: {:?}", to.peer, ask.want);
                 let (sender, requests) = mpsc::unbounded_channel();
                 let _ = sender.send(self.request(ask));
                 self.parents.insert(session, (to.peer, sender));
                 let (endpoint, events) = (self.endpoint.clone(), self.shared.events.clone());
+                let relays = self.relays.clone();
                 self.tasks
-                    .spawn(parent::run(endpoint, session, to, requests, events));
+                    .spawn(parent::run(endpoint, relays, session, to, requests, events));
             }
             Action::Subscribe { session, ask } => {
                 debug!("asking the standby for the stream");
@@ -332,6 +393,15 @@ impl Node {
                     self.bar(peer, violation, observe);
                 }
             }
+            // The publisher's clock is the one that frames are judged by. Whoever else is wrong only harms itself.
+            Event::Clock { id, ahead_us } => {
+                let (peer, _) = self.parents.get(&id)?;
+                if Some(*peer) == self.root && ahead_us.unsigned_abs() > WRONG_CLOCK_US {
+                    self.clock_error_us = Some(ahead_us);
+                }
+            }
+            Event::Punching(id) => self.swarm.punching(id, now),
+            Event::Direct => self.was_direct = true,
             Event::ParentLeft { id, peer, why } => {
                 self.parents.remove(&id);
                 if let Some(SessionError::Violation(violation)) = why {
@@ -341,25 +411,19 @@ impl Node {
                 }
                 self.swarm.parent_left(id, now);
             }
-            Event::ChildConnected {
-                id,
-                peer,
-                addr,
-                commands,
-            } => {
+            Event::ChildConnected { id, peer, commands } => {
                 if self.swarm.is_barred(&peer) {
                     let _ = commands.send(Command::Bar);
                 }
                 let child = Child {
                     peer,
-                    addr,
                     commands,
                     resume: None,
                     is_served: false,
                 };
                 self.children.insert(id, child);
             }
-            Event::Request { id, request } => {
+            Event::Request { id, request, addr } => {
                 let child = self.children.get_mut(&id)?;
                 // Asking again for what it already gets changes nothing.
                 if child.is_served {
@@ -368,13 +432,14 @@ impl Node {
                 let Request { track, ask, resume } = request;
                 if track == self.track {
                     child.resume = resume;
-                    self.swarm.request(id, child.peer, child.addr, &ask, now);
+                    self.swarm.request(id, child.peer, addr, &ask, now);
                 } else {
                     let notice = Notice {
                         kind: NoticeKind::UnknownTrack,
                         path: Vec::new(),
                         candidates: Vec::new(),
                         complete_us: 0,
+                        clock_us: 0,
                     };
                     self.command(id, Command::Notify(notice));
                 }

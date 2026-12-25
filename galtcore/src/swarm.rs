@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::net::SocketAddr;
 
-use crate::id::PeerId;
+use crate::id::{PeerId, RelayId};
 use crate::link::Candidate;
 use crate::peers::PeerSet;
 use crate::random::Random;
 use crate::receive::Violation;
-use crate::wire::{Ask, MAX_NAMED, MAX_PATH, Notice, NoticeKind};
+use crate::wire::{Ask, MAX_NAMED, MAX_PATH, Notice, NoticeKind, Reach, Want};
 
 #[cfg(test)]
 mod tests;
@@ -50,6 +50,12 @@ const CONNECT: Millis = 1_500;
 /// The same for a node without a parent, which cannot wait for the slowest.
 const CONNECT_NOW: Millis = 900;
 const ANSWER: Millis = 700;
+/// Both take longer through a relay. Measured with 240 ms round trips and 1% loss: 0.6 s from a node that is connected
+/// to the relay, 1.1 s from a new one, 0.5 s more for another relay, and a second more after a loss.
+const INTRODUCE: Millis = 3_000;
+const INTRODUCE_NOW: Millis = 1_500;
+/// How long a relayed connection may take from the answer to a direct path. Measured: 0.2 to 0.7 s, 0.9 at worst.
+const PUNCH: Millis = 2_000;
 /// A standby that has the stream this much further than this node, without a hole, for so long makes the better parent.
 /// So a parent that is late or keeps some frames back is left, but not when everyone is late: moving makes that worse.
 const AHEAD_US: u64 = 1_000_000;
@@ -130,9 +136,15 @@ pub enum Action {
 pub struct Swarm {
     me: PeerId,
     slots: u8,
+    reach: Reach,
+    /// Where others can ask for this node.
+    relay: Option<RelayId>,
     barred: PeerSet,
     random: Random,
     children: BTreeMap<ChildId, Child>,
+    /// The last open nodes that asked for something, for confined ones, which need them. Every node asks the publisher
+    /// first.
+    open: Vec<Candidate>,
     accusations: Vec<Accusation>,
     /// Peers whose accusation had another one replaced, and those that were replaced. No accusation of theirs counts.
     spent: PeerSet,
@@ -149,10 +161,19 @@ struct Accusation {
     since: Millis,
 }
 
+/// A child about to lose its slot.
+struct Victim {
+    child: ChildId,
+    /// Whether the newcomer cannot wait until the child has found another parent.
+    is_urgent: bool,
+    /// Who accused it besides the newcomer, if that is the reason.
+    accused_by: Option<PeerId>,
+}
+
 struct Child {
-    peer: PeerId,
-    addr: SocketAddr,
+    candidate: Candidate,
     slots: u8,
+    reach: Reach,
     role: Role,
 }
 
@@ -196,6 +217,7 @@ struct Up {
 struct Peer {
     session: ParentId,
     peer: PeerId,
+    relay: Option<RelayId>,
     addrs: Vec<SocketAddr>,
     path: Vec<PeerId>,
     /// When the path last changed.
@@ -245,9 +267,12 @@ impl Swarm {
         Self {
             me,
             slots,
+            reach: Reach::default(),
+            relay: None,
             barred: PeerSet::default(),
             random: Random(seed),
             children: BTreeMap::new(),
+            open: Vec::new(),
             accusations: Vec::new(),
             spent: PeerSet::default(),
             expected: None,
@@ -275,11 +300,22 @@ impl Swarm {
         }
     }
 
+    /// How others can reach this node, as far as it knows by now.
+    pub fn locate(&mut self, relay: Option<RelayId>, reach: Reach) {
+        self.relay = relay;
+        self.reach = reach;
+        if reach == Reach::Confined {
+            // Only open nodes could be its children. They have better choices, and if one of them hung from here, then
+            // both would lose the stream at the same time, with nowhere to go.
+            self.slots = 0;
+        }
+    }
+
     /// Ends every connection with the peer, whoever opened it, and has nothing to do with it again.
     pub fn bar(&mut self, peer: PeerId) {
         self.barred.insert(peer);
         let children = self.children.iter();
-        let children = children.filter(|(_, child)| child.peer == peer);
+        let children = children.filter(|(_, child)| child.candidate.peer == peer);
         for child in children.map(|(id, _)| *id).collect::<Vec<_>>() {
             self.children.remove(&child);
             self.actions.push(Action::Drop(child));
@@ -336,13 +372,14 @@ impl Swarm {
     /// Decides what is due. Call it after every event, and often enough in between to notice silence.
     pub fn poll(&mut self, now: Millis) -> Vec<Action> {
         self.tend_parent(now);
-        // Standbys count on a free slot and a live stream here.
-        if self.free_slots() == 0 || self.needs_parent(now) {
-            let standbys = self.with_role(Role::Standby);
-            for child in standbys {
-                let notice = self.refusal(self.children[&child].peer);
-                self.children.remove(&child);
-                self.actions.push(Action::Notify(child, notice));
+        // Standbys count on a slot and a live stream here.
+        let needs_parent = self.needs_parent(now);
+        for id in self.with_role(Role::Standby) {
+            let child = &self.children[&id];
+            if needs_parent || self.free_slots() == 0 && self.yielding(child.reach).is_none() {
+                let notice = self.refusal(child.candidate.peer, child.reach);
+                self.children.remove(&id);
+                self.actions.push(Action::Notify(id, notice));
             }
         }
         mem::take(&mut self.actions)
@@ -370,21 +407,40 @@ impl Swarm {
 
 /// The side away from the publisher.
 impl Swarm {
-    pub fn request(&mut self, id: ChildId, peer: PeerId, addr: SocketAddr, ask: &Ask, now: Millis) {
+    /// `addr` is where the peer connected from, unless that was through a relay.
+    pub fn request(
+        &mut self,
+        id: ChildId,
+        peer: PeerId,
+        addr: Option<SocketAddr>,
+        ask: &Ask,
+        now: Millis,
+    ) {
         self.children.remove(&id);
         if self.needs_parent(now) || self.path().contains(&peer) {
             let notice = Notice {
                 candidates: Vec::new(),
-                ..self.refusal(peer)
+                ..self.refusal(peer, ask.reach)
             };
             return self.actions.push(Action::Notify(id, notice));
         }
         self.hear(peer, ask, now);
+        let newcomer = Candidate {
+            peer,
+            relay: ask.relay,
+            addrs: addr.into_iter().collect(),
+        };
+        if ask.reach == Reach::Open && ask.slots > 0 {
+            self.open.retain(|known| known.peer != peer);
+            self.open.push(newcomer.clone());
+            let excess = self.open.len().saturating_sub(MAX_NAMED - STANDBYS);
+            self.open.drain(..excess);
+        }
 
-        if ask.subscribe {
+        if ask.want == Want::Stream {
             // The peer is back on a new connection, so the old one is dead or pointless.
             for old in self.with_role(Role::Served) {
-                if self.children[&old].peer == peer {
+                if self.children[&old].candidate.peer == peer {
                     self.children.remove(&old);
                     self.actions.push(Action::Drop(old));
                 }
@@ -395,74 +451,95 @@ impl Swarm {
         let free = self
             .free_slots()
             .saturating_sub(self.expected.is_some().into());
-        let replacing = match ask.subscribe {
-            true if free == 0 && self.has_frames(now) => self.victim(peer, ask, now),
-            _ => None,
+        let victim = match ask.want {
+            Want::Standby => None,
+            _ if free > 0 || !self.has_frames(now) => None,
+            _ => self.victim(peer, ask, now),
         };
         let standbys = self.with_role(Role::Standby).len();
-        let role = match ask.subscribe {
-            true if free > 0 || replacing.is_some() => Role::Served,
-            false if free > 0 && standbys < MAX_STANDBYS => Role::Standby,
-            _ => {
-                let notice = self.refusal(peer);
-                return self.actions.push(Action::Notify(id, notice));
+        let has_room = match ask.want {
+            _ if !self.reach.joins(ask.reach) => false,
+            Want::Standby => {
+                standbys < MAX_STANDBYS && (free > 0 || self.yielding(ask.reach).is_some())
             }
+            Want::Stream | Want::Slot => free > 0 || victim.is_some(),
         };
-        let kind = match (role, replacing) {
-            (Role::Standby, _) => NoticeKind::Ready,
-            (_, None) => NoticeKind::Accepted,
-            (_, Some(_)) => NoticeKind::AcceptedLater,
-        };
-        let displaced = replacing.map(|old| &self.children[&old]);
-        // One without slots did nothing wrong and may take its time. An accused one is cut off, because the newcomer
-        // has waited long enough.
-        let is_accused = displaced.is_some_and(|old| old.slots > 0);
-        let displaced = displaced.map(|old| Candidate {
-            peer: old.peer,
-            addrs: vec![old.addr],
-        });
-        let notice = Notice {
-            kind,
-            path: self.path(),
-            candidates: displaced.map_or_else(|| self.referrals(peer), |old| vec![old]),
-            complete_us: 0,
-        };
-        self.actions.push(match role {
-            Role::Standby => Action::Notify(id, notice),
-            _ => Action::Serve {
-                child: id,
-                notice,
-                replacing: replacing.filter(|_| !is_accused),
-            },
-        });
-        if let Some(old) = replacing {
-            let newcomer = Candidate {
-                peer,
-                addrs: vec![addr],
-            };
-            let notice = Notice {
-                kind: NoticeKind::Move,
-                path: self.path(),
-                candidates: vec![newcomer],
-                complete_us: 0,
-            };
-            if is_accused {
-                self.children.remove(&old);
-                self.actions.push(Action::Dismiss(old, notice));
-            } else {
-                if let Some(old) = self.children.get_mut(&old) {
-                    old.role = Role::Leaving(id);
-                }
-                self.actions.push(Action::Notify(old, notice));
-            }
+        if !has_room {
+            let notice = self.refusal(peer, ask.reach);
+            return self.actions.push(Action::Notify(id, notice));
         }
-        let child = Child {
-            peer,
-            addr,
+        let notice = |kind, path, candidates| Notice {
+            kind,
+            path,
+            candidates,
+            complete_us: 0,
+            clock_us: 0,
+        };
+        let child = |candidate, role| Child {
+            candidate,
             slots: ask.slots,
+            reach: ask.reach,
             role,
         };
-        self.children.insert(id, child);
+        match ask.want {
+            Want::Slot => {
+                let free = notice(NoticeKind::Free, self.path(), Vec::new());
+                return self.actions.push(Action::Notify(id, free));
+            }
+            Want::Standby => {
+                let referrals = self.referrals(peer, ask.reach);
+                let ready = notice(NoticeKind::Ready, self.path(), referrals);
+                self.actions.push(Action::Notify(id, ready));
+                self.children.insert(id, child(newcomer, Role::Standby));
+                return;
+            }
+            Want::Stream => {}
+        }
+        let Some(victim) = victim else {
+            let referrals = self.referrals(peer, ask.reach);
+            self.actions.push(Action::Serve {
+                child: id,
+                notice: notice(NoticeKind::Accepted, self.path(), referrals),
+                replacing: None,
+            });
+            self.children.insert(id, child(newcomer, Role::Served));
+            return;
+        };
+
+        if let Some(second) = victim.accused_by {
+            self.spend(peer, second, self.children[&victim.child].candidate.peer);
+        }
+        // If the newcomer has waited long enough, the child is cut off. Otherwise it may take its time.
+        let Victim { is_urgent, .. } = victim;
+        let displaced = &self.children[&victim.child];
+        // If they cannot have a direct path, the replaced child has to look elsewhere.
+        let can_follow = displaced.reach.joins(ask.reach);
+        let displaced = can_follow.then(|| displaced.candidate.clone());
+        let new_parent = can_follow.then(|| newcomer.clone());
+        self.actions.push(Action::Serve {
+            child: id,
+            notice: notice(
+                NoticeKind::AcceptedLater,
+                self.path(),
+                displaced.into_iter().collect(),
+            ),
+            replacing: Some(victim.child).filter(|_| !is_urgent),
+        });
+        let notice = notice(
+            NoticeKind::Move,
+            self.path(),
+            new_parent.into_iter().collect(),
+        );
+        if is_urgent {
+            self.children.remove(&victim.child);
+            self.actions.push(Action::Dismiss(victim.child, notice));
+        } else {
+            if let Some(old) = self.children.get_mut(&victim.child) {
+                old.role = Role::Leaving(id);
+            }
+            self.actions.push(Action::Notify(victim.child, notice));
+        }
+        self.children.insert(id, child(newcomer, Role::Served));
     }
 
     pub fn child_left(&mut self, id: ChildId) {
@@ -495,70 +572,113 @@ impl Swarm {
         self.accusations.drain(..excess);
     }
 
-    /// The child whose slot a node that serves others should have: one that serves nobody, or else one that the
-    /// newcomer and somebody else accuse. The replaced child becomes the newcomer's, so even a false accusation keeps
-    /// it served.
-    fn victim(&mut self, peer: PeerId, ask: &Ask, now: Millis) -> Option<ChildId> {
+    /// The child whose slot the newcomer should have. A node that serves others gets that of one that serves nobody, or
+    /// else of one that it and somebody else accuse. The replaced child becomes the newcomer's, so even a false
+    /// accusation keeps it served.
+    fn victim(&self, peer: PeerId, ask: &Ask, now: Millis) -> Option<Victim> {
+        if let Some(child) = self.yielding(ask.reach) {
+            return Some(Victim {
+                child,
+                // It lost a parent. The child still has this one, and somebody else that stands by.
+                is_urgent: !ask.accused.is_empty(),
+                accused_by: None,
+            });
+        }
         if ask.slots == 0 {
             return None;
         }
         let served = self.with_role(Role::Served);
-        let idle = served.iter().find(|id| self.children[id].slots == 0);
+        let is_idle = |child: &Child| child.slots == 0 && child.reach != Reach::Confined;
+        let idle = served.iter().find(|id| is_idle(&self.children[id]));
         if let Some(idle) = idle {
-            return Some(*idle);
+            return Some(Victim {
+                child: *idle,
+                is_urgent: false,
+                accused_by: None,
+            });
         }
 
         let is_doubted = self.accusations.iter().any(|known| known.against == peer);
-        let (victim, second) = served.into_iter().find_map(|id| {
+        served.into_iter().find_map(|id| {
             // One that is only getting the slot now still shares it.
             if !self.with_role(Role::Leaving(id)).is_empty() {
                 return None;
             }
-            let against = self.children[&id].peer;
+            let against = self.children[&id].candidate.peer;
             let mut accusations = self.accusations.iter();
             let own = accusations.find(|known| (known.by, known.against) == (peer, against))?;
             let mut accusations = self.accusations.iter();
             let second = accusations.find(|known| known.by != peer && known.against == against)?;
             let wait = if is_doubted { DOUBTED } else { 0 };
-            (now >= own.since + wait).then_some((id, second.by))
-        })?;
-        let replaced = self.children[&victim].peer;
-        for spent in [peer, second, replaced] {
+            (now >= own.since + wait).then_some(Victim {
+                child: id,
+                is_urgent: true,
+                accused_by: Some(second.by),
+            })
+        })
+    }
+
+    /// The child that gives way to a confined node, which can be served by few others. Preferably one that serves
+    /// nobody. The publisher makes no exceptions: anyone can say that they are confined, and its slots are precious.
+    fn yielding(&self, reach: Reach) -> Option<ChildId> {
+        if reach != Reach::Confined || self.reach != Reach::Open || self.up.is_none() {
+            return None;
+        }
+        let served = self.with_role(Role::Served).into_iter();
+        let served = served.filter(|id| {
+            self.children[id].reach != Reach::Confined
+                && self.with_role(Role::Leaving(*id)).is_empty()
+        });
+        served.min_by_key(|id| self.children[id].slots)
+    }
+
+    /// Uses up the word of all who had a part in a replacement.
+    fn spend(&mut self, by: PeerId, second: PeerId, replaced: PeerId) {
+        for spent in [by, second, replaced] {
             self.spent.insert(spent);
         }
         let spent = &self.spent;
         self.accusations
             .retain(|known| known.against != replaced && !spent.contains(&known.by));
-        Some(victim)
     }
 
-    fn refusal(&mut self, to: PeerId) -> Notice {
+    fn refusal(&mut self, to: PeerId, reach: Reach) -> Notice {
         Notice {
             kind: NoticeKind::Refused,
             path: self.path(),
-            candidates: self.referrals(to),
+            candidates: self.referrals(to, reach),
             complete_us: 0,
+            clock_us: 0,
         }
     }
 
-    /// Children that say they can serve others, at the addresses they connected from.
-    fn referrals(&mut self, to: PeerId) -> Vec<Candidate> {
-        let children = self.children.values();
-        let mut candidates: Vec<Candidate> = children
-            .filter(|child| child.role == Role::Served && child.slots > 0 && child.peer != to)
-            .map(|child| Candidate {
-                peer: child.peer,
-                addrs: vec![child.addr],
-            })
-            .collect();
+    /// Children that say they can serve others, at the addresses they connected from. Those that cannot have a direct
+    /// path to the peer are left out. A confined peer is told of open nodes instead, wherever they are.
+    fn referrals(&mut self, to: PeerId, reach: Reach) -> Vec<Candidate> {
+        let mut candidates: Vec<Candidate> = if reach == Reach::Confined {
+            let open = self.open.iter();
+            let open = open.filter(|open| open.peer != to && !self.barred.contains(&open.peer));
+            open.cloned().collect()
+        } else {
+            let children = self.children.values();
+            let children = children.filter(|child| {
+                child.role == Role::Served
+                    && child.slots > 0
+                    && child.reach.joins(reach)
+                    && child.candidate.peer != to
+            });
+            children.map(|child| child.candidate.clone()).collect()
+        };
         self.random.shuffle(&mut candidates);
         candidates.truncate(MAX_NAMED - STANDBYS);
         let standbys = self.up.iter().flat_map(|up| &up.standbys);
         let standbys = standbys.filter(|standby| standby.peer != to && !standby.path.contains(&to));
-        candidates.extend(standbys.map(|standby| Candidate {
+        let standbys = standbys.map(|standby| Candidate {
             peer: standby.peer,
+            relay: standby.relay,
             addrs: standby.addrs.clone(),
-        }));
+        });
+        candidates.extend(standbys);
         candidates
     }
 
@@ -602,6 +722,7 @@ impl Swarm {
             path,
             candidates,
             complete_us,
+            clock_us: _,
         } = notice;
         let mine_us = up.complete_us;
         let root = up.root.peer;
@@ -661,6 +782,14 @@ impl Swarm {
             self.answer(asking, kind, path, candidates, now)?;
         }
         Ok(())
+    }
+
+    /// The other end of a relayed connection has a slot, or stands by. That counts once the path is direct.
+    pub fn punching(&mut self, session: ParentId, now: Millis) {
+        let asking = self.up.as_mut().and_then(|up| up.asking.as_mut());
+        if let Some(asking) = asking.filter(|asking| asking.link.session == session) {
+            asking.deadline = now + PUNCH;
+        }
     }
 
     /// A connection this node opened is gone.
@@ -953,6 +1082,7 @@ impl Swarm {
         let link = Peer {
             session,
             peer: to.peer,
+            relay: to.relay,
             addrs: to.addrs.clone(),
             path: Vec::new(),
             moved: now,
@@ -960,8 +1090,15 @@ impl Swarm {
             ahead_since: None,
             complete_us: 0,
         };
+        // A node that has yet to begin has nothing to lose by waiting.
+        let is_urgent = needs_parent && up.last_new > 0;
+        let patience = match (to.relay.is_some(), is_urgent) {
+            (true, true) => INTRODUCE_NOW,
+            (true, false) => INTRODUCE,
+            (false, _) if needs_parent => CONNECT_NOW,
+            (false, _) => CONNECT,
+        };
         self.actions.push(Action::Connect { session, to, ask });
-        let patience = if needs_parent { CONNECT_NOW } else { CONNECT };
         self.expect(link, needs_parent, false, now + patience);
     }
 
@@ -990,8 +1127,14 @@ impl Swarm {
         let wronged = wronged.map(|(peer, _)| peer);
         let accused = wronged.chain(self.barred.newest_first()).chain(in_vain);
         Ask {
-            subscribe,
+            want: if subscribe {
+                Want::Stream
+            } else {
+                Want::Standby
+            },
             slots: self.slots,
+            reach: self.reach,
+            relay: self.relay,
             accused: accused.copied().take(MAX_NAMED).collect(),
         }
     }
@@ -1037,7 +1180,7 @@ impl Swarm {
                 || up.standbys.iter().any(|standby| standby.peer == *peer)
                 || children
                     .values()
-                    .any(|child| child.role == Role::Served && child.peer == *peer)
+                    .any(|child| child.role == Role::Served && child.candidate.peer == *peer)
         };
         if let Some((to, _)) = up.handover.as_ref().filter(|_| needs_parent) {
             return Some(to.clone()).filter(|to| usable(up, &to.peer));

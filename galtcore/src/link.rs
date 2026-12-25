@@ -7,8 +7,8 @@ use std::str::FromStr;
 use data_encoding::BASE64URL_NOPAD;
 use thiserror::Error;
 
-use crate::id::{BroadcastId, ChannelId, PeerId};
-use crate::wire::{Reader, encode_addrs};
+use crate::id::{BroadcastId, ChannelId, PeerId, RelayId};
+use crate::wire::{Reader, encode_candidate};
 
 /// Most addresses given for one node.
 pub const MAX_ADDRS: usize = 16;
@@ -17,6 +17,8 @@ pub const MAX_ADDRS: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub peer: PeerId,
+    /// The relay that introduces it to nodes that cannot reach it otherwise.
+    pub relay: Option<RelayId>,
     pub addrs: Vec<SocketAddr>,
 }
 
@@ -38,7 +40,7 @@ pub struct InvalidLink;
 
 impl Link {
     const PREFIX: &str = "galt:";
-    const VERSION: u8 = 2;
+    const VERSION: u8 = 3;
 
     fn decode(body: &[u8]) -> Option<Self> {
         let mut reader = Reader::new(body);
@@ -49,10 +51,7 @@ impl Link {
             channel: ChannelId(reader.array()?),
             broadcast: BroadcastId(reader.u64()?),
             bitrate: reader.u32()?,
-            root: Candidate {
-                peer: PeerId(reader.array()?),
-                addrs: reader.addrs()?,
-            },
+            root: reader.candidate()?,
         };
         reader.finish(link)
     }
@@ -73,8 +72,7 @@ impl fmt::Display for Link {
         body.extend_from_slice(&self.channel.0);
         body.extend_from_slice(&self.broadcast.0.to_be_bytes());
         body.extend_from_slice(&self.bitrate.to_be_bytes());
-        body.extend_from_slice(&self.root.peer.0);
-        encode_addrs(&mut body, &self.root.addrs);
+        encode_candidate(&mut body, &self.root);
         write!(f, "{}{}", Self::PREFIX, BASE64URL_NOPAD.encode(&body))
     }
 }
@@ -101,6 +99,7 @@ mod tests {
             bitrate: 4_000_000,
             root: Candidate {
                 peer: PeerId([3; 32]),
+                relay: Some(RelayId([4; 8])),
                 addrs: vec![
                     ([10, 0, 0, 1], 4).into(),
                     ([0, 0, 0, 0, 0, 0, 0, 1u16], 5).into(),

@@ -8,10 +8,10 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::id::{BroadcastId, ChannelId, PeerId, Track};
+use crate::id::{BroadcastId, ChannelId, PeerId, RelayId, Track};
 use crate::link::{Candidate, MAX_ADDRS};
 
-pub const ALPN: &[u8] = b"galtland/swarm/3";
+pub const ALPN: &[u8] = b"galtland/swarm/4";
 /// Longest body of a control message. A notice with the longest path and most candidates fits.
 pub const MAX_CONTROL_LEN: usize = 2048;
 /// Longest path from the publisher to a node, both included.
@@ -32,12 +32,36 @@ pub struct Request {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
-    /// Send the stream now. Otherwise only stand by.
-    pub subscribe: bool,
+    pub want: Want,
     /// Children the sender says it can serve.
     pub slots: u8,
+    pub reach: Reach,
+    /// Where others can ask for the sender.
+    pub relay: Option<RelayId>,
     /// Peers referred by the receiver that turned out useless to the sender.
     pub accused: Vec<PeerId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// Stand by for a later subscription.
+    Standby,
+    /// Send the stream now.
+    Stream,
+    /// Say whether there is a slot. The stream itself has to wait for a direct path.
+    Slot,
+}
+
+/// With whom a node can have a direct path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// Anyone, since it has a public address.
+    Open,
+    /// Those that are not confined, with the help of a relay.
+    #[default]
+    Usual,
+    /// Only those that are open. Its router uses another port for each destination, so nobody can tell which.
+    Confined,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +74,8 @@ pub struct Notice {
     /// Publisher's time up to which the sender has the stream without a hole. Only means something in
     /// [`NoticeKind::Alive`].
     pub complete_us: u64,
+    /// The sender's clock.
+    pub clock_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,12 +92,15 @@ pub enum NoticeKind {
     UnknownTrack,
     /// Nothing changed, except perhaps the path.
     Alive,
-    /// The child has to subscribe to the candidate. Its stream from here ends with a group about a second from now.
+    /// The child has to subscribe to the candidate, or to a node of its choice if there is none. Its stream from here
+    /// ends with a group about a second from now.
     Move,
+    /// There is a slot. Nothing is reserved.
+    Free,
 }
 
 impl NoticeKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Accepted,
         Self::AcceptedLater,
         Self::Ready,
@@ -79,7 +108,24 @@ impl NoticeKind {
         Self::UnknownTrack,
         Self::Alive,
         Self::Move,
+        Self::Free,
     ];
+}
+
+impl Want {
+    const ALL: [Self; 3] = [Self::Standby, Self::Stream, Self::Slot];
+}
+
+impl Reach {
+    const ALL: [Self; 3] = [Self::Open, Self::Usual, Self::Confined];
+
+    /// Whether two nodes can have a direct path.
+    pub fn joins(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Open, _) | (_, Self::Open) => true,
+            _ => self != Self::Confined && other != Self::Confined,
+        }
+    }
 }
 
 impl Request {
@@ -89,8 +135,10 @@ impl Request {
         out.extend_from_slice(&track.channel.0);
         out.extend_from_slice(&track.broadcast.0.to_be_bytes());
         out.push(track.track);
-        out.push(ask.subscribe.into());
+        out.push(ask.want as u8);
         out.push(ask.slots);
+        out.push(ask.reach as u8);
+        encode_relay(&mut out, ask.relay);
         out.push(resume.is_some().into());
         let (group, frame) = resume.unwrap_or_default();
         out.extend_from_slice(&group.to_be_bytes());
@@ -109,15 +157,20 @@ impl Request {
             broadcast: BroadcastId(reader.u64()?),
             track: reader.u8()?,
         };
-        let (subscribe, slots) = (reader.bool()?, reader.u8()?);
+        let want = *Want::ALL.get(usize::from(reader.u8()?))?;
+        let slots = reader.u8()?;
+        let reach = *Reach::ALL.get(usize::from(reader.u8()?))?;
+        let relay = reader.relay()?;
         let resume = match (reader.bool()?, reader.u64()?, reader.u32()?) {
             (false, 0, 0) => None,
             (true, group, frame) => Some((group, frame)),
             _ => return None,
         };
         let ask = Ask {
-            subscribe,
+            want,
             slots,
+            reach,
+            relay,
             accused: reader.peers(MAX_NAMED)?,
         };
         reader.finish(Self { track, ask, resume })
@@ -130,11 +183,11 @@ impl Notice {
         encode_peers(&mut out, &self.path, MAX_PATH);
         let candidates = &self.candidates[..self.candidates.len().min(MAX_NAMED)];
         out.push(candidates.len() as u8);
-        for Candidate { peer, addrs } in candidates {
-            out.extend_from_slice(&peer.0);
-            encode_addrs(&mut out, addrs);
+        for candidate in candidates {
+            encode_candidate(&mut out, candidate);
         }
         out.extend_from_slice(&self.complete_us.to_be_bytes());
+        out.extend_from_slice(&self.clock_us.to_be_bytes());
         out
     }
 
@@ -146,20 +199,15 @@ impl Notice {
         if count > MAX_NAMED {
             return None;
         }
-        let candidates = (0..count)
-            .map(|_| {
-                Some(Candidate {
-                    peer: PeerId(reader.array()?),
-                    addrs: reader.addrs()?,
-                })
-            })
-            .collect::<Option<_>>()?;
-        let complete_us = reader.u64()?;
+        let candidates = (0..count).map(|_| reader.candidate());
+        let candidates = candidates.collect::<Option<_>>()?;
+        let (complete_us, clock_us) = (reader.u64()?, reader.u64()?);
         reader.finish(Self {
             kind,
             path,
             candidates,
             complete_us,
+            clock_us,
         })
     }
 }
@@ -186,7 +234,15 @@ fn encode_peers(out: &mut Vec<u8>, peers: &[PeerId], max: usize) {
     }
 }
 
-pub(crate) fn encode_addrs(out: &mut Vec<u8>, addrs: &[SocketAddr]) {
+fn encode_relay(out: &mut Vec<u8>, relay: Option<RelayId>) {
+    out.push(relay.is_some().into());
+    out.extend_from_slice(&relay.map_or([0; 8], |relay| relay.0));
+}
+
+pub(crate) fn encode_candidate(out: &mut Vec<u8>, candidate: &Candidate) {
+    let Candidate { peer, relay, addrs } = candidate;
+    out.extend_from_slice(&peer.0);
+    encode_relay(out, *relay);
     let addrs = &addrs[..addrs.len().min(MAX_ADDRS)];
     out.push(addrs.len() as u8);
     for addr in addrs {
@@ -246,7 +302,23 @@ impl<'a> Reader<'a> {
         (0..count).map(|_| self.array().map(PeerId)).collect()
     }
 
-    pub(crate) fn addrs(&mut self) -> Option<Vec<SocketAddr>> {
+    fn relay(&mut self) -> Option<Option<RelayId>> {
+        match (self.bool()?, self.array()?) {
+            (false, [0, 0, 0, 0, 0, 0, 0, 0]) => Some(None),
+            (true, id) => Some(Some(RelayId(id))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn candidate(&mut self) -> Option<Candidate> {
+        Some(Candidate {
+            peer: PeerId(self.array()?),
+            relay: self.relay()?,
+            addrs: self.addrs()?,
+        })
+    }
+
+    fn addrs(&mut self) -> Option<Vec<SocketAddr>> {
         let count = usize::from(self.u8()?);
         if count > MAX_ADDRS {
             return None;
@@ -293,8 +365,10 @@ mod tests {
         };
         for resume in [None, Some((0, 0)), Some((u64::MAX, u32::MAX))] {
             let ask = Ask {
-                subscribe: resume.is_some(),
+                want: Want::Slot,
                 slots: 2,
+                reach: Reach::Confined,
+                relay: resume.map(|_| RelayId([3; 8])),
                 accused: vec![PeerId([1; 32]); MAX_NAMED],
             };
             let request = Request { track, ask, resume };
@@ -303,6 +377,7 @@ mod tests {
         for kind in NoticeKind::ALL {
             let candidate = Candidate {
                 peer: PeerId([2; 32]),
+                relay: Some(RelayId([4; 8])),
                 addrs: vec![([0; 16], 5).into()],
             };
             let notice = Notice {
@@ -310,10 +385,11 @@ mod tests {
                 path: vec![PeerId([3; 32]); MAX_PATH],
                 candidates: vec![candidate; MAX_NAMED],
                 complete_us: u64::MAX,
+                clock_us: u64::MAX,
             };
             exact(notice.clone(), notice.encode(), Notice::decode);
         }
-        assert_eq!(Notice::decode(&[7, 0, 0]), None);
+        assert_eq!(Notice::decode(&[8, 0, 0]), None);
         assert_eq!(Notice::decode(&[5, MAX_PATH as u8 + 1]), None);
     }
 }

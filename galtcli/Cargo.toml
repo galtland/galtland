@@ -21,10 +21,14 @@ galtcore.workspace = true
 iroh.workspace = true
 # Only for its congestion controllers. Must be the version iroh uses.
 noq-proto = { version = "1.7.0", default-features = false }
+rustix = { version = "1.1", features = ["time"] }
 thiserror = "2"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+iroh-relay = { version = "1.7.0", default-features = false, features = ["server"] }
 
 [lints]
 workspace = true

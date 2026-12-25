@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What nodes do and do not do through a relay server. The other side has no sockets of its own here, so that the path
+//! to it can never become direct.
+
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use galtcli::cache::LiveCache;
+use galtcli::net::{
+    CLOSE_VIOLATION, NetConfig, bind, home_relay, is_located, now_us, read_control, write_control,
+};
+use galtcli::node::{self, Config, Observed};
+use galtcli::relays::Relays;
+use galtcore::frame::{Flags, Frame, Position};
+use galtcore::id::{BroadcastId, ChannelKey, PeerId, RelayId, Track};
+use galtcore::link::Candidate;
+use galtcore::wire::{ALPN, Ask, Notice, NoticeKind, Reach, Request, Want, encode_group_header};
+use iroh::endpoint::{ConnectionError, presets};
+use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl};
+use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use tokio::time::timeout;
+
+fn key() -> ChannelKey {
+    ChannelKey::from_bytes(&[1; 32])
+}
+
+fn track() -> Track {
+    Track {
+        channel: key().id(),
+        broadcast: BroadcastId(7),
+        track: 0,
+    }
+}
+
+fn frame() -> Frame {
+    let position = Position {
+        group: 0,
+        frame: 0,
+        timestamp_us: now_us(),
+        flags: Flags::END_OF_GROUP,
+    };
+    Frame::sign(&key(), &track(), position, "video".into())
+}
+
+async fn relay() -> anyhow::Result<(Server, RelayUrl)> {
+    let mut config = ServerConfig::default();
+    config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    let server = Server::spawn(config).await?;
+    let addr = server.http_addr().context("the relay does not listen")?;
+    Ok((server, format!("http://{addr}").parse()?))
+}
+
+/// An endpoint that has nothing but the relay.
+async fn relay_only(url: &RelayUrl) -> anyhow::Result<Endpoint> {
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .relay_mode(RelayMode::custom([url.clone()]))
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await?;
+    endpoint.online().await;
+    Ok(endpoint)
+}
+
+async fn node(url: &RelayUrl) -> anyhow::Result<Endpoint> {
+    let endpoint = bind(NetConfig {
+        bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        relays: Relays::new([url.clone()]),
+        ..NetConfig::default()
+    });
+    let endpoint = endpoint.await?;
+    timeout(Duration::from_secs(10), is_located(&endpoint)).await?;
+    Ok(endpoint)
+}
+
+fn config(url: &RelayUrl, root: Option<&Endpoint>) -> Config {
+    let root = root.map(|root| Candidate {
+        peer: PeerId(*root.id().as_bytes()),
+        relay: home_relay(root),
+        addrs: Vec::new(),
+    });
+    Config {
+        relays: Relays::new([url.clone()]),
+        ..Config::new(track(), root, 2)
+    }
+}
+
+/// Everything there is to stop a stranger that claims to be ready for media.
+#[tokio::test]
+async fn a_parent_sends_no_media_through_a_relay() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let publisher = node(&url).await?;
+    let cache = Arc::new(LiveCache::default());
+    cache.push(frame());
+    let greedy = relay_only(&url).await?;
+    let asks = async {
+        let to = EndpointAddr::new(publisher.id()).with_relay_url(url.clone());
+        let conn = greedy.connect(to, ALPN).await?;
+        let (mut requests, mut answers) = conn.open_bi().await?;
+        let ask = Ask {
+            want: Want::Stream,
+            slots: 0,
+            reach: Reach::Usual,
+            relay: None,
+            accused: Vec::new(),
+        };
+        let request = Request {
+            track: track(),
+            ask,
+            resume: None,
+        };
+        write_control(&mut requests, &request.encode()).await?;
+        let answer = Notice::decode(&read_control(&mut answers).await?).context("no answer")?;
+        assert_eq!(answer.kind, NoticeKind::Accepted);
+        // Longer than a parent waits for a direct path.
+        let media = timeout(Duration::from_secs(7), conn.accept_uni()).await;
+        assert!(!matches!(media, Ok(Ok(_))), "media came through the relay");
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = node::run(&publisher, config(&url, None), cache.clone(), |_| {}) => ended?,
+        asked = asks => return asked,
+    }
+    anyhow::bail!("the publisher stopped")
+}
+
+#[tokio::test]
+async fn a_viewer_takes_no_media_through_a_relay() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let (parent, viewer) = (relay_only(&url).await?, node(&url).await?);
+    let offers = async {
+        let conn = parent.accept().await.context("closed")?.await?;
+        let (mut answers, mut requests) = conn.accept_bi().await?;
+        let request = Request::decode(&read_control(&mut requests).await?).context("no request")?;
+        assert_eq!(request.ask.want, Want::Slot);
+        let free = Notice {
+            kind: NoticeKind::Free,
+            path: vec![PeerId(*parent.id().as_bytes())],
+            candidates: Vec::new(),
+            complete_us: 0,
+            clock_us: now_us(),
+        };
+        write_control(&mut answers, &free.encode()).await?;
+        let frame = frame();
+        let mut stream = conn.open_uni().await?;
+        stream.write_all(&encode_group_header(0, 0, 0)).await?;
+        stream
+            .write_all(&[frame.header().as_ref(), frame.payload()].concat())
+            .await?;
+        stream.finish()?;
+        anyhow::Ok(conn.closed().await)
+    };
+    let mut played = 0;
+    let watches = node::run(
+        &viewer,
+        config(&url, Some(&parent)),
+        Arc::default(),
+        |seen| {
+            played += u32::from(matches!(seen, Observed::Frame(_)));
+        },
+    );
+    let both = async { tokio::join!(watches, offers) };
+    let (watched, closed) = timeout(Duration::from_secs(10), both).await?;
+    assert!(watched.is_err(), "the viewer reported success");
+    let closed = closed?;
+    assert_eq!(played, 0);
+    assert!(
+        matches!(&closed, ConnectionError::ApplicationClosed(why) if why.error_code == CLOSE_VIOLATION),
+        "{closed}"
+    );
+    Ok(())
+}
+
+/// The relay brings two nodes together, and one that cannot do without it is told.
+#[tokio::test]
+async fn the_stream_needs_a_direct_path_that_a_relay_helps_to_find() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let (publisher, viewer) = (node(&url).await?, node(&url).await?);
+    let blocked = relay_only(&url).await?;
+    let cache = Arc::new(LiveCache::default());
+    cache.push(frame());
+    let (first, played) = tokio::sync::oneshot::channel();
+    let mut first = Some(first);
+    let watches = node::run(
+        &viewer,
+        config(&url, Some(&publisher)),
+        Arc::default(),
+        |seen| {
+            if matches!(seen, Observed::Frame(_)) {
+                first.take().map(|first| first.send(()));
+            }
+        },
+    );
+    let fails = node::run(
+        &blocked,
+        config(&url, Some(&publisher)),
+        Arc::default(),
+        |seen| {
+            assert!(!matches!(seen, Observed::Frame(_)));
+        },
+    );
+    let both = async {
+        let fails = timeout(Duration::from_secs(40), fails);
+        let (played, failed) = tokio::join!(timeout(Duration::from_secs(10), played), fails);
+        played.context("the viewer got nothing")??;
+        let failed = failed.context("the blocked viewer keeps trying")?;
+        let why = failed
+            .err()
+            .context("the blocked viewer reported success")?;
+        assert!(why.to_string().starts_with("no direct connection"), "{why}");
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = node::run(&publisher, config(&url, None), cache, |_| {}) => ended?,
+        ended = watches => ended?,
+        done = both => return done,
+    }
+    anyhow::bail!("a node stopped too early")
+}
+
+#[test]
+fn a_relay_outside_the_list_has_no_address() -> anyhow::Result<()> {
+    let known: RelayUrl = "https://relay.example/".parse()?;
+    let relays = Relays::new([known.clone()]);
+    assert_eq!(relays.url(RelayId::of(known.as_str())), Some(&known));
+    assert_eq!(relays.url(RelayId::of("https://other.example/")), None);
+    Ok(())
+}

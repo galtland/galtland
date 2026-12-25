@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use galtcore::id::PeerId;
+use galtcore::id::{PeerId, RelayId};
 use galtcore::receive::Violation;
-use galtcore::wire::{ALPN, MAX_CONTROL_LEN};
-use iroh::Endpoint;
+use galtcore::wire::{ALPN, MAX_CONTROL_LEN, Reach};
 use iroh::endpoint::{
-    Connection, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
+    Connection, Path, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
 };
+use iroh::unstable_net_report::NetReport;
+use iroh::{Endpoint, TransportAddr, Watcher};
+use rustix::time::{ClockId, clock_gettime};
 use thiserror::Error;
 
 use crate::congestion::LossTolerantConfig;
@@ -57,12 +59,14 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     /// Every connection carries something several times a second, so a vanished peer frees its slot this soon.
     const IDLE: Duration = Duration::from_secs(3);
     const KEEP_ALIVE: Duration = Duration::from_secs(1);
+    /// The path that carries the connection is never quiet. This is for the relayed one behind it.
+    const PATH_KEEP_ALIVE: Duration = Duration::from_secs(5);
 
     let transport = QuicTransportConfig::builder()
         .max_idle_timeout(Some(IDLE.try_into()?))
         .default_path_max_idle_timeout(IDLE)
         .keep_alive_interval(KEEP_ALIVE)
-        .default_path_keep_alive_interval(KEEP_ALIVE)
+        .default_path_keep_alive_interval(PATH_KEEP_ALIVE)
         .max_concurrent_bidi_streams(1u8.into())
         .max_concurrent_uni_streams(MAX_STREAMS.into())
         .receive_window(MAX_UNREAD.into())
@@ -84,11 +88,88 @@ pub fn peer_id(conn: &Connection) -> PeerId {
     PeerId(*conn.remote_id().as_bytes())
 }
 
-/// Microseconds since the Unix epoch.
+/// Microseconds since the Unix epoch. The system's clock is read only once, so that setting it does not disturb a running
+/// broadcast. After that a clock counts that never jumps, and that goes on while the computer sleeps.
 pub fn now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_micros() as u64)
+    static STARTED: LazyLock<(u64, u64)> = LazyLock::new(|| {
+        let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let wall_us = wall.map_or(0, |elapsed| elapsed.as_micros() as u64);
+        (wall_us, uptime_us())
+    });
+    let (wall_us, started_us) = *STARTED;
+    wall_us + uptime_us().saturating_sub(started_us)
+}
+
+fn uptime_us() -> u64 {
+    let now = clock_gettime(ClockId::Boottime);
+    now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1_000
+}
+
+/// The peer's address, if packets can go straight to it.
+pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
+    let paths = conn.paths();
+    paths.iter().find_map(|path| match path.remote_addr() {
+        TransportAddr::Ip(addr) => Some(*addr),
+        _ => None,
+    })
+}
+
+pub fn is_direct(conn: &Connection) -> bool {
+    conn.paths().iter().any(|path| is_in_use(&path, true))
+}
+
+fn is_in_use(path: &Path<'_>, is_direct: bool) -> bool {
+    path.is_selected() && path.is_ip() == is_direct
+}
+
+/// Waits until packets go straight to the peer.
+pub async fn becomes_direct(conn: &Connection) {
+    wait_for_path(conn, true).await;
+}
+
+/// Waits until packets go through a relay.
+pub async fn becomes_relayed(conn: &Connection) {
+    wait_for_path(conn, false).await;
+}
+
+async fn wait_for_path(conn: &Connection, is_direct: bool) {
+    let mut paths = conn.paths_stream();
+    let path = paths.wait_any(|path| is_in_use(path, is_direct)).await;
+    if path.is_none() {
+        // The connection ended, which others notice.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The relay where others can ask for this node.
+pub fn home_relay(endpoint: &Endpoint) -> Option<RelayId> {
+    let addr = endpoint.addr();
+    addr.relay_urls()
+        .next()
+        .map(|url| RelayId::of(url.as_str()))
+}
+
+/// Waits until relays told the node how others can reach it.
+pub async fn is_located(endpoint: &Endpoint) {
+    endpoint.online().await;
+    let mut reports = endpoint.net_report();
+    while reports.get().is_none() {
+        if reports.updated().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// With whom a node can have a direct path, by what relays saw of it.
+pub fn reach(report: &NetReport) -> Reach {
+    let is_own = |addr| UdpSocket::bind((addr, 0)).is_ok();
+    if report.global_v4.is_some_and(|addr| is_own(*addr.ip())) {
+        Reach::Open
+    } else if report.mapping_varies_by_dest_ipv4 == Some(true) && !report.udp_v6 {
+        Reach::Confined
+    } else {
+        Reach::Usual
+    }
 }
 
 pub async fn write_control(stream: &mut SendStream, body: &[u8]) -> anyhow::Result<()> {

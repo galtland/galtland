@@ -24,6 +24,17 @@ const TRANSIT_US: u64 = 1_000_000;
 /// How many groups up to the newest one a node keeps track of.
 pub const GROUP_WINDOW: u64 = 16;
 
+/// A clock that is certainly this far off is wrong. A little less than [`CLOCK_SKEW_US`], because a frame may travel
+/// faster than the answer that told the time, and must not look like an attack.
+pub const WRONG_CLOCK_US: u64 = CLOCK_SKEW_US - 250_000;
+
+/// By how much a node's clock is ahead of a peer's, or behind if negative, at the very least. The node `asked_us` and got
+/// the answer at `received_us` on its own clock, and the peer's clock said `answered_us` in between.
+pub fn clock_error_us(asked_us: u64, answered_us: u64, received_us: u64) -> i64 {
+    let nearest = answered_us.clamp(asked_us, received_us.max(asked_us));
+    nearest as i64 - answered_us as i64
+}
+
 /// Something no honest peer sends. The answer is to drop and bar it, unless [`Violation::is_publishers`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
@@ -288,6 +299,14 @@ mod tests {
                 now_us,
             )?
             .with_payload(Bytes::copy_from_slice(payload))
+    }
+
+    #[test]
+    fn the_time_an_answer_takes_is_no_clock_error() {
+        assert_eq!(clock_error_us(10, 10, 90), 0);
+        assert_eq!(clock_error_us(10, 90, 90), 0);
+        assert_eq!(clock_error_us(10, 7, 90), 3);
+        assert_eq!(clock_error_us(10, 95, 90), -5);
     }
 
     #[test]

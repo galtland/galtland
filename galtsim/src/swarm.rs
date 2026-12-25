@@ -172,7 +172,7 @@ impl Node {
         let mut command = Command::new(program);
         command
             .args(args)
-            .arg("--no-offload")
+            .args(["--no-offload", "--no-relay"])
             .args(["--log", "/dev/stdout"]);
         command
             .stdin(Stdio::null())

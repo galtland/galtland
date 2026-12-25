@@ -12,7 +12,7 @@ use galtcore::id::PeerId;
 use galtcore::receive::{FORWARD_AGE_US, Violation};
 use galtcore::swarm::{ChildId, HEARTBEAT};
 use galtcore::wire::{Notice, NoticeKind, Request, encode_group_header};
-use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream, WriteError};
+use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, WriteError};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval, sleep_until, timeout, timeout_at};
@@ -20,8 +20,8 @@ use tracing::debug;
 
 use crate::cache::{GroupFrames, LiveCache, Updates};
 use crate::net::{
-    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, now_us, peer_id, read_control,
-    unexpected_bi, unexpected_uni, write_control,
+    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, becomes_relayed,
+    direct_addr, now_us, peer_id, read_control, unexpected_bi, unexpected_uni, write_control,
 };
 use crate::node::Event;
 
@@ -69,9 +69,6 @@ pub struct Shared {
 
 /// `setup` is held until the child is taken in, to bound the number of strangers.
 pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: OwnedSemaphorePermit) {
-    let IncomingAddr::Ip(addr) = incoming.remote_addr() else {
-        return incoming.refuse();
-    };
     let accepted = timeout(SETUP_TIMEOUT, async {
         anyhow::Ok(incoming.accept()?.await?)
     });
@@ -82,12 +79,7 @@ pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: OwnedSe
     };
     let peer = peer_id(&conn);
     let (commands, receiver) = mpsc::unbounded_channel();
-    let connected = Event::ChildConnected {
-        id,
-        peer,
-        addr,
-        commands,
-    };
+    let connected = Event::ChildConnected { id, peer, commands };
     if shared.events.send(connected).await.is_err() {
         return;
     }
@@ -124,7 +116,7 @@ async fn talk(
         streams = streams => streams.context("no request in time")?.context("no request")?,
         _ = commands.recv() => return Err(barred(conn)),
     };
-    let mut requests = pin!(read_requests(&mut requests, id, events));
+    let mut requests = pin!(read_requests(conn, &mut requests, id, events));
     let mut path = shared.path.clone();
     let mut heartbeat = interval(Duration::from_millis(HEARTBEAT));
     let mut setup = Some(setup);
@@ -142,22 +134,24 @@ async fn talk(
                 Some(Command::Notify(notice)) => {
                     match notice.kind {
                         NoticeKind::Refused | NoticeKind::UnknownTrack => leave_at = Instant::now() + LINGER,
+                        // Still a stranger, that has to come up with a direct path.
+                        NoticeKind::Free => {}
                         _ => setup = None,
                     }
-                    write_control(&mut answers, &notice.encode()).await?;
+                    answer(&mut answers, notice).await?;
                 }
                 Some(Command::Dismiss(notice)) => {
                     // Resets the groups under way.
                     serving.set(None);
                     is_dismissed = true;
                     leave_at = Instant::now() + LINGER;
-                    write_control(&mut answers, &notice.encode()).await?;
+                    answer(&mut answers, notice).await?;
                 }
                 Some(Command::Serve { notice, resume, begin }) => {
                     setup = None;
-                    write_control(&mut answers, &notice.encode()).await?;
+                    answer(&mut answers, notice).await?;
                     if serving.is_none() {
-                        serving.set(Some(send_groups(conn, shared, resume, begin, end_before.clone())));
+                        serving.set(Some(serve(conn, shared, resume, begin, end_before.clone())));
                     }
                 }
             },
@@ -168,8 +162,9 @@ async fn talk(
                     path: path.borrow_and_update().clone(),
                     candidates: Vec::new(),
                     complete_us: shared.cache.complete_us(),
+                    clock_us: 0,
                 };
-                write_control(&mut answers, &alive.encode()).await?;
+                answer(&mut answers, alive).await?;
             }
             Ok(()) = path.changed(), if setup.is_none() => heartbeat.reset_immediately(),
             result = async { serving.as_mut().as_pin_mut().expect("checked below").await }, if serving.is_some() => {
@@ -182,8 +177,15 @@ async fn talk(
     }
 }
 
+/// Sends a notice with the time of sending.
+async fn answer(stream: &mut SendStream, mut notice: Notice) -> anyhow::Result<()> {
+    notice.clock_us = now_us();
+    write_control(stream, &notice.encode()).await
+}
+
 /// Passes requests on until something goes wrong.
 async fn read_requests(
+    conn: &Connection,
     stream: &mut RecvStream,
     id: ChildId,
     events: &mpsc::Sender<Event>,
@@ -194,12 +196,34 @@ async fn read_requests(
             request.ok_or(Violation::Malformed.into())
         });
         let sent = match request {
-            Ok(request) => events.send(Event::Request { id, request }).await,
+            Ok(request) => {
+                let addr = direct_addr(conn);
+                events.send(Event::Request { id, request, addr }).await
+            }
             Err(error) => return error,
         };
         if sent.is_err() {
             return anyhow::anyhow!("the node has stopped").into();
         }
+    }
+}
+
+/// Sends the groups for as long as the path is direct. A relay is somebody else's, and gets no media.
+async fn serve(
+    conn: &Connection,
+    shared: &Shared,
+    resume: Option<(u64, u32)>,
+    begin: Option<u64>,
+    end_before: watch::Receiver<u64>,
+) -> Result<(), SessionError> {
+    // The child saw a direct path before it asked. This side may see it a moment later.
+    let direct = timeout(SETUP_TIMEOUT, becomes_direct(conn));
+    direct.await.context("no direct path")?;
+    tokio::select! {
+        // First, because each packet that is sent afterwards may go through the relay.
+        biased;
+        () = becomes_relayed(conn) => Err(anyhow::anyhow!("the direct path is gone").into()),
+        sent = send_groups(conn, shared, resume, begin, end_before) => sent,
     }
 }
 
