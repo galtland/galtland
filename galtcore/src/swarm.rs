@@ -102,9 +102,10 @@ const EXPECTED: Millis = 2_000;
 const FAREWELL: Millis = 5_000;
 /// The longest pause between searches for a standby.
 const SEARCH_MAX: Millis = 8_000;
-/// How many a phone with one standby asks for a second before it pauses. Each refusal names more to ask, so without this
-/// it would go on for ever in a tree without a free slot, at 8 kB for each.
+/// How many a phone asks for a standby before it pauses, and how much longer than others. Each refusal names more to
+/// ask, so without this it would go on for ever in a tree without a free slot.
 const ROUND: u32 = 4;
+const LONGER: Millis = 4;
 
 /// A connection this node opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1324,8 +1325,9 @@ impl Swarm {
         if up.insists && needs_parent {
             return None;
         }
-        // Nobody hangs from a node that shares nothing, and one standby will do for a while.
-        let is_patient = !needs_parent && self.slots == 0 && !up.standbys.is_empty();
+        // Nobody hangs from a node that shares nothing, so it can wait. A confined one has few that can serve it, and
+        // must know them before it needs them.
+        let is_patient = !needs_parent && self.slots == 0 && self.reach != Reach::Confined;
         if is_patient && now < up.search_at {
             return None;
         }
@@ -1341,7 +1343,7 @@ impl Swarm {
         }
         if !needs_parent {
             up.searched = 0;
-            up.search_at = now + up.search_pause;
+            up.search_at = now + up.search_pause * if is_patient { LONGER } else { 1 };
             up.search_pause = (2 * up.search_pause).min(SEARCH_MAX);
         }
         Some(up.root.clone())

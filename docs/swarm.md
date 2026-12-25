@@ -124,9 +124,9 @@ Every node applies these rules on its own. Nobody sees the whole tree.
 - **Leeches.** A newcomer that can serve others takes the slot of a child that cannot, unless that child is confined.
   The old child gets its last groups from the node while it moves below the newcomer, which holds a slot for it.
 - **Standbys.** A node keeps two other nodes connected that have a free slot. They do not depend on each other, on its
-  parent (unless that is the publisher) or on the node itself. A node that shares nothing and has one asks four others
-  at a time for the second, and then pauses, for up to 8 seconds. In a full tree the search would never end otherwise,
-  since each refusal names more nodes to ask.
+  parent (unless that is the publisher) or on the node itself. A node that shares nothing asks four others at a time for
+  them, and then pauses, for 2 seconds at first and up to 32. In a full tree the search would never end otherwise, since
+  each refusal names more nodes to ask. A confined node does not pause, because few others can serve it.
 - **Switching.** A node leaves a parent that has sent nothing for 0.6 seconds. One that is there but brings no new frame
   is left after 0.7 seconds if it is a child of the publisher, which always has the stream, and otherwise 1.2 seconds
   after it first says that it has more than the node. A parent that has nothing new either is itself looking for one.

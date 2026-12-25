@@ -1078,49 +1078,54 @@ fn a_search_without_an_end_slows_down() {
         relay: None,
         addrs: vec![addr()],
     };
-    let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 0, 0);
-    // The parent, and one standby.
-    let (mut has, mut asked) = (Vec::new(), Vec::new());
-    for now in (1..60_000).step_by(50) {
-        for action in node.poll(now) {
-            let Action::Connect { session, to, ask } = action else {
-                continue;
-            };
-            let kind = match ask.want {
-                Want::Stream => NoticeKind::Accepted,
-                _ if to.peer != peer(ROOT) && has.len() < 2 => NoticeKind::Ready,
-                _ => NoticeKind::Refused,
-            };
-            let path = vec![peer(ROOT), to.peer];
-            if kind == NoticeKind::Refused {
-                asked.push(now);
-            } else {
-                has.push((session, path.clone()));
+    for standbys in [0, 1] {
+        let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 0, 0);
+        // The parent, and the standbys.
+        let (mut has, mut asked) = (Vec::new(), Vec::new());
+        for now in (1..60_000).step_by(50) {
+            for action in node.poll(now) {
+                let Action::Connect { session, to, ask } = action else {
+                    continue;
+                };
+                let kind = match ask.want {
+                    Want::Stream => NoticeKind::Accepted,
+                    _ if to.peer != peer(ROOT) && has.len() <= standbys => NoticeKind::Ready,
+                    _ => NoticeKind::Refused,
+                };
+                let path = vec![peer(ROOT), to.peer];
+                if kind == NoticeKind::Refused {
+                    asked.push(now);
+                } else {
+                    has.push((session, path.clone()));
+                }
+                let notice = Notice {
+                    kind,
+                    path,
+                    candidates: (10..30).map(candidate).collect(),
+                    complete_us: 0,
+                    clock_us: 0,
+                };
+                assert_eq!(node.notice(session, notice, now), Ok(()));
             }
-            let notice = Notice {
-                kind,
-                path,
-                candidates: (10..30).map(candidate).collect(),
-                complete_us: 0,
-                clock_us: 0,
-            };
-            assert_eq!(node.notice(session, notice, now), Ok(()));
+            for (session, path) in &has {
+                let alive = Notice {
+                    kind: NoticeKind::Alive,
+                    path: path.clone(),
+                    candidates: Vec::new(),
+                    complete_us: now * 1000,
+                    clock_us: 0,
+                };
+                assert_eq!(node.notice(*session, alive, now), Ok(()));
+            }
+            node.frame(has[0].0, Some(now * 1000), now);
         }
-        for (session, path) in &has {
-            let alive = Notice {
-                kind: NoticeKind::Alive,
-                path: path.clone(),
-                candidates: Vec::new(),
-                complete_us: now * 1000,
-                clock_us: 0,
-            };
-            assert_eq!(node.notice(*session, alive, now), Ok(()));
-        }
-        node.frame(has[0].0, Some(now * 1000), now);
+        let late = asked.iter().filter(|at| **at > 30_000).count();
+        let all = asked.len();
+        assert!(
+            all >= 15 && late <= 10,
+            "{standbys} standbys: {all} asked, {late} late"
+        );
     }
-    let late = asked.iter().filter(|at| **at > 30_000).count();
-    let all = asked.len();
-    assert!(all >= 30 && late <= 25, "{all} asked, {late} late");
 }
 
 /// A node that lost all its connections at once goes back to its parent. If only the parent is gone, a standby is next.
