@@ -157,7 +157,7 @@ async fn talk(
                     kind: NoticeKind::Alive,
                     path: path.borrow_and_update().clone(),
                     candidates: Vec::new(),
-                    newest_us: shared.cache.newest_us(),
+                    complete_us: shared.cache.complete_us(),
                 };
                 write_control(&mut answers, &alive.encode()).await?;
             }

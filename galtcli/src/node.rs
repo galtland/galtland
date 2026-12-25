@@ -373,7 +373,7 @@ impl Node {
                         kind: NoticeKind::UnknownTrack,
                         path: Vec::new(),
                         candidates: Vec::new(),
-                        newest_us: 0,
+                        complete_us: 0,
                     };
                     self.command(id, Command::Notify(notice));
                 }
@@ -404,12 +404,12 @@ impl Node {
         let is_new = self.timeline.insert(position);
         // Media too old to pass on is no reason to stay with a parent.
         let is_useful = is_new && now_us() <= position.timestamp_us.saturating_add(FORWARD_AGE_US);
-        self.swarm
-            .frame(id, is_useful.then_some(position.timestamp_us), now);
         if is_new {
             observe(Observed::Frame(&frame));
             self.cache.push(frame);
         }
+        let complete_us = is_useful.then(|| self.cache.complete_us());
+        self.swarm.frame(id, complete_us, now);
         position.flags.ends_broadcast().then_some(position)
     }
 

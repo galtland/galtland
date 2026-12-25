@@ -43,8 +43,8 @@ const MAX_STANDBYS: usize = 32;
 /// How long to wait for an answer, with and without a connection to set up first.
 const CONNECT: Millis = 1_500;
 const ANSWER: Millis = 700;
-/// A standby whose newest frame has been this much newer than this node's for so long makes the better parent. When
-/// everyone is late nobody has one, so nobody moves and makes it worse.
+/// A standby that has the stream this much further than this node, without a hole, for so long makes the better parent.
+/// So a parent that is late or keeps some frames back is left, but not when everyone is late: moving makes that worse.
 const AHEAD_US: u64 = 1_000_000;
 const AHEAD_FOR: Millis = 1_000;
 /// How long the old parent stays as a fallback after such a move: until the new one has served this long, or has
@@ -155,8 +155,8 @@ struct Up {
     records: BTreeMap<PeerId, Record>,
     started: Option<Millis>,
     last_new: Millis,
-    /// Publisher's time of the newest frame.
-    newest_us: u64,
+    /// Publisher's time up to which this node has the stream without a hole.
+    complete_us: u64,
     search_at: Millis,
     search_pause: Millis,
     root_unknown: bool,
@@ -169,8 +169,8 @@ struct Peer {
     heard: Millis,
     /// Since when this node, as a standby, is far enough ahead.
     ahead_since: Option<Millis>,
-    /// Publisher's time of its newest frame, as it says.
-    newest_us: u64,
+    /// The same for that node, as it says.
+    complete_us: u64,
 }
 
 struct Parent {
@@ -224,7 +224,7 @@ impl Swarm {
                 records: BTreeMap::new(),
                 started: None,
                 last_new: 0,
-                newest_us: 0,
+                complete_us: 0,
                 search_at: 0,
                 search_pause: REFUSED,
                 root_unknown: false,
@@ -374,7 +374,7 @@ impl Swarm {
             kind,
             path: self.path(),
             candidates: displaced.map_or_else(|| self.referrals(peer), |old| vec![old]),
-            newest_us: 0,
+            complete_us: 0,
         };
         self.actions.push(match role {
             Role::Standby => Action::Notify(id, notice),
@@ -396,7 +396,7 @@ impl Swarm {
                 kind: NoticeKind::Move,
                 path: self.path(),
                 candidates: vec![newcomer],
-                newest_us: 0,
+                complete_us: 0,
             };
             self.actions.push(Action::Notify(old, notice));
         }
@@ -435,7 +435,7 @@ impl Swarm {
             kind: NoticeKind::Refused,
             path: self.path(),
             candidates: self.referrals(to),
-            newest_us: 0,
+            complete_us: 0,
         }
     }
 
@@ -471,13 +471,13 @@ impl Swarm {
 
 /// The side towards the publisher.
 impl Swarm {
-    /// A frame passed every check. `new_us` is the publisher's time of a frame that nobody else brought. Do not
-    /// report a frame as new if it is too old to pass on.
+    /// A frame passed every check. If nobody else brought it before, `new_us` is the publisher's time up to which this
+    /// node now has the stream without a hole. Do not report a frame as new if it is too old to pass on.
     pub fn frame(&mut self, session: ParentId, new_us: Option<u64>, now: Millis) {
         let Some(up) = &mut self.up else { return };
         if let Some(new_us) = new_us {
             up.last_new = now;
-            up.newest_us = up.newest_us.max(new_us);
+            up.complete_us = up.complete_us.max(new_us);
         }
         if let Some(parent) = up.parent_at(session) {
             parent.link.heard = now;
@@ -501,7 +501,7 @@ impl Swarm {
             kind,
             path,
             candidates,
-            newest_us,
+            complete_us,
         } = notice;
         if let Some(parent) = up.parent_at(session) {
             parent.link.heard = now;
@@ -525,9 +525,9 @@ impl Swarm {
         } else if let Some(standby) = up.standbys.iter_mut().find(|s| s.session == session) {
             standby.heard = now;
             standby.path = path;
-            standby.newest_us = newest_us;
+            standby.complete_us = complete_us;
             match kind {
-                NoticeKind::Alive if newest_us >= up.newest_us.saturating_add(AHEAD_US) => {
+                NoticeKind::Alive if complete_us >= up.complete_us.saturating_add(AHEAD_US) => {
                     standby.ahead_since.get_or_insert(now);
                 }
                 NoticeKind::Alive => standby.ahead_since = None,
@@ -771,14 +771,14 @@ impl Swarm {
         let is_wanted = |standby: &&Peer| {
             let is_wanted = if needs_parent {
                 // One that has nothing new starves together with this node.
-                up.handover.is_none() && standby.newest_us > up.newest_us
+                up.handover.is_none() && standby.complete_us > up.complete_us
             } else {
                 is_ahead(standby)
             };
             is_wanted && now <= standby.heard + SILENT
         };
         let wanted = up.standbys.iter().filter(is_wanted);
-        let freshest = wanted.max_by_key(|standby| standby.newest_us);
+        let freshest = wanted.max_by_key(|standby| standby.complete_us);
         let freshest = freshest.map(|standby| standby.session);
         let standby = up.standbys.iter().position(|s| Some(s.session) == freshest);
         let standby = standby.map(|index| up.standbys.remove(index));
@@ -803,7 +803,7 @@ impl Swarm {
             path: Vec::new(),
             heard: now,
             ahead_since: None,
-            newest_us: 0,
+            complete_us: 0,
         };
         self.actions.push(Action::Connect { session, to, ask });
         self.expect(link, needs_parent, false, now + CONNECT);

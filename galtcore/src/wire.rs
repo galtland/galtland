@@ -47,8 +47,9 @@ pub struct Notice {
     pub path: Vec<PeerId>,
     /// Where to look instead, or as well.
     pub candidates: Vec<Candidate>,
-    /// Publisher's time of the newest frame the sender has. Only means something in [`NoticeKind::Alive`].
-    pub newest_us: u64,
+    /// Publisher's time up to which the sender has the stream without a hole. Only means something in
+    /// [`NoticeKind::Alive`].
+    pub complete_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +134,7 @@ impl Notice {
             out.extend_from_slice(&peer.0);
             encode_addrs(&mut out, addrs);
         }
-        out.extend_from_slice(&self.newest_us.to_be_bytes());
+        out.extend_from_slice(&self.complete_us.to_be_bytes());
         out
     }
 
@@ -153,12 +154,12 @@ impl Notice {
                 })
             })
             .collect::<Option<_>>()?;
-        let newest_us = reader.u64()?;
+        let complete_us = reader.u64()?;
         reader.finish(Self {
             kind,
             path,
             candidates,
-            newest_us,
+            complete_us,
         })
     }
 }
@@ -308,7 +309,7 @@ mod tests {
                 kind,
                 path: vec![PeerId([3; 32]); MAX_PATH],
                 candidates: vec![candidate; MAX_NAMED],
-                newest_us: u64::MAX,
+                complete_us: u64::MAX,
             };
             exact(notice.clone(), notice.encode(), Notice::decode);
         }

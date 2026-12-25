@@ -2,12 +2,14 @@
 
 //! Real nodes over loopback against peers that misbehave at one hop.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use bytes::Bytes;
 use galtcli::cache::LiveCache;
+use galtcli::child::{GroupJob, send_group};
 use galtcli::net::{
     CLOSE_DONE, CLOSE_VIOLATION, NetConfig, bind, now_us, read_control, write_control,
 };
@@ -79,7 +81,7 @@ fn notice(kind: NoticeKind) -> Vec<u8> {
         kind,
         path: vec![PeerId([9; 32])],
         candidates: Vec::new(),
-        newest_us: 0,
+        complete_us: 0,
     }
     .encode()
 }
@@ -692,4 +694,72 @@ async fn a_frame_from_the_future_bars_nobody() -> anyhow::Result<()> {
     };
     assert_eq!(closed.error_code, CLOSE_DONE);
     Ok(())
+}
+
+/// Sends each group except its last frame.
+async fn withhold_the_end(job: GroupJob) -> anyhow::Result<()> {
+    let GroupJob {
+        conn, mut frames, ..
+    } = job;
+    let mut stream = send(&conn, &encode_group_header(0, job.group, job.first)).await?;
+    for next in job.first as usize.. {
+        let frame = frames.wait_for(|frames| frames.len() > next).await?[next].clone();
+        if frame.position().flags.ends_group() {
+            break;
+        }
+        stream.write_all(&encode(&frame)).await?;
+    }
+    conn.closed().await;
+    Ok(())
+}
+
+/// A parent that keeps back a little of everything never falls silent. A standby that has it all is still better.
+#[tokio::test]
+async fn a_parent_that_withholds_a_part_is_left() -> anyhow::Result<()> {
+    let (above, beside, below) = (endpoint().await?, endpoint().await?, endpoint().await?);
+    let cache = Arc::new(LiveCache::default());
+    let mut config = Config::new(track(), None, 2);
+    let victim = below.id();
+    config.send_group = Arc::new(move |job| match job.conn.remote_id() == victim {
+        true => Box::pin(withhold_the_end(job)),
+        false => Box::pin(send_group(job)),
+    });
+    let publish = async {
+        for group in 0.. {
+            for (number, flags) in [(0, Flags::NONE), (1, Flags::END_OF_GROUP)] {
+                cache.push(frame(group, number, flags));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    let (played, mut plays) = tokio::sync::mpsc::unbounded_channel();
+    let join = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        watch(&below, candidate(&above), 0, |frame| {
+            let _ = played.send((frame.position().group, frame.position().frame));
+        })
+        .await
+    };
+    let test = async {
+        let (first, _) = plays.recv().await.context("nothing was played")?;
+        let mut missing: BTreeSet<(u64, u32)> = (first..first + 10)
+            .flat_map(|group| [(group, 0), (group, 1)])
+            .collect();
+        missing.remove(&(first, 0));
+        while !missing.is_empty() {
+            missing.remove(&plays.recv().await.context("the viewer stopped")?);
+        }
+        anyhow::Ok(())
+    };
+    timeout(LIMIT, async {
+        tokio::select! {
+            result = node::run(&above, config, cache.clone(), |_| {}) => result,
+            result = watch(&beside, candidate(&above), 1, |_| {}) => result,
+            result = join => result,
+            () = publish => Ok(()),
+            result = test => return result,
+        }?;
+        anyhow::bail!("a node stopped")
+    })
+    .await?
 }

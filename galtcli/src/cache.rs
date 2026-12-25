@@ -22,8 +22,6 @@ pub struct LiveCache {
 struct State {
     groups: BTreeMap<u64, Group>,
     bytes: usize,
-    /// Publisher's time of the newest frame.
-    newest_us: u64,
     finished: bool,
 }
 
@@ -66,14 +64,29 @@ impl LiveCache {
                 let evicted = state.groups.pop_first();
                 state.bytes -= evicted.map_or(0, |(_, group)| group.bytes);
             }
-            state.newest_us = state.newest_us.max(position.timestamp_us);
             state.finished |= position.flags.ends_broadcast();
             is_new || state.finished
         });
     }
 
-    pub fn newest_us(&self) -> u64 {
-        self.state.borrow().newest_us
+    /// Publisher's time up to which the stream is here without a hole. A hole counts until the group after it is the
+    /// oldest one left.
+    pub fn complete_us(&self) -> u64 {
+        let state = self.state.borrow();
+        let mut complete_us = 0;
+        let mut expected = state.groups.first_key_value().map(|(group, _)| *group);
+        for (number, group) in &state.groups {
+            if expected != Some(*number) {
+                break;
+            }
+            let frames = group.frames.borrow();
+            let Some(last) = frames.last().map(Frame::position) else {
+                break;
+            };
+            complete_us = last.timestamp_us;
+            expected = last.flags.ends_group().then(|| number.saturating_add(1));
+        }
+        complete_us
     }
 
     /// Notifies about new groups and the end of the broadcast.

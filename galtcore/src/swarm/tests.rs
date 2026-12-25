@@ -261,13 +261,13 @@ impl World {
             Nature::Honest | Nature::Forger => self.nodes[index].path.clone(),
             _ => vec![peer(ROOT), peer(index)],
         };
-        let newest_us = self.nodes[index].newest * FRAME * 1000;
+        let complete_us = self.nodes[index].newest * FRAME * 1000;
         for id in ids {
             let notice = Notice {
                 kind: NoticeKind::Alive,
                 path: path.clone(),
                 candidates: Vec::new(),
-                newest_us,
+                complete_us,
             };
             self.post(id, Message::Notice(notice));
         }
@@ -348,7 +348,7 @@ impl World {
             kind,
             path: vec![peer(ROOT), peer(listener)],
             candidates: vec![candidate],
-            newest_us: 0,
+            complete_us: 0,
         };
         self.post(id, Message::Notice(notice));
     }
@@ -667,7 +667,7 @@ fn neither_end_accepts_a_loop() {
         kind: NoticeKind::Alive,
         path: vec![peer(0), peer(1), peer(2)],
         candidates: Vec::new(),
-        newest_us: 0,
+        complete_us: 0,
     };
     let parent = node.up.as_ref().and_then(|up| up.parent.as_ref());
     let session = parent
@@ -731,7 +731,7 @@ fn being_full_is_no_reason_for_an_accusation() {
                     path: vec![peer(ROOT), to.peer],
                     // 9 names itself, so the search never finds out where it ends.
                     candidates: vec![candidate(named)],
-                    newest_us: 0,
+                    complete_us: 0,
                 };
                 assert_eq!(node.notice(session, notice, now), Ok(()));
             }
@@ -777,7 +777,7 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
                     },
                     path: vec![peer(ROOT), from],
                     candidates: vec![candidate(7), candidate(8)],
-                    newest_us: 0,
+                    complete_us: 0,
                 };
                 assert_eq!(node.notice(session, notice, now), Ok(()));
             }
@@ -792,7 +792,7 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
                     kind: NoticeKind::Alive,
                     path: vec![peer(ROOT), from],
                     candidates: Vec::new(),
-                    newest_us: now * 1000 + ahead_us,
+                    complete_us: now * 1000 + ahead_us,
                 };
                 assert_eq!(node.notice(session, alive, now), Ok(()));
                 if is_first || is_true && parent == Some(from) {
