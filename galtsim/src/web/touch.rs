@@ -104,7 +104,7 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     let link = home(5_000, 20);
     let mut browser =
         Browser::new(&network, "phone", Kind::Chromium, link, Access::Home, dir).await?;
-    let mut broadcast = Broadcast::start(&network, &relay, None, galt, dir).await?;
+    let mut broadcast = Broadcast::start(&network, &relay.args()?, 3, None, galt, dir).await?;
     let mut remote = browser.steer().await?;
     browser
         .open(page, &[&relay], &broadcast.link, View::Steered)

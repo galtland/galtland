@@ -1,0 +1,26 @@
+# The configuration of galt-server. Only `host` is needed. After a change: sudo systemctl restart galt-server
+
+# The name of this server. DNS has to lead it to this computer.
+host = "live.example.org"
+
+# Where the certificate authority, Let's Encrypt, may write to if something is wrong.
+# contact = "mailto:me@example.org"
+
+# Other servers like this one, for the page to use too. If one is gone, viewers go on with another.
+# other_servers = ["live.example.net"]
+
+# Relays without the rest, such as the public ones of the iroh project.
+# other_relays = ["https://use1-1.relay.n0.iroh.link/"]
+
+# The log names nobody. To look for a problem, it can name the address of everybody who connects, for a week at most.
+# log_addresses_until = 2027-01-31T12:00:00Z
+
+# A certificate that something else renews, in place of Let's Encrypt.
+# [certificate]
+# chain = "/etc/ssl/live/chain.pem"
+# key = "/etc/ssl/live/key.pem"
+
+# Limits are for one address ("each") and for everybody together ("all"). A rate is what can be had at once, and then
+# per second. docs/server.md lists all of them.
+# [limits]
+# relayed_each = [2_000_000, 32_000]

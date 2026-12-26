@@ -11,7 +11,6 @@ use tokio::time::sleep;
 
 use super::home;
 use crate::network::{Access, Network};
-use crate::relay::Relay;
 use crate::swarm::Node;
 
 /// The clip begins anew after this many pictures.
@@ -29,10 +28,12 @@ pub struct Broadcast {
 }
 
 impl Broadcast {
+    /// `servers` is what to tell `galt` about them, and `slots` how many browsers the publisher serves itself.
     /// `source` streams the clip in place of `ffmpeg`. It gets the path of the clip, the RTMP server and the stream key.
     pub async fn start(
         network: &Network,
-        relay: &Relay,
+        servers: &[String],
+        slots: u8,
         source: Option<&Path>,
         galt: &Path,
         dir: &Path,
@@ -45,9 +46,9 @@ impl Broadcast {
         let (name, link) = ("publisher".into(), home(20_000, 10));
         let mut publisher = Node::new(network, name, link, Access::Upnp, dir).await?;
         let mut args = vec!["publish", "--rtmp=127.0.0.1:1935"];
-        args.extend(["--upload-kbit=20000", "--browsers=3"]);
-        let relay = relay.args()?;
-        args.extend(relay.iter().map(String::as_str));
+        let slots = format!("--browsers={slots}");
+        args.extend(["--upload-kbit=20000", &slots]);
+        args.extend(servers.iter().map(String::as_str));
         publisher.start(galt, &args)?;
         let key = publisher.stream_key().await?;
         let link = publisher.web_link().await?;

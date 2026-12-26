@@ -170,7 +170,7 @@ pub async fn run(
             memory_mb: Vec::new(),
         });
     }
-    let mut broadcast = Broadcast::start(&network, &relay, source, galt, dir).await?;
+    let mut broadcast = Broadcast::start(&network, &relay.args()?, 3, source, galt, dir).await?;
     // OBS takes a while to begin. Meanwhile the browsers play the clip from a file.
     for viewer in viewers.iter_mut().filter(|viewer| viewer.remote.is_none()) {
         let file = View::File(&broadcast.clip);

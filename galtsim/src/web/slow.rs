@@ -79,7 +79,7 @@ pub async fn run(
         let browser = Browser::new(&network, &name, kind, SLOW, Access::Home, dir).await?;
         browsers.push((browser, has_download));
     }
-    let broadcast = Broadcast::start(&network, &relay, None, galt, dir).await?;
+    let broadcast = Broadcast::start(&network, &relay.args()?, 3, None, galt, dir).await?;
     let mut others = Vec::new();
     for (browser, has_download) in &browsers {
         others.push(Others::start(&browser.device, server, *has_download)?);

@@ -12,12 +12,13 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::time::{Instant, sleep, sleep_until};
 
+use super::broadcast::Broadcast;
 use super::browser::{Browser, Kind, Report, View};
+use super::home;
 use super::watch::{busiest, longest_gap_ms, now_ms, serving_at};
-use super::{BITRATE, home};
 use crate::Verdict;
 use crate::host::HostProbe;
-use crate::measure::delivery;
+use crate::measure::{DEADLINE_US, delivery};
 use crate::network::{Access, Network};
 use crate::relay::Relay;
 use crate::swarm::Node;
@@ -65,7 +66,6 @@ pub async fn run(
     let host = HostProbe::start();
 
     let node = |name: &str, link| Node::new(&network, name.into(), link, Access::Home, dir);
-    let mut publisher = node("publisher", link(20_000)).await?;
     let mut gateways = Vec::new();
     for index in 0..3 {
         gateways.push(node(&format!("gateway{index}"), link(80_000)).await?);
@@ -95,12 +95,13 @@ pub async fn run(
     let names = [near.ip.to_string(), far.ip.to_string()];
     let ca = [&near, &far].map(|server| server.ca.display().to_string());
     let trust = ["--relay-ca", &ca[0], "--relay-ca", &ca[1]];
-    let mut args = vec!["publish", "--bitrate", BITRATE, "--upload-kbit", "15000"];
-    args.extend(["--browsers=0", "--server", &names[0], "--server", &names[1]]);
-    args.extend(trust);
-    publisher.start(galt, &args)?;
+    let mut args = Vec::new();
+    for (name, ca) in names.iter().zip(&ca) {
+        args.extend(["--server", name, "--relay-ca", ca].map(str::to_owned));
+    }
+    let mut broadcast = Broadcast::start(&network, &args, 0, None, galt, dir).await?;
     // The link names the servers, so nobody else has to.
-    let link = publisher.link().await?;
+    let link = broadcast.publisher.link().await?;
     let mut links = Vec::new();
     for gateway in &mut gateways {
         let mut args = vec!["relay", &link, "--upload-kbit", "60000", "--browsers=10"];
@@ -124,12 +125,6 @@ pub async fn run(
         stun: &stun,
     };
     let before_browsers = near.relayed_bytes()? + far.relayed_bytes()?;
-    for (index, (browser, _)) in browsers.iter_mut().take(6).enumerate() {
-        browser
-            .open(page, &servers, &links[index % 3], view)
-            .await?;
-        sleep(Duration::from_millis(500)).await;
-    }
     // Nothing of the simulator is in these two. The first is asked what it shows.
     let mut remote = served[0].steer().await?;
     served[0]
@@ -142,10 +137,26 @@ pub async fn run(
             json!({"url": format!("{}#{}", near.url, links[0])}),
         )
         .await?;
-    let shows = "(() => { const v = document.querySelector('video'); v.muted = true; v.play(); return v.currentTime; })()";
+    // Without a finger, the browser lets it play only in silence.
+    let shows = "(() => { const v = document.querySelector('video'); const b = document.getElementById('begin'); \
+                 v.muted = true; if (!b.hidden) b.click(); return v.currentTime; })()";
     served[1]
         .open(page, &servers, &links[0], View::Served)
         .await?;
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut shown = vec![None];
+    let mut gets_page = 0;
+    while Instant::now() < until && (gets_page < 2 || shown[0] <= Some(0.0)) {
+        sleep(Duration::from_millis(500)).await;
+        shown = vec![remote.ask(shows).await?.as_f64()];
+        gets_page = gateways.iter().map(Node::browsers_served).sum();
+    }
+    for (index, (browser, _)) in browsers.iter_mut().take(6).enumerate() {
+        browser
+            .open(page, &servers, &links[index % 3], view)
+            .await?;
+        sleep(Duration::from_millis(500)).await;
+    }
     let until = Instant::now() + Duration::from_secs(20);
     while Instant::now() < until && !browsers[..6].iter().all(|(b, _)| b.has_frames()) {
         sleep(Duration::from_millis(200)).await;
@@ -166,7 +177,7 @@ pub async fn run(
     let relayed_percent = relayed as f64 * 100.0 / (received(&browsers) - before).max(1) as f64;
     let page_bytes = near.numbers()?["page_bytes"].as_u64();
 
-    let mut shown = vec![remote.ask(shows).await?.as_f64()];
+    shown.push(remote.ask(shows).await?.as_f64());
     let mut next = 6;
     let mut came_us = Vec::new();
     let mut lost = None;
@@ -204,7 +215,8 @@ pub async fn run(
             sleep(Duration::from_secs(10)).await;
         }
     }
-    let ended_us = crate::now_us() - 5_000_000;
+    let ended_us = crate::now_us();
+    sleep(Duration::from_micros(DEADLINE_US)).await;
 
     let mut reports = Vec::new();
     for (index, (browser, _)) in browsers.iter_mut().enumerate() {
@@ -227,7 +239,8 @@ pub async fn run(
                 .collect(),
         });
     }
-    let published = publisher.log()?.frames;
+    broadcast.is_on()?;
+    let published = broadcast.publisher.log()?.frames;
     let mut nodes = Vec::new();
     let mut is_full = true;
     for (index, viewer) in viewers.iter_mut().enumerate() {
@@ -236,7 +249,7 @@ pub async fn run(
             .checked_sub(4)
             .map_or(begun_us, |late| came_us[late] + 10_000_000);
         let got = delivery(&published, &log.frames, &(from_us..ended_us));
-        println!("{}: {got:?}", viewer.name);
+        println!("{}: {} of {}", viewer.name, got.on_time, got.expected);
         is_full &= got.expected > 0 && got.on_time * 1_000 >= got.expected * 999;
         let first = log.frames.first();
         nodes.push(Watched {
@@ -244,7 +257,7 @@ pub async fn run(
             first_frame_ms: first.map(|frame| (frame.logged_us - viewer.started_us) / 1_000),
             gaps_ms: spans
                 .iter()
-                .filter(|(_, span)| from_us < span.start * 1_000)
+                .filter(|(_, span)| from_us / 1_000 <= span.start)
                 .map(|(what, span)| (*what, span.start * 1_000..span.end * 1_000))
                 .map(|(what, span)| (what, log.longest_gap_us(&span) / 1_000))
                 .collect(),
@@ -254,8 +267,8 @@ pub async fn run(
     for browser in &mut served {
         browser.stop().await?;
     }
-    let second_served = gateways.iter().map(Node::browsers_served).sum::<usize>();
-    for node in gateways.iter_mut().chain([&mut publisher]) {
+    broadcast.stop().await?;
+    for node in &mut gateways {
         node.stop().await?;
     }
     let host = host.finish()?;
@@ -294,10 +307,12 @@ pub async fn run(
             relayed_percent <= RELAYED_PERCENT,
         ),
         (
-            "the page from the server itself plays, and goes on",
-            shown
-                .windows(2)
-                .all(|pair| pair[1] > pair[0].map(|before| before + 25.0)),
+            "the page from the server itself plays in both browsers, and goes on",
+            gets_page >= 2 && {
+                // Between the first two it is only the steady time.
+                let mut pairs = shown.windows(2);
+                pairs.all(|pair| pair[1] > pair[0].map(|before| before + 10.0))
+            },
         ),
     ]);
     for report in everybody() {
@@ -324,7 +339,6 @@ pub async fn run(
         "relayed_percent": relayed_percent,
         "relayed_before_browsers": before_browsers,
         "page_bytes": page_bytes,
-        "browsers_served": second_served,
         "shown_s": shown,
     });
     Ok((verdict, report))

@@ -53,6 +53,18 @@ pub async fn run(host: &str, authority: Option<&Path>) -> anyhow::Result<bool> {
     Ok(works)
 }
 
+/// Prints what the server on this computer says about itself. Returns whether all is well.
+pub async fn health(port: u16) -> anyhow::Result<bool> {
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    let tls = trust(None)?.client_config(default_provider())?;
+    let asked = browser(&tls)?.get(format!("http://127.0.0.1:{port}/healthz"));
+    let answer = asked.timeout(PATIENCE).send().await?;
+    let is_well = answer.status().is_success();
+    println!("{}", answer.text().await?);
+    Ok(is_well)
+}
+
 fn browser(tls: &ClientConfig) -> anyhow::Result<reqwest::Client> {
     let client = reqwest::Client::builder().tls_backend_preconfigured(tls.clone());
     Ok(client.redirect(reqwest::redirect::Policy::none()).build()?)

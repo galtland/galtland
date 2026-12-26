@@ -63,6 +63,12 @@ enum Command {
         /// The configuration file.
         config: PathBuf,
     },
+    /// Ask the server on this computer whether all is well, and what it counted. Fails if something is wrong.
+    Health {
+        /// The port where it speaks HTTP.
+        #[arg(long, default_value_t = 80)]
+        port: u16,
+    },
     /// Try every part of a server from here, over the network. Fails if one does not work.
     Check {
         /// The name of the server.
@@ -87,6 +93,11 @@ async fn main() -> anyhow::Result<ExitCode> {
         .init();
     match Cli::parse().command {
         Command::Run { config } => run(Config::read(&config)?).await?,
+        Command::Health { port } => {
+            if !check::health(port).await? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Command::Check { host, authority } => {
             if !check::run(&host, authority.as_deref()).await? {
                 return Ok(ExitCode::FAILURE);

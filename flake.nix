@@ -10,12 +10,12 @@
     };
   };
 
-  outputs = { nixpkgs, rust-overlay, ... }:
+  outputs = { self, nixpkgs, rust-overlay, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; overlays = [ (import rust-overlay) ]; };
       rust = pkgs.rust-bin.stable."1.96.0".default.override {
-        targets = [ "wasm32-unknown-unknown" ];
+        targets = [ "wasm32-unknown-unknown" "x86_64-unknown-linux-musl" ];
       };
       arm64 = pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc;
       # rustfmt.toml uses options that only nightly rustfmt honours. Only the formatter is nightly.
@@ -46,8 +46,17 @@
         CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = "--cfg getrandom_backend=\"wasm_js\"";
       };
       llvm = pkgs.llvmPackages_18;
+      server = import ./packaging { inherit pkgs rust web; version = self.shortRev or self.dirtyShortRev or "unknown"; };
     in
     {
+      packages.${system} = {
+        # The server as a folder: the program, the page, the unit, a configuration to begin with, and what installs them.
+        inherit (server) server;
+        # The same for a computer without Nix.
+        server-archive = server.archive;
+      };
+      nixosModules.server = import ./packaging/nixos.nix self;
+      checks.${system} = import ./packaging/tests.nix { inherit pkgs server self; };
       devShells.${system} = {
         default = pkgs.mkShell {
           # iproute2 (tc) and nftables shape the simulated links. mpv is what `galt play` runs, and ffmpeg is a source.

@@ -1,0 +1,221 @@
+# A server of our own
+
+`galt-server` is one small program that a broadcast needs besides the people who watch it. It introduces them to each
+other, tells them their own address, and serves the web page. With one or more of them, nobody else's server takes part.
+
+- [Set it up](#set-it-up), [use it](#use-it), [watch over it](#watch-over-it), [update it and go
+  back](#update-it-and-go-back)
+- [What it learns](#what-it-learns), [its limits](#limits), [how it is built](#how-it-is-built)
+- [What was measured](#measured-results)
+
+## Set it up
+
+You need a computer with a public IPv4 address and systemd, such as the smallest rented virtual server: 2 cores and 2 GB
+of memory are plenty. You also need a domain name that leads to it. These ports have to be open:
+
+| Port | What for |
+|---|---|
+| 443 TCP | the page, introductions, and getting a certificate |
+| 80 TCP | the way to the page, and a test that nodes do in hotel networks |
+| 7842 UDP | tells nodes their address |
+| 3478 UDP | tells browsers their address (STUN) |
+
+### On Debian, Ubuntu, Fedora and the like
+
+There are no finished downloads. On your own computer, with [Nix](https://nixos.org/download/), build an archive from
+this repository and copy it over:
+
+```sh
+nix build .#server-archive
+scp -L result live.example.org:galt-server.tar.gz
+```
+
+Then on the server:
+
+```sh
+tar -xzf galt-server.tar.gz
+sudo ./galt-server/install.sh live.example.org
+```
+
+It copies the folder to `/opt/galt-server/versions`, writes `/etc/galt-server.toml` if there is none, and starts the
+service. A minute later at most it says whether all is well. The program is for x86-64 and needs no libraries.
+
+### On NixOS
+
+```nix
+{
+  inputs.galtland.url = "git+https://...";   # this repository
+  # and in the configuration of the computer:
+  imports = [ galtland.nixosModules.server ];
+  services.galt-server.enable = true;
+  services.galt-server.settings.host = "live.example.org";
+}
+```
+
+It is the same unit, and it opens the ports of the firewall.
+
+### Does it work?
+
+This tries every part from any computer, and says which one does not answer:
+
+```sh
+result/galt-server check live.example.org       # from nix build .#server
+```
+
+The configuration needs nothing but the name. [packaging/galt-server.toml](../packaging/galt-server.toml) explains the
+rest. After a change: `sudo systemctl restart galt-server`. Nobody who watches notices, see
+[below](#when-a-server-fails).
+
+## Use it
+
+```sh
+galt publish --rtmp --server live.example.org --browsers
+```
+
+The link that this prints names the server, so whoever watches with `galt` needs nothing else. It also prints an address
+like `https://live.example.org/#...` for browsers.
+
+`--server` can be given up to three times, and then there is one such address for each. A broadcast goes on when one of
+them fails. For the page to know the others too, each server names them in its configuration:
+
+```toml
+other_servers = ["live.example.net"]
+```
+
+Whoever says `--server` or `--relay` when watching contacts only those, whatever the link says. `--relay URL` adds a
+plain relay of iroh, without the page.
+
+### When a server fails
+
+- **Who watches keeps the stream.** It never came from the server.
+- **Who comes** is introduced by another server. For a few seconds after the failure it can take a little longer.
+- **Nodes** notice after a second and move to another server. By itself iroh would take up to 50 seconds.
+- **A page** that is open goes on, and finds other gateways through the other servers. But the address of a server that
+  is gone opens nothing. Give people both.
+
+With a single server, those who watch go on without it, and nobody new gets in until it is back.
+
+### Public servers, and what is the default
+
+Without `--server` and `--relay`, `galt` uses the public relays of the iroh project, as before. To change that:
+
+1. `Relays::public()` in `galtcli/src/relays.rs` is the only place that names them for nodes. Links from then on would
+   not have to name the new ones, but **versions before and after would not find each other** without `--server`.
+2. The page does the same for an empty list, in `Watch::new` in `galtweb/src/page.rs`. A page that `galt-server` serves
+   always has its own list.
+
+A server can also offer them beside itself, with `other_relays` in its configuration. Then the publisher has to name the
+same ones with `--relay`.
+
+## Watch over it
+
+```sh
+curl https://live.example.org/healthz        # for a monitor: 200 if all is well, or else 503 and why
+galt-server health                           # on the server itself: the numbers too
+sudo journalctl -u galt-server
+```
+
+On the server the program is `/opt/galt-server/current/galt-server`, or `galt-server` on NixOS. Its numbers say how many
+are connected, how many bytes were passed on, and how often each limit turned somebody away. They name nobody. If
+`limited` grows on a normal day, that limit is too low.
+
+`/healthz` turns to 503 when a certificate could not be renewed. That is weeks before the old one ends, so there is time.
+
+The log has a few lines for each start and each certificate, and no address.
+
+## Update it and go back
+
+On Debian and the like, build and copy the new archive as above, and do the same step again:
+
+```sh
+sudo ./galt-server/install.sh live.example.org
+```
+
+If the new version does not start or is not well within a minute, the script puts the one before back by itself. To go
+back later:
+
+```sh
+sudo /opt/galt-server/current/install.sh back
+```
+
+Once more goes forward again. Neither touches the configuration, nor the certificate in `/var/lib/galt-server`, which is
+all that the server stores. A version that does not know a setting ignores it and says so in the log, so a configuration
+for the newer one does not stop the older one. The version before is kept, and older ones are removed.
+
+On NixOS it is `nixos-rebuild switch`, and `nixos-rebuild switch --rollback` to go back.
+
+It does not update by itself. Whoever could make it do so could run anything on every server.
+
+## What it learns
+
+**It never has media, and cannot read what it passes on.** That is encrypted from node to node, and from browser to
+gateway. It holds in memory who is connected now, and writes no address anywhere.
+
+To look for a problem, `log_addresses_until` in the configuration makes the log name the address of every connection
+until that time. It has to be less than a week away.
+
+**A hostile owner** could change the program, and nobody would see it from outside. Then they could learn, and keep:
+
+- the address of everybody who opens the page, publishes or watches with this server, and when;
+- the public key of each node, which is new each time that a node starts, or a page is opened;
+- who asks for whom, and so which addresses belong to one broadcast. Not its name or link: browsers do not send what
+  follows the `#`, and the introduction is encrypted;
+- roughly how many people watch.
+
+They could also refuse people, or tell them a wrong address, so that they find no path.
+
+**The page is worth more than all of that.** Whoever serves it decides what it does. A changed page can show anything,
+and tell somebody who watches what. Those who watch with `galt` do not depend on it: they check the publisher's
+signature themselves. So open the page only from a server whose owner you trust.
+
+The company that rents out the computer, and whoever controls the domain name, can do what the owner can.
+
+## Limits
+
+It is open to everybody, and asks nobody who they are. So it limits what an address can take, and what all can take
+together. An IPv6 address counts with all others that have the same first 56 bits.
+
+| | One address | All together | Setting |
+|---|---|---|---|
+| Connections that are open | 512 | 10,000 | `open_each`, `open_all` |
+| New ones | 400, then 10/s | 4,000, then 400/s | `new_each`, `new_all` |
+| Bytes passed on | 2 MB, then 32 kB/s | 64 MB, then 4 MB/s | `relayed_each`, `relayed_all` |
+| Bytes of the page | 100 MB, then 1 MB/s | 1 GB, then 10 MB/s | `page_each`, `page_all` |
+| Open questions for the own address (QUIC) | 512 | 10,000 | `discovery_open_each`, `discovery_open_all` |
+| New ones | 400, then 10/s | 4,000, then 400/s | `discovery_new_each`, `discovery_new_all` |
+| Answers to STUN | 200, then 10/s | 10,000, then 2,000/s | `stun_each`, `stun_all` |
+
+When few connections are left, one address gets an eighth of those, and four in any case. So it takes many addresses to
+keep others out. Whoever has sent too much is not cut off: the server reads no more from them until they may send again.
+
+The limits for one address leave room for a school or a carrier where many share one. EACH_VIEWER
+
+**Media does not fit through.** The server cannot tell media from an introduction, since both are encrypted. What keeps
+it out is that nodes and gateways refuse to carry any on a relayed path, and for programs that do not, the limit of bytes.
+A node that finds no direct path says so, as before.
+
+**An answer to STUN has 32 bytes for a question of 20 or more.** Whoever forges the address of somebody else makes the
+server send them at most 200 such answers at once and then ten per second.
+
+**What the limits do not stop:** somebody with very many addresses can use up what is there for all together, and then
+nobody new gets in. Those who watch are not affected. More traffic than the line of the server carries stops it too, as
+any server.
+
+## How it is built
+
+One program from the parts of iroh's own relay, version 1.7: its protocol, its register of who is connected, and the code
+that passes messages on. iroh's finished relay program does not fit, because it needs port 443 for itself, limits only
+single connections, and its log names addresses. New are the limits, the page, STUN beside it, and the configuration.
+
+It speaks only the newest version of the relay protocol, in which a client signs for which relay it is. `galt` and the
+page speak it. A program with an older iroh gets a refusal.
+
+Certificates come from Let's Encrypt over port 443 (ACME with TLS-ALPN-01), and are renewed by themselves. The name has
+to lead to the server before it starts, or else it tries again and again, more and more slowly. `[certificate]` in the
+configuration names files instead.
+
+The service runs as a user of its own that exists only while it runs. It may listen on ports below 1024 and nothing else,
+sees no home folders or devices, writes only to `/var/lib/galt-server`, and gets at most 1.5 GB of memory.
+
+The page is read once at the start and served from memory. Its headers let it contact only the servers in its settings.
+
