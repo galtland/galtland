@@ -695,9 +695,20 @@ second 20 on, which adds four times as much to a round trip between two viewers.
 | 50 ms | 81 | 47 | **0** | 42 |
 | 50 ms | 82 | 50 | not run | 45 |
 
-The first of these is a scenario now, `farther`. **When all routes get 200 ms longer at once, a few viewers more lose
-frames than without the rule.** With the rule as it is now, `hostile-top` passed with seeds 81, 306, 310, 311 and 312,
-of which the version before short queues had failed the last four, and `phone` with seeds 1 to 3.
+The first of these is a scenario now, `farther`. It passed with seeds 83 and 84, and with the first form only 3 of 50
+viewers kept the stream. **When all routes get 200 ms longer at once, a few viewers more lose frames than without the
+rule.**
+
+**`hostile-top` passed 13 of 14 runs with the rule as it is now**, with seeds 81, 91 to 98, 306 and 310 to 312, seed 92
+twice. The version before short queues had failed the last four of these seeds. The run that failed was the first with
+seed 92: 4 of 45 viewers lost 26 to 41 of 1,800 frames, about a second. After the attack their branch hung ten steps
+below the publisher, and was too late with what it passed on. In turn on seeds 92 and 94 to 98 the first form and the
+present one passed all six runs each. A stricter one, which kept less under way, passed five and was dropped. **So
+attackers next to the publisher can still cost a few viewers a second now and then.**
+
+One run each with seed 91 of `hostile`, `base`, `vanish`, `leeches`, `nat`, `phone`, `web` and `web-crowd` passed.
+`web-hostile` 91 failed, since one browser on a phone's link had its first frame after 5.2 seconds. `phone` passed with
+seeds 1 to 3 as well.
 
 The slowest first frames of the older review came after 12.1 seconds in `nat` 52 and 12.0 in `phone` 52. The longest gap
 for another network was 2.06 seconds, and below a silent node 0.94. At first `phone` did not start on a machine that
