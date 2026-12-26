@@ -643,6 +643,20 @@ In every passed round the median of `base` was 2.13 times the payload in upload,
 1.48 seconds. The longest gap below one silent node was 0.97 seconds. Below five it was 2.28 seconds, but
 4.44 in the first round and 7.35 in the review.
 
+### Runs with other seeds
+
+A review ran the same program with seeds that its development had not used: `nat` and `phone` 51 to 53, `hostile` 51 and
+52, `vanish`, `base`, `leeches` and `hostile-top` 51. Every viewer got the full stream in all 12. Ten passed:
+
+- `phone` 51 failed. The phones sent 5.2% of the payload, and 5% is allowed. They received 1.127 times the payload.
+- `hostile-top` 51 failed one check, that somebody barred each peer that sent bad frames. The peer that forges frames
+  had sent none: the attacker next to the publisher had cut it off just before the frame that it spoils, and its two
+  children had left it for that reason. The check does not know this case. It can fail wrongly, but not pass wrongly.
+
+The slowest first frames came after 12.1 seconds in `nat` 52 and 12.0 in `phone` 52. The longest gap for another
+network was 2.06 seconds, and below a silent node 0.94. At first `phone` did not start on a machine that also has the
+older kind of cgroups, which the simulator now handles.
+
 ### Delay by distance from the publisher
 
 All three `base` runs of the second round. The median viewer at each distance, then the worst:
