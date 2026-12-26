@@ -199,17 +199,23 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
 {
     local(async {
         let gateway = gateway(1).await?;
+        let mut browser = gateway.browser().await?;
         for group in 0..4 {
             let frame = frame(group, 0, Flags::END_OF_GROUP, WINDOW as usize / 2 - 1000);
             gateway.cache.push(frame);
         }
-        let mut browser = gateway.browser().await?;
         // It has no slot before it asks for the stream.
         assert!(gateway.has_slot().await?);
         browser.say(Up::Start(Some((0, 0))))?;
         let bytes = browser.count(Duration::from_secs(4)).await?;
         assert!((WINDOW / 2..=WINDOW).contains(&bytes), "{bytes}");
         let mut talk = gateway.talk().await?;
+        let push = |group| {
+            gateway
+                .cache
+                .push(frame(group, 0, Flags::END_OF_GROUP, 1000))
+        };
+        push(4);
         assert!(!talk.has_slot(track()).await?);
         let offer = Identity::generate()?.describe(&[5; 32]);
         let refused = talk.ask(Ask::Offer(offer)).await?;
@@ -221,6 +227,8 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
             }
         ));
         tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!gateway.has_slot().await?, "nothing comes any more");
+        push(5);
         assert!(gateway.has_slot().await?);
         Ok(())
     })
@@ -242,6 +250,12 @@ async fn whatever_a_browser_must_not_say_ends_its_connection_and_no_other() -> a
             vec![Up::Confirm(0).encode()],
             vec![start(), Up::Confirm(1_000_000).encode()],
         ] {
+            let push = |group| {
+                gateway
+                    .cache
+                    .push(frame(group, 0, Flags::END_OF_GROUP, 1000))
+            };
+            push(group);
             let mut browser = gateway.browser().await?;
             let what = format!("{:?}", wrong.first().map(|message| &message[..1]));
             for message in wrong {
@@ -249,10 +263,8 @@ async fn whatever_a_browser_must_not_say_ends_its_connection_and_no_other() -> a
             }
             browser.count(Duration::from_millis(300)).await?;
             // Media would come now if it were still served.
-            group += 1;
-            gateway
-                .cache
-                .push(frame(group, 0, Flags::END_OF_GROUP, 1000));
+            push(group + 1);
+            group += 2;
             let bytes = browser.count(Duration::from_millis(300)).await?;
             assert_eq!(bytes, 0, "{what}");
         }

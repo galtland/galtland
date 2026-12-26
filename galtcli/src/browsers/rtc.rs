@@ -37,13 +37,17 @@ impl Identity {
     pub fn generate() -> anyhow::Result<Self> {
         let key = KeyPair::generate()?;
         let certificate = CertificateParams::default().self_signed(&key)?;
+        // Over two round trips of a slow path. By default a lost packet costs a whole second.
+        let first_repeat = Duration::from_millis(400);
+        let config = dimpl::Config::builder().mtu(MTU);
+        let config = config.flight_start_rto(first_repeat).flight_retries(5);
         Ok(Self {
             fingerprint: Sha256::digest(certificate.der()).into(),
             certificate: DtlsCertificate {
                 certificate: certificate.der().to_vec(),
                 private_key: key.serialize_der(),
             },
-            config: Arc::new(dimpl::Config::builder().mtu(MTU).build()?),
+            config: Arc::new(config.build()?),
         })
     }
 
@@ -221,8 +225,15 @@ impl Rtc {
             progress.packets.push(packet);
         }
         while let Some(event) = self.ice.poll_event() {
-            if let IceAgentEvent::NominatedSend { destination, .. } = event {
-                self.remote = Some(destination);
+            match event {
+                IceAgentEvent::NominatedSend { destination, .. } => {
+                    self.remote = Some(destination);
+                }
+                // A check that knew the password came from there. Chromium takes its time to choose a path.
+                IceAgentEvent::DiscoveredRecv { source, .. } if self.end == End::Gateway => {
+                    self.remote.get_or_insert(source);
+                }
+                _ => {}
             }
         }
         // Nothing is encrypted for somebody who is not there yet.

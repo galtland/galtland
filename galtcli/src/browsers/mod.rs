@@ -265,7 +265,9 @@ impl Browser {
     fn hear(&mut self, message: &[u8], cache: &LiveCache, now: Instant) -> anyhow::Result<()> {
         match (Up::decode(message), &mut self.serving) {
             (Some(Up::Start(resume)), serving @ None) => {
-                let start = resume.map_or_else(|| cache.updates().entry(), |(group, _)| group);
+                // Nobody depends on a browser, so it does not matter to others if it starts in the middle of a group.
+                let newest = || cache.updates().newest().unwrap_or(0);
+                let start = resume.map_or_else(newest, |(group, _)| group);
                 *serving = Some(Serving {
                     start,
                     taken: resume.into_iter().collect(),
@@ -610,7 +612,8 @@ impl Browsers {
         helpers.splice(..0, own);
         helpers.truncate(MAX_HELPERS);
         Reply::Welcome {
-            has_slot: self.taken() < usize::from(self.config.slots),
+            // Somebody else is better while this node looks for the stream itself.
+            has_slot: self.taken() < usize::from(self.config.slots) && !self.cache.is_stalled(),
             clock_us: now_us(),
             helpers,
             others: self.others(to),

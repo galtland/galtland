@@ -16,7 +16,8 @@ pub type GroupFrames = watch::Receiver<Vec<Frame>>;
 #[derive(Default)]
 pub struct LiveCache {
     state: watch::Sender<State>,
-    arrivals: watch::Sender<()>,
+    /// When the last frame came, or 0.
+    arrivals: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -71,12 +72,20 @@ impl LiveCache {
             state.finished |= position.flags.ends_broadcast();
             is_new || state.finished
         });
-        self.arrivals.send_replace(());
+        self.arrivals.send_replace(now_us);
     }
 
     /// Notifies about every frame.
-    pub fn arrivals(&self) -> watch::Receiver<()> {
+    pub fn arrivals(&self) -> watch::Receiver<u64> {
         self.arrivals.subscribe()
+    }
+
+    /// Whether frames came before but no longer do.
+    pub fn is_stalled(&self) -> bool {
+        const STALLED_US: u64 = 1_000_000;
+
+        let last_us = *self.arrivals.borrow();
+        last_us > 0 && now_us() > last_us.saturating_add(STALLED_US)
     }
 
     /// The next frame for somebody who gets one after the other: the oldest group from `start` on that has one more than
