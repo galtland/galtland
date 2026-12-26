@@ -50,6 +50,14 @@ pub struct Report {
     pub ended: Option<bool>,
 }
 
+impl Report {
+    /// How long the browser took to load the page.
+    pub fn ready_ms(&self) -> Option<u64> {
+        let first = self.attempts.first()?.steps.get("begun")?;
+        Some(first.saturating_sub(self.begun as u64))
+    }
+}
+
 /// One gateway that the browser turned to, and when it got how far, by the clock.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Attempt {

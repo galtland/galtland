@@ -29,7 +29,8 @@ struct Pair {
     kind: Kind,
     /// Whether another gateway has a public address and tells browsers theirs.
     has_helper: bool,
-    /// From the start of loading the page.
+    /// From the start of loading the page, until it turned to the gateway and until the first frame.
+    ready_ms: Option<u64>,
     first_frame_ms: Option<u64>,
     /// How the browser reached it, by its own account.
     path: Option<String>,
@@ -153,6 +154,7 @@ async fn measure(
             browser: browser.access,
             kind: browser.kind,
             has_helper,
+            ready_ms: last.ready_ms(),
             first_frame_ms: last.first_ms,
             path: last.paths.first().and_then(|path| path.local.clone()),
             frames: last.total.frames,
