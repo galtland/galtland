@@ -131,7 +131,9 @@ impl Watch {
             relays: self.relays.iter().map(|(_, url)| url.clone()).collect(),
             key: self.key.clone(),
             endpoint: RefCell::new(Some(Shared(endpoint))),
-            streams: Mutex::new(None),
+            conn: RefCell::new(None),
+            asks: Mutex::new(None),
+            replies: Mutex::new(None),
             greeting: RefCell::new(None),
         })
     }
@@ -226,7 +228,9 @@ pub struct Talk {
     relays: Vec<RelayUrl>,
     key: SecretKey,
     endpoint: RefCell<Option<Shared>>,
-    streams: Mutex<Option<(Connection, SendStream, RecvStream)>>,
+    conn: RefCell<Option<Connection>>,
+    asks: Mutex<Option<SendStream>>,
+    replies: Mutex<Option<RecvStream>>,
     greeting: RefCell<Option<Greeting>>,
 }
 
@@ -243,7 +247,9 @@ impl Talk {
         let bound = endpoint.get_or_try_init(|| self.bind()).await?;
         let conn = bound.connect(self.to.clone(), ALPN).await.map_err(failed)?;
         let (asks, replies) = conn.open_bi().await.map_err(failed)?;
-        *self.streams.lock().await = Some((conn, asks, replies));
+        *self.conn.borrow_mut() = Some(conn);
+        *self.asks.lock().await = Some(asks);
+        *self.replies.lock().await = Some(replies);
         let Reply::Welcome {
             has_slot,
             clock_us,
@@ -271,12 +277,10 @@ impl Talk {
         }
     }
 
-    /// Passes on another address of this browser, if the gateway can use it.
+    /// Passes on another address of this browser, if the gateway can use it. May be called while [`Talk::offer`] waits.
     pub async fn address(&self, candidate: &str) -> Result<(), JsError> {
         if let Some(addr) = sdp::parse_candidate(candidate) {
-            let mut streams = self.streams.lock().await;
-            let (_, asks, _) = streams.as_mut().ok_or_else(|| failed("closed"))?;
-            send(asks, &Ask::Addr(addr)).await?;
+            self.tell(&Ask::Addr(addr)).await?;
         }
         Ok(())
     }
@@ -284,9 +288,7 @@ impl Talk {
     /// Call it in any case, and nothing after it.
     pub fn close(&self) {
         self.endpoint.take();
-        if let Ok(mut streams) = self.streams.try_lock()
-            && let Some((conn, ..)) = streams.take()
-        {
+        if let Some(conn) = self.conn.take() {
             conn.close(0u8.into(), b"");
         }
     }
@@ -303,10 +305,19 @@ impl Talk {
         endpoint.bind().await.map_err(failed)
     }
 
+    async fn tell(&self, ask: &Ask) -> Result<(), JsError> {
+        let mut asks = self.asks.lock().await;
+        let asks = asks.as_mut().ok_or_else(|| failed("closed"))?;
+        let body = ask.encode();
+        let len = u16::try_from(body.len()).unwrap_throw();
+        asks.write_all(&len.to_be_bytes()).await.map_err(failed)?;
+        asks.write_all(&body).await.map_err(failed)
+    }
+
     async fn ask(&self, ask: &Ask) -> Result<Reply, JsError> {
-        let mut streams = self.streams.lock().await;
-        let (_, asks, replies) = streams.as_mut().ok_or_else(|| failed("closed"))?;
-        send(asks, ask).await?;
+        self.tell(ask).await?;
+        let mut replies = self.replies.lock().await;
+        let replies = replies.as_mut().ok_or_else(|| failed("closed"))?;
         let mut len = [0; 2];
         replies.read_exact(&mut len).await.map_err(failed)?;
         let len = usize::from(u16::from_be_bytes(len));
@@ -317,11 +328,4 @@ impl Talk {
         replies.read_exact(&mut body).await.map_err(failed)?;
         Reply::decode(&body).ok_or_else(|| failed("a malformed reply"))
     }
-}
-
-async fn send(asks: &mut SendStream, ask: &Ask) -> Result<(), JsError> {
-    let body = ask.encode();
-    let len = u16::try_from(body.len()).unwrap_throw();
-    asks.write_all(&len.to_be_bytes()).await.map_err(failed)?;
-    asks.write_all(&body).await.map_err(failed)
 }

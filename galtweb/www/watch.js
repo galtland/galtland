@@ -59,12 +59,13 @@ export async function watch(link, relays, changed) {
   const connect = async (id, connection, step) => {
     const talk = state.talk(step);
     connection.talk = talk;
+    const { pc } = connection;
+    const channel = pc.createDataChannel("", { negotiated: true, id: 0 });
+    const description = pc.createOffer();
     const helpers = await talk.hello(Date.now());
     if (!state.greet(id, talk, Date.now())) return run();
-    const { pc } = connection;
     // Only gateways, and only to learn this browser's own address. No TURN: no media goes through a relay.
     if (helpers.length) pc.setConfiguration({ iceServers: [{ urls: helpers.map((helper) => `stun:${helper}`) }] });
-    const channel = pc.createDataChannel("", { negotiated: true, id: 0 });
     channel.binaryType = "arraybuffer";
     channel.onopen = () => {
       connection.channel = channel;
@@ -81,17 +82,17 @@ export async function watch(link, relays, changed) {
       state.fail(id, Date.now());
       run();
     };
-    let answered;
-    const answer = new Promise((resolve) => (answered = resolve));
+    let offered;
+    const offer = new Promise((resolve) => (offered = resolve));
     pc.onicecandidate = async ({ candidate }) => {
-      await answer;
+      await offer;
       // The talk is over if the connection is there by now.
       if (candidate?.candidate) await talk.address(candidate.candidate).catch(() => {});
     };
-    await pc.setLocalDescription();
-    const sdp = await talk.offer(pc.localDescription.sdp);
-    await pc.setRemoteDescription({ type: "answer", sdp });
-    answered();
+    await pc.setLocalDescription(await description);
+    const answer = talk.offer(pc.localDescription.sdp);
+    offered();
+    await pc.setRemoteDescription({ type: "answer", sdp: await answer });
   };
 
   tick();

@@ -145,10 +145,12 @@ impl Viewer {
         if !self.is_looking(now_us) || now_us < self.attempted_us + STAGGER_US {
             return;
         }
-        // Whoever just lost the stream asks two at once, and one of them from each source, since there is little time.
+        // Whoever just lost the stream has little time, so it asks three at once. One may be gone as well, and the publisher
+        // may only introduce.
         let has_lost_it = self.timely_us > 0 && self.attempted_us < self.timely_us + STALLED_US;
         self.connect(true, now_us);
         if has_lost_it {
+            self.connect(false, now_us);
             self.connect(false, now_us);
         }
     }
@@ -506,7 +508,7 @@ mod tests {
         assert!(send(&mut viewer, 1, 4, NOW).is_some());
         drain(&mut viewer);
         let actions = run(&mut viewer, NOW, NOW + 2_000 * MS);
-        assert_eq!(asked(&actions), [(1_000, 2), (1_000, 4), (1_700, 3)]);
+        assert_eq!(asked(&actions), [(1_000, 2), (1_000, 4), (1_000, 3)]);
         let now_us = NOW + 2_000 * MS;
         open(&mut viewer, 2, now_us);
         let start = Up::Start(Some((5, 0))).encode();
