@@ -46,8 +46,9 @@ const strip = canvas(CELLS * 4, 4);
 // A piece from the middle, point by point.
 const [WIDTH, HEIGHT] = [64, 36];
 const piece = canvas(WIDTH, HEIGHT);
-const readNumber = (width, height) => {
-  strip.drawImage(video, 0, 0, width, height / 18, 0, 0, CELLS * 4, 4);
+const whole = canvas(1280, 720);
+const readNumber = (source, width, height) => {
+  strip.drawImage(source, 0, 0, width, height / 18, 0, 0, CELLS * 4, 4);
   const { data } = strip.getImageData(0, 0, CELLS * 4, 4);
   let number = 0;
   // The middle of each cell.
@@ -57,16 +58,17 @@ const readNumber = (width, height) => {
 const see = (_, { expectedDisplayTime, mediaTime, width, height }) => {
   video.requestVideoFrameCallback(see);
   // Reading costs time that a slow device does not have.
-  const number = globalThis.isSlow && count++ % 15 ? null : readNumber(width, height);
+  const number = globalThis.isSlow && count++ % 15 ? null : readNumber(video, width, height);
   // A file has a time of its own.
   pictures.push([wall(expectedDisplayTime), number, state?.publishedMs(mediaTime * 1000 + 1) ?? mediaTime * 1000]);
   if (number !== null && number % 45 === 0) {
-    piece.drawImage(video, (width - WIDTH) / 2, (height - HEIGHT) / 2, WIDTH, HEIGHT, 0, 0, WIDTH, HEIGHT);
+    // Firefox may give another picture each time, so the number and the piece have to come from the same.
+    whole.drawImage(video, 0, 0);
+    piece.drawImage(whole.canvas, (width - WIDTH) / 2, (height - HEIGHT) / 2, WIDTH, HEIGHT, 0, 0, WIDTH, HEIGHT);
     const pixels = piece.getImageData(0, 0, WIDTH, HEIGHT).data.filter((_, index) => index % 4 !== 3);
     let text = "";
     for (const value of pixels) text += value.toString(16).padStart(2, "0");
-    // Firefox may have gone on to the next picture in between.
-    if (readNumber(width, height) === number) pieces.push([number, text]);
+    pieces.push([readNumber(whole.canvas, width, height), text]);
   }
 };
 video.requestVideoFrameCallback(see);
