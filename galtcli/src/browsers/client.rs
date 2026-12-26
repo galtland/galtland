@@ -79,13 +79,15 @@ pub struct Browser {
 
 impl Browser {
     pub async fn connect(relays: &Relays, gateway: Gateway, track: Track) -> anyhow::Result<Self> {
-        Self::connect_by(relays, gateway, track, None).await
+        let anywhere = UdpSocket::bind("0.0.0.0:0").await?;
+        Self::connect_by(relays, gateway, track, anywhere, None).await
     }
 
     pub async fn connect_by(
         relays: &Relays,
         gateway: Gateway,
         track: Track,
+        socket: UdpSocket,
         detour: Option<UdpSocket>,
     ) -> anyhow::Result<Self> {
         let mut talk = Talk::begin(relays, gateway).await?;
@@ -96,7 +98,6 @@ impl Browser {
             other => anyhow::bail!("turned away: {other:?}"),
         };
         let addr = answer.addrs.first().context("the gateway has no address")?;
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
         // Asks the kernel which address it would use, and sends nothing.
         let route = std::net::UdpSocket::bind("0.0.0.0:0")?;
         route.connect(addr)?;

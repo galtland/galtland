@@ -12,8 +12,9 @@ mod introduction;
 mod router;
 pub mod rtc;
 
-use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +33,7 @@ use iroh::{Endpoint, SecretKey};
 use is::stun::StunMessage;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
@@ -47,16 +48,17 @@ use crate::relays::Relays;
 
 /// Most browsers of one gateway, whatever its upload.
 pub const MAX_BROWSERS: u8 = 32;
-/// Browsers that may be looking for a path at once. They take no slot yet.
-const MAX_OPENING: usize = 16;
+/// Browsers that may be looking for a path at once. They take no slot yet. With [`MAX_OFFERS`], each has over a second
+/// before others can push it out.
+const MAX_OPENING: usize = 128;
 /// How long that may take, and then until the browser says where to start.
 const OPENING: Duration = Duration::from_secs(8);
 /// How long a browser may leave what it got unconfirmed.
 const UNCONFIRMED: Duration = Duration::from_secs(8);
 /// How much waits in the queue of a connection. Frames that wait here cannot be given up any more.
 const QUEUE: usize = 64 * 1024;
-/// Handshakes per second, each of which takes a few signatures.
-const MAX_OFFERS: u32 = 30;
+/// Browsers per second that may begin to look for a path.
+const MAX_OFFERS: u32 = 100;
 /// Packets per second that this gateway reads. Ten times what [`MAX_BROWSERS`] send to confirm 4 Mbit/s.
 const MAX_PACKETS: u32 = 60_000;
 /// How often gateways tell the publisher and their browsers what they know.
@@ -123,6 +125,7 @@ pub async fn run(
     let mut is_finished = false;
     let mut gateway = Browsers::new(endpoint, config, cache, socket.clone(), for_quic)?;
     let mut introductions = JoinSet::new();
+    let mut introduced = VecDeque::new();
     let mut buffer = [0; 2048];
     let mut packets = Meter::new(MAX_PACKETS / 10, Duration::from_millis(100));
     loop {
@@ -141,9 +144,14 @@ pub async fn run(
         });
         tokio::select! {
             Some(connection) = connections.recv() => {
-                if introductions.len() < MAX_INTRODUCTIONS {
-                    introductions.spawn(introduction::run(connection, events.clone()));
+                introduced.retain(|task: &AbortHandle| !task.is_finished());
+                if introduced.len() == MAX_INTRODUCTIONS
+                    && let Some(first) = introduced.pop_front()
+                {
+                    first.abort();
                 }
+                let introduction = introduction::run(connection, events.clone());
+                introduced.push_back(introductions.spawn(introduction));
             }
             Some(_) = introductions.join_next() => {}
             Some(event) = asked.recv() => gateway.handle(event, now),
@@ -278,9 +286,36 @@ struct Serving {
     tell_at: Instant,
 }
 
+/// Where a browser is. All that did not show it yet count as one place.
+type Place = Option<IpAddr>;
+
+enum Room {
+    Free,
+    /// The slot of this browser.
+    Of(u64),
+}
+
+fn count(browsers: &[(u64, Place)], place: Place) -> usize {
+    browsers.iter().filter(|(_, at)| *at == place).count()
+}
+
+/// Which of those with a slot leaves for one more at `place`. Keys are free and addresses are not, so whichever place
+/// has the most gives one up, but never to have fewer than the other. People who share an address can have all slots
+/// until somebody else comes.
+fn gives_way(serving: &[(u64, Place)], place: Place) -> Option<u64> {
+    let most = |(id, at): &&(u64, Place)| (count(serving, *at), *id);
+    let (last, at) = serving.iter().max_by_key(most)?;
+    (count(serving, *at) > count(serving, place) + 1).then_some(*last)
+}
+
 impl Browser {
     const ALLOWANCE: f32 = 1000.0;
     const PER_SECOND: f32 = 100.0;
+
+    fn place(&self) -> Place {
+        let remote = self.rtc.remote().filter(|addr| self.rtc.is_at(*addr));
+        remote.map(|addr| addr.ip().to_canonical())
+    }
 
     /// Whether it may send another packet, which costs time to decrypt.
     fn may_send(&mut self, now: Instant) -> bool {
@@ -446,10 +481,13 @@ impl Browsers {
     }
 
     async fn serve_one(&mut self, id: u64, now: Instant) -> anyhow::Result<()> {
-        let is_full = self.taken() >= usize::from(self.config.slots);
         let Some(browser) = self.browsers.get(&id) else {
             return Ok(());
         };
+        let place = browser.place();
+        // Before the handshake, which takes a few signatures.
+        let room = (browser.serving.is_none()).then(|| self.room(place).context("no slot for it"));
+        let room = room.transpose()?;
         let others = (browser.serving.as_ref())
             .is_some_and(|serving| now >= serving.tell_at)
             .then(|| Down::others(&self.directory.free(&mut self.random, browser.peer)));
@@ -466,16 +504,7 @@ impl Browsers {
             browser.feed(&self.cache, self.config.spoil, now)?;
             let progress = browser.rtc.poll(now.into_std())?;
             for message in &progress.messages {
-                let is_new = browser.serving.is_none();
-                anyhow::ensure!(!is_new || !is_full, "there is no slot any more");
                 browser.hear(message, &self.cache, now)?;
-                if is_new {
-                    info!(
-                        "serving browser {:?} at {:?}",
-                        browser.peer,
-                        browser.rtc.remote()
-                    );
-                }
             }
             for (to, packet) in &progress.packets {
                 browser.allowance += 1.0;
@@ -501,6 +530,12 @@ impl Browsers {
         if browser.deadline > now {
             browser.due = browser.due.min(browser.deadline);
         }
+        if let Some(room) = room.filter(|_| browser.serving.is_some()) {
+            info!("serving browser {:?} at {place:?}", browser.peer);
+            if let Room::Of(last) = room {
+                self.leave(last, &anyhow::anyhow!("its address has the most slots"));
+            }
+        }
         Ok(())
     }
 
@@ -519,7 +554,24 @@ impl Browsers {
         browsers.filter(|browser| browser.serving.is_some()).count()
     }
 
-    /// Whether to come here. Somebody else is better while this node looks for the stream itself.
+    /// Of the browsers that have a slot, or of those that do not.
+    fn places(&self, is_serving: bool) -> Vec<(u64, Place)> {
+        let browsers = self.browsers.iter();
+        browsers
+            .filter(|(_, browser)| browser.serving.is_some() == is_serving)
+            .map(|(id, browser)| (*id, browser.place()))
+            .collect()
+    }
+
+    /// What slot a browser at `place` would get.
+    fn room(&self, place: Place) -> Option<Room> {
+        if self.taken() < usize::from(self.config.slots) {
+            return Some(Room::Free);
+        }
+        gives_way(&self.places(true), place).map(Room::Of)
+    }
+
+    /// Whether a slot is free. Somebody else is better while this node looks for the stream itself.
     fn has_slot(&self) -> bool {
         self.taken() < usize::from(self.config.slots) && !self.cache.is_stalled()
     }
@@ -605,17 +657,19 @@ impl Browsers {
                 return;
             }
         };
+        // Nobody knows yet where it is.
+        let may_come = self.room(None).is_some() && !self.cache.is_stalled();
         let answer = match ask {
             Ask::Hello(track) | Ask::Announce { track, .. } if track != self.config.track => {
                 Some(Reply::UnknownTrack)
             }
-            Ask::Hello(_) => Some(self.welcome(peer, None)),
-            Ask::Announce { .. } => Some(self.welcome(peer, self.open)),
+            Ask::Hello(_) => Some(self.welcome(peer, None, may_come)),
+            Ask::Announce { .. } => Some(self.welcome(peer, self.open, self.has_slot())),
             Ask::Offer(offer) => Some(match self.open(peer, offer, now) {
                 Ok(answer) => Reply::Answer(answer),
                 Err(why) => {
                     debug!("turned browser {peer:?} away: {why:#}");
-                    self.welcome(peer, None)
+                    self.welcome(peer, None, false)
                 }
             }),
             Ask::Addr(addr) => {
@@ -654,14 +708,14 @@ impl Browsers {
 
     /// Names this gateway as a helper only to other gateways. A browser that asks an address for its own takes nothing
     /// else from there: Chromium drops the rest.
-    fn welcome(&mut self, to: PeerId, own: Option<SocketAddr>) -> Reply {
+    fn welcome(&mut self, to: PeerId, own: Option<SocketAddr>, has_slot: bool) -> Reply {
         let mut helpers = self.directory.helpers(&mut self.random, to);
         helpers.extend_from_slice(&self.helpers);
         helpers.retain(|helper| Some(*helper) != self.open);
         helpers.splice(..0, own);
         helpers.truncate(MAX_HELPERS);
         Reply::Welcome {
-            has_slot: self.has_slot(),
+            has_slot,
             clock_us: now_us(),
             helpers,
             others: self.directory.free(&mut self.random, to),
@@ -680,14 +734,16 @@ impl Browsers {
         if let Some(id) = old.find(|(_, old)| old.peer == peer).map(|(id, _)| *id) {
             self.leave(id, &anyhow::anyhow!("it came back"));
         }
-        let taken = self.taken();
-        anyhow::ensure!(taken < usize::from(self.config.slots), "no slot");
-        anyhow::ensure!(
-            self.browsers.len() - taken < MAX_OPENING,
-            "too many at once"
-        );
+        anyhow::ensure!(self.room(None).is_some(), "no slot");
         anyhow::ensure!(self.offers.has_room(now), "too many in a second");
         self.offers.count();
+        let opening = self.places(false);
+        if opening.len() >= MAX_OPENING {
+            let most = |(id, at): &&(u64, Place)| (count(&opening, *at), Reverse(*id));
+            if let Some((first, _)) = opening.iter().max_by_key(most) {
+                self.leave(*first, &anyhow::anyhow!("too many look for a path"));
+            }
+        }
         let addrs = self.addrs();
         // Where packets arrive makes no difference here, but ICE wants to know.
         let local = *addrs.last().context("no address yet")?;

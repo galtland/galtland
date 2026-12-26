@@ -20,6 +20,7 @@ use galtcore::frame::{Flags, Frame, Position};
 use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
 use iroh::RelayUrl;
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -124,6 +125,27 @@ impl Gateway {
     async fn browser(&self) -> anyhow::Result<Browser> {
         Browser::connect(&self.relays, self.name, track()).await
     }
+
+    /// The broadcast goes on until the test ends.
+    fn go_on(&self) {
+        let cache = self.cache.clone();
+        tokio::task::spawn_local(async move {
+            for group in 0.. {
+                cache.push(frame(group, 0, Flags::END_OF_GROUP, 1000));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    /// One that watches from this address. Returns it with its first message.
+    async fn watcher(&self, from: [u8; 4]) -> anyhow::Result<Browser> {
+        let socket = UdpSocket::bind((Ipv4Addr::from(from), 0)).await?;
+        let connects = Browser::connect_by(&self.relays, self.name, track(), socket, None);
+        let mut browser = timeout(Duration::from_secs(5), connects).await??;
+        browser.say(Up::Start(None))?;
+        timeout(Duration::from_secs(5), browser.message()).await??;
+        Ok(browser)
+    }
 }
 
 async fn local(test: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
@@ -181,8 +203,9 @@ async fn a_browser_gets_the_stream_to_its_end() -> anyhow::Result<()> {
 async fn a_browser_may_send_by_another_way_than_the_gateway() -> anyhow::Result<()> {
     local(async {
         let gateway = gateway(1).await?;
-        let detour = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let connects = Browser::connect_by(&gateway.relays, gateway.name, track(), Some(detour));
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        let detour = Some(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
+        let connects = Browser::connect_by(&gateway.relays, gateway.name, track(), socket, detour);
         let mut browser = timeout(Duration::from_secs(5), connects)
             .await
             .context("no connection")??;
@@ -249,6 +272,48 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
         assert!(!gateway.has_slot().await?, "nothing comes any more");
         push(5);
         assert!(gateway.has_slot().await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_address_has_every_slot_only_until_another_one_comes() -> anyhow::Result<()> {
+    local(async {
+        let (many, other) = ([127, 0, 0, 1], [127, 0, 0, 2]);
+        let gateway = gateway(3).await?;
+        gateway.go_on();
+        let mut first = gateway.watcher(many).await?;
+        let _second = gateway.watcher(many).await?;
+        let mut third = gateway.watcher(many).await?;
+        assert!(gateway.watcher(many).await.is_err());
+        let _fourth = gateway.watcher(other).await?;
+        // Now it is one against two, and nobody gains by a change.
+        assert!(gateway.watcher(other).await.is_err());
+        assert!(gateway.watcher(many).await.is_err());
+        // The last to come had to leave.
+        first.count(Duration::from_secs(1)).await?;
+        assert!(first.count(Duration::from_secs(1)).await? > 0);
+        third.count(Duration::from_secs(1)).await?;
+        assert_eq!(third.count(Duration::from_secs(1)).await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn those_who_never_come_keep_nobody_out() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        gateway.go_on();
+        let mut absent = Vec::new();
+        for _ in 0..200 {
+            let mut talk = gateway.talk().await?;
+            let offer = Identity::generate()?.describe(&[5; 32]);
+            talk.ask(Ask::Offer(offer)).await?;
+            absent.push(talk);
+        }
+        gateway.watcher([127, 0, 0, 1]).await?;
         Ok(())
     })
     .await

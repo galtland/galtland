@@ -27,8 +27,8 @@ use crate::relays::Relays;
 
 /// How long two gateways keep in touch to find a path without the relay.
 const LOCATE: Duration = Duration::from_secs(2);
-/// Introductions under way at once.
-pub const MAX_INTRODUCTIONS: usize = 32;
+/// Introductions under way at once. One more ends the oldest, since a relay does not say where anybody is.
+pub const MAX_INTRODUCTIONS: usize = 64;
 
 pub enum Event {
     Asked(Asked),
