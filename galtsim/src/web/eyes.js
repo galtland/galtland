@@ -64,11 +64,13 @@ const see = (_, { expectedDisplayTime, mediaTime, width, height }) => {
   if (number !== null && number % 45 === 0) {
     // Firefox may give another picture each time, so the number and the piece have to come from the same.
     whole.drawImage(video, 0, 0);
+    const copied = readNumber(whole.canvas, width, height);
+    if (copied % 45) return;
     piece.drawImage(whole.canvas, (width - WIDTH) / 2, (height - HEIGHT) / 2, WIDTH, HEIGHT, 0, 0, WIDTH, HEIGHT);
     const pixels = piece.getImageData(0, 0, WIDTH, HEIGHT).data.filter((_, index) => index % 4 !== 3);
     let text = "";
     for (const value of pixels) text += value.toString(16).padStart(2, "0");
-    pieces.push([readNumber(whole.canvas, width, height), text]);
+    pieces.push([copied, text]);
   }
 };
 video.requestVideoFrameCallback(see);
