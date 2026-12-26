@@ -83,6 +83,8 @@ struct Shown {
     sound_after_picture_ms_median: f64,
     sound_after_picture_ms_worst: f64,
     received_per_payload: f64,
+    /// That the page did not expect.
+    errors: Vec<String>,
     messages: BTreeSet<String>,
     /// Of one core.
     cpu_percent: f64,
@@ -99,7 +101,7 @@ impl Shown {
     }
 
     fn is_right(&self, viewers: Viewers, seconds: u64) -> bool {
-        match viewers {
+        let plays = match viewers {
             Viewers::Computers => {
                 self.is_perfect() && (seconds < LONG_S || self.memory_growth_percent < 5.0)
             }
@@ -108,7 +110,8 @@ impl Shown {
                     && self.shown_on_time_percent >= 95.0
                     && self.last_picture_ms_ago <= 2_000.0
             }
-        }
+        };
+        plays && self.errors.is_empty()
     }
 
     fn is_perfect(&self) -> bool {
@@ -349,6 +352,7 @@ async fn judge(
         sound_after_picture_ms_median: median(&offsets),
         sound_after_picture_ms_worst: worst_offset.unwrap_or(f64::NAN),
         received_per_payload: last.sight.received / last.sight.payload.max(1.0),
+        errors: reports.iter().filter_map(|r| r.error.clone()).collect(),
         messages: sights().map(|sight| sight.message.clone()).collect(),
         cpu_percent: 0.0,
         memory_mb: viewer.memory_mb.clone(),

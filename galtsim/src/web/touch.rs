@@ -68,6 +68,11 @@ impl Phone {
         Ok(())
     }
 
+    async fn message(&mut self) -> anyhow::Result<Value> {
+        let message = "document.getElementById('message').textContent";
+        self.remote.ask(message).await
+    }
+
     fn payload(&self) -> f64 {
         self.browser.last().map_or(0.0, |last| last.sight.payload)
     }
@@ -99,7 +104,7 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     let link = home(5_000, 20);
     let mut browser =
         Browser::new(&network, "phone", Kind::Chromium, link, Access::Home, dir).await?;
-    let broadcast = Broadcast::start(&network, &relay, None, galt, dir).await?;
+    let mut broadcast = Broadcast::start(&network, &relay, None, galt, dir).await?;
     let mut remote = browser.steer().await?;
     browser
         .open(page, &relay, &broadcast.link, View::Steered)
@@ -186,6 +191,25 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     restore(&phone.browser.device, link).await?;
     phone.expect_picture(BREAK).await?;
 
+    broadcast.publisher.interrupt().await?;
+    sleep(SOON).await;
+    let ended = phone.message().await?;
+    phone.remote.hide().await?;
+    sleep(LONG).await;
+    phone.remote.show().await?;
+    sleep(Duration::from_secs(2)).await;
+    let still = phone.message().await?;
+    println!("in the end: {ended:?}, and after another tab: {still:?}");
+    let says_so = [ended, still]
+        .iter()
+        .all(|said| said == "The broadcast has ended.");
+    phone
+        .checks
+        .insert("it says that the broadcast has ended", says_so);
+    let has_failed = phone.browser.reports().iter().any(|r| r.error.is_some());
+    phone
+        .checks
+        .insert("no script of the page fails", !has_failed);
     phone.browser.stop().await?;
     broadcast.stop().await?;
     let is_soon = |(after, waited): (&&str, &Option<u64>)| {
