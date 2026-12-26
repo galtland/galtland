@@ -33,6 +33,8 @@
         postPatch = ''
           sed -i '/IP(198,  18,/d' getifaddr.c
           sed -i 's/min_lifetime < 120/min_lifetime < 1/' miniupnpd.c
+          # It looks for the inner port in the wrong register, and so never closes a port over NAT-PMP.
+          sed -i 's/proto_min_reg == NFT_REG_1/proto_min_reg == NFT_REG_2/' netfilter_nft/nftnlrdr_misc.c
         '';
       };
       web = pkgs.mkShell {

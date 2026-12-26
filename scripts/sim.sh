@@ -4,8 +4,8 @@
 # sim.sh SCENARIO [--seed N] [--out DIR]
 #
 # Runs one named scenario (links, pairs, control, small, tree, base, vanish, leeches, hostile, hostile-top, nat, phone,
-# web-pairs, web, web-hostile) on a simulated network, without root. Those that begin with web run real browsers, which
-# come with a dev shell of their own. Exits 0 if it went as it must, 1 if it did not, 2 if the run is invalid.
+# ports, web-pairs, web, web-hostile, web-play, web-phone, web-touch, web-slow) on a simulated network, without root.
+# Those that begin with web run real browsers, which come with a dev shell of their own. Exits 0 if it went as it must, 1 if it did not, 2 if the run is invalid.
 set -eu
 [ $# -ge 1 ] || { echo "usage: $0 SCENARIO [--seed N] [--out DIR]" >&2; exit 2; }
 cd "$(dirname "$0")/.."

@@ -2,11 +2,19 @@
 
 //! Real browsers that watch through gateways.
 
+mod broadcast;
 mod browser;
 mod pairs;
+mod play;
+mod remote;
+mod slow;
+mod touch;
 mod watch;
 
 pub use self::pairs::run as pairs;
+pub use self::play::{Viewers, run as play};
+pub use self::slow::run as slow;
+pub use self::touch::run as touch;
 pub use self::watch::{Scenario, run};
 use crate::network::Link;
 

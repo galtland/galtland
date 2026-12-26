@@ -10,6 +10,7 @@ mod links;
 mod measure;
 mod network;
 mod pairs;
+mod ports;
 mod relay;
 mod report;
 mod swarm;
@@ -38,6 +39,12 @@ struct Cli {
     /// The built web page, for scenarios with browsers. They run `chromium` and `firefox` from the path.
     #[arg(long, default_value = "target/page")]
     page: PathBuf,
+    /// How long `web-play` and `web-phone` watch.
+    #[arg(long, default_value_t = 60)]
+    seconds: u64,
+    /// What streams the clip of these two instead of `ffmpeg`. It gets the clip, the RTMP server and the stream key.
+    #[arg(long)]
+    source: Option<PathBuf>,
     /// Results go to a new folder in here.
     #[arg(long, default_value = "results")]
     out: PathBuf,
@@ -49,6 +56,8 @@ enum Name {
     Links,
     /// Which routers let two nodes connect directly, and how long that takes.
     Pairs,
+    /// Whether a gateway asks its router to let browsers in, keeps that up, and leaves nothing open.
+    Ports,
     /// 50 viewers served by the publisher alone. Must fail the full-stream check.
     Control,
     /// 2 viewers served by the publisher. Must get the full stream in time.
@@ -71,6 +80,14 @@ enum Name {
     HostileTop,
     /// Which routers let a browser reach a gateway, with and without another that has a public address.
     WebPairs,
+    /// Whether the page shows the pictures of a clip and plays its sound, in time and together.
+    WebPlay,
+    /// The same on a phone's link behind a carrier's router, with a quarter of a computer's speed.
+    WebPhone,
+    /// The page on a phone's screen: touch, turning, putting it away, and a line that breaks.
+    WebTouch,
+    /// What a line that is slower than the broadcast does to the viewer, and to other traffic on that line.
+    WebSlow,
     /// Browsers behind home and carrier routers watch through gateways behind home routers, two of which vanish.
     Web,
     /// The same, with gateways that forge and alter, and hostile browsers at the others.
@@ -107,6 +124,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         seed,
         galt,
         page,
+        seconds,
+        source,
         out,
     } = cli;
     let name = scenario
@@ -125,6 +144,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let (verdict, report) = match scenario {
         Name::Links => links::run().await?,
         Name::Pairs => pairs::run(seed, &dir).await?,
+        Name::Ports => ports::run(&galt, &dir).await?,
         Name::Control => swarm::run(&Scenario::control(), seed, &galt, &dir).await?,
         Name::Small => swarm::run(&Scenario::small(), seed, &galt, &dir).await?,
         Name::Tree => swarm::run(&Scenario::tree(), seed, &galt, &dir).await?,
@@ -144,6 +164,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
         Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
         Name::HostileTop => swarm::run(&Scenario::hostile_top(), seed, &galt, &dir).await?,
+        Name::WebPlay | Name::WebPhone => {
+            let source = source.map(|source| source.canonicalize()).transpose()?;
+            let who = if matches!(scenario, Name::WebPhone) {
+                web::Viewers::Phones
+            } else {
+                web::Viewers::Computers
+            };
+            web::play(who, seconds, source.as_deref(), &galt, &page, &dir).await?
+        }
+        Name::WebTouch => web::touch(&galt, &page, &dir).await?,
+        Name::WebSlow => web::slow(&galt, &page, &dir).await?,
         Name::WebPairs => web::pairs(seed, &galt, &page, &dir).await?,
         Name::Web => web::run(web::Scenario::Vanish, seed, &galt, &page, &dir).await?,
         Name::WebHostile => web::run(web::Scenario::Hostile, seed, &galt, &page, &dir).await?,

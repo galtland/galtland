@@ -90,6 +90,6 @@
     const barred = state?.barred ?? [];
     report({ now: Date.now(), first_ms, begun: performance.timeOrigin, attempts, serving, seen, barred, total, paths: await paths(), ended: state?.hasEnded });
   }, 1000);
-  const relays = await (await fetch("./relays.json")).json();
-  await watch(link, relays, (now) => (state = now));
+  const settings = await (await fetch("./settings.json")).json();
+  await watch(link, settings, (now) => (state = now));
 </script>

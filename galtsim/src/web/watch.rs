@@ -11,7 +11,7 @@ use galtcore::random::Random;
 use serde::Serialize;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use super::browser::{Attempt, Browser, Kind, Report};
+use super::browser::{Attempt, Browser, Kind, Report, View};
 use super::{BITRATE, home};
 use crate::host::HostProbe;
 use crate::limits::{Cgroups, Usage};
@@ -24,7 +24,8 @@ use crate::{Verdict, now_us};
 pub enum Scenario {
     /// Two of three gateways vanish, one after the other.
     Vanish,
-    /// Two of three gateways spoil frames, and hostile browsers turn to the only one with a public address.
+    /// Two of four gateways spoil frames and one withholds some. The honest one loses packets. Hostile browsers turn to
+    /// the only one with a public address.
     Hostile,
 }
 
@@ -53,6 +54,8 @@ struct BrowserReport {
     attempts: Vec<Attempt>,
     /// While nothing went wrong.
     frames_per_s: f64,
+    /// Between its first frame and the steady time.
+    searching_gap_ms: Option<u64>,
     longest_gap_ms: Option<u64>,
     /// Time the page took to check frames, in percent of a core.
     checking_percent: f64,
@@ -66,6 +69,9 @@ struct BrowserReport {
     gaps_ms: Vec<Option<u64>>,
     /// Who served it after the steady time, or in the last seconds if it came late, and whom it barred.
     served_late_by: BTreeSet<String>,
+    /// Whom it left for another during the steady time.
+    left_in_steady_time: BTreeSet<String>,
+    served_in_steady_time: BTreeSet<String>,
     barred: Vec<String>,
     local_candidates: Vec<String>,
 }
@@ -84,10 +90,12 @@ pub async fn run(
     page: &Path,
     dir: &Path,
 ) -> anyhow::Result<(Verdict, serde_json::Value)> {
-    const GATEWAYS: usize = 3;
     const LATECOMER: usize = 10;
 
     let is_hostile = scenario == Scenario::Hostile;
+    // Without the helper. Of the hostile ones, the last does not send anything wrong.
+    let gateway_count = if is_hostile { 4 } else { 3 };
+    let hostile_count = if is_hostile { 3 } else { 0 };
     let mut random = Random(seed);
     let network = Network::new().await?;
     let relay = Relay::start(&network, "relay", 10, dir).await?;
@@ -105,13 +113,16 @@ pub async fn run(
     )
     .await?;
     let mut gateways = Vec::new();
-    for index in 0..=GATEWAYS {
+    for index in 0..=gateway_count {
         // The last one is the helper.
         let (name, access) = match index {
-            GATEWAYS => ("helper".into(), Access::Public),
+            _ if index == gateway_count => ("helper".into(), Access::Public),
             _ => (format!("gateway{index}"), Access::Home),
         };
-        let link = home(80_000, 10 + random.below(31) as u32);
+        let mut link = home(80_000, 10 + random.below(31) as u32);
+        if is_hostile && index == hostile_count {
+            link.loss_pct = 2.0;
+        }
         gateways.push(Node::new(&network, name, link, access, dir).await?);
     }
     let mut browsers = Vec::new();
@@ -153,15 +164,22 @@ pub async fn run(
     let mut links = Vec::new();
     for (index, node) in gateways.iter_mut().enumerate() {
         let mut args = vec![link.as_str(), "--upload-kbit", "60000"];
-        let spoils = ["forge", "alter"].get(index).filter(|_| is_hostile);
+        let spoils = ["forge", "alter", "withhold"]
+            .get(index)
+            .filter(|_| is_hostile);
         if let Some(how) = spoils {
             args.extend(["--gateway", how]);
             args.extend(relay_args());
             node.start(&hostile_program, &args)?;
         } else {
-            let few = index == GATEWAYS && !is_hostile;
+            // The helper has too few for all, so that the others have to serve some.
+            let slots = match (index == gateway_count, is_hostile) {
+                (true, false) => "--browsers=1",
+                (true, true) => "--browsers=4",
+                (false, _) => "--browsers=10",
+            };
             args.insert(0, "relay");
-            args.push(if few { "--browsers=1" } else { "--browsers=10" });
+            args.push(slots);
             args.extend(relay_args());
             node.start(galt, &args)?;
         }
@@ -172,8 +190,11 @@ pub async fn run(
 
     let mut relayed_until = vec![relay.relayed_bytes()];
     for (index, (browser, _)) in browsers.iter_mut().take(LATECOMER).enumerate() {
-        // Half of them each start at one that will fail them.
-        browser.open(page, &relay, &links[index / 2 % 2], false)?;
+        // The same number each start at one that will fail them.
+        let first = index / 2 % hostile_count.max(2);
+        browser
+            .open(page, &relay, &links[first], View::PROBE)
+            .await?;
         sleep(Duration::from_millis(500)).await;
     }
     let until = Instant::now() + Duration::from_secs(25);
@@ -181,6 +202,10 @@ pub async fn run(
         sleep(Duration::from_millis(200)).await;
     }
 
+    if is_hostile {
+        // The last ones still have to get away from those that fail them.
+        sleep(TROUBLE).await;
+    }
     for gateway in &mut gateways {
         gateway.start_counting()?;
     }
@@ -207,7 +232,7 @@ pub async fn run(
             "--upload-kbit",
             "0",
             "--attack",
-            &links[GATEWAYS],
+            &links[gateway_count],
         ];
         args.extend(relay_args());
         attacker.start(&hostile_program, &args)?;
@@ -216,12 +241,13 @@ pub async fn run(
         // It knows only the gateway under attack.
         browsers[LATECOMER]
             .0
-            .open(page, &relay, &links[GATEWAYS], false)?;
+            .open(page, &relay, &links[gateway_count], View::PROBE)
+            .await?;
         sleep(TROUBLE).await;
         troubles.push((begun..now_ms(), None));
     } else {
         for how in ["silent", "killed"] {
-            let (peer, index) = busiest(&browsers, &gateways[..GATEWAYS])?;
+            let (peer, index) = busiest(&browsers, &gateways[..gateway_count])?;
             println!("{} goes {how}", gateways[index].name);
             let begun = Instant::now();
             let begun_ms = now_ms();
@@ -276,6 +302,10 @@ pub async fn run(
             begun: last.begun,
             attempts: last.attempts,
             frames_per_s: steady(|report| report.total.frames as f64),
+            searching_gap_ms: {
+                let first = arrivals(&seen).next().filter(|_| !is_late);
+                first.map(|(at, _)| longest_gap_ms(&seen, &(*at..steady_ms.start)))
+            },
             longest_gap_ms: (!is_late).then(|| longest_gap_ms(&seen, &steady_ms)),
             checking_percent: steady(|report| report.total.checking_ms) / 10.0,
             events_per_s: steady(|report| (report.total.messages + report.total.timers) as f64),
@@ -288,6 +318,16 @@ pub async fn run(
                 .filter(|(at, _)| *at >= settled_ms)
                 .map(|(_, peer)| peer.clone())
                 .collect(),
+            served_in_steady_time: arrivals(&seen)
+                .filter(|(at, _)| steady_ms.contains(at))
+                .map(|(_, peer)| peer.clone())
+                .collect(),
+            left_in_steady_time: {
+                let within = arrivals(&seen).filter(|(at, _)| steady_ms.contains(at));
+                let served: Vec<&String> = within.map(|(_, peer)| peer).collect();
+                let changes = served.windows(2).filter(|pair| pair[0] != pair[1]);
+                changes.map(|pair| pair[0].clone()).collect()
+            },
             barred: last.barred,
             local_candidates: seen
                 .iter()
@@ -318,6 +358,11 @@ pub async fn run(
     } else {
         BTreeSet::new()
     };
+    let hostile: BTreeSet<String> = gateways[..hostile_count]
+        .iter()
+        .map(|gateway| anyhow::Ok(gateway.log()?.peer))
+        .collect::<anyhow::Result<_>>()?;
+    let lossy = BTreeSet::from([gateways[hostile_count].log()?.peer]);
     for node in gateways.iter_mut().chain([&mut publisher, &mut attacker]) {
         node.stop().await?;
     }
@@ -341,7 +386,8 @@ pub async fn run(
         (
             "at most 5 s without a frame, whatever happens",
             of_all(&|r| {
-                let gaps = r.gaps_ms.iter().flatten().chain(&r.longest_gap_ms);
+                let gaps = r.gaps_ms.iter().flatten();
+                let gaps = gaps.chain(&r.searching_gap_ms).chain(&r.longest_gap_ms);
                 r.is_slow || gaps.max().is_none_or(|gap| *gap <= LONGEST_GAP_MS)
             }),
         ),
@@ -360,8 +406,22 @@ pub async fn run(
         ),
         (
             "whoever sends a bad frame is barred, and nobody else",
-            of_all(&|r| bars_only_spoilers(r) && r.served_late_by.is_disjoint(&spoilers))
-                && spoilers.iter().all(is_barred),
+            of_all(&bars_only_spoilers) && spoilers.iter().all(is_barred),
+        ),
+        (
+            "nobody stays with a hostile gateway",
+            of_all(&|r| r.served_late_by.is_disjoint(&hostile)),
+        ),
+        (
+            "nobody leaves an honest gateway while all is well",
+            of_all(&|r| r.is_slow || r.left_in_steady_time.is_subset(&hostile)),
+        ),
+        (
+            "an honest gateway on a lossy link keeps browsers all the time",
+            !is_hostile || {
+                let served = reports.iter().map(|r| &r.served_in_steady_time);
+                served.filter(|by| **by == lossy).count() >= 3
+            },
         ),
         (
             "gateways stay within 128 MB",

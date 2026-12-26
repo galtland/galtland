@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use super::remote::{self, Remote};
 use crate::network::{Access, Link, Network};
 use crate::relay::Relay;
 
@@ -29,7 +33,27 @@ pub enum Kind {
     Firefox,
 }
 
-/// What `probe.html` reports.
+/// What the browser opens.
+#[derive(Clone, Copy)]
+pub enum View<'a> {
+    /// `probe.html`, which only receives. With `only`, it uses no other gateway than the first in the link.
+    Probe { only: bool, stun: &'a [SocketAddr] },
+    /// The real page, with `eyes.js` beside it.
+    Page,
+    /// The same for whoever steers the browser, which begins empty and may not play before somebody touches the page.
+    Steered,
+    /// This video by itself, with `eyes.js` beside it.
+    File(&'a Path),
+}
+
+impl View<'_> {
+    pub const PROBE: Self = Self::Probe {
+        only: false,
+        stun: &[],
+    };
+}
+
+/// What `probe.html` and `eyes.js` report.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Report {
@@ -48,6 +72,31 @@ pub struct Report {
     pub total: Total,
     pub paths: Vec<PathReport>,
     pub ended: Option<bool>,
+    #[serde(flatten)]
+    pub sight: Sight,
+}
+
+pub type Picture = (f64, Option<u32>, f64);
+
+/// What the page showed and played within a second. Times are in milliseconds by the clock.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Sight {
+    /// When each new frame came, when it was published, its group and its number.
+    pub arrivals: Vec<(f64, f64, u64, u32)>,
+    /// When each picture showed, its number, and when the page says that it was published. On a slow device, only some
+    /// have a number.
+    pub pictures: Vec<Picture>,
+    /// The middle of some pictures by their number, as hexadecimal bytes.
+    pub pieces: Vec<(u32, String)>,
+    /// When each beep began.
+    pub beeps: Vec<f64>,
+    /// Bytes of all frames, and bytes received on all connections.
+    pub payload: f64,
+    pub received: f64,
+    /// What the page tells the viewer.
+    pub message: String,
+    pub needs_press: bool,
 }
 
 impl Report {
@@ -89,8 +138,13 @@ pub struct Browser {
     pub cgroup: Option<PathBuf>,
     reports: Arc<Mutex<Vec<Report>>>,
     profile: PathBuf,
-    // Kills the browser when dropped.
+    is_steered: bool,
+    /// Whether measuring has to spare it.
+    pub is_slow: bool,
+    // These end when dropped.
     process: Option<Child>,
+    sound: Option<Child>,
+    server: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
 impl Browser {
@@ -109,8 +163,12 @@ impl Browser {
             device: network.add_behind(name, link, access).await?,
             cgroup: None,
             reports: Arc::default(),
+            is_steered: false,
+            is_slow: false,
             profile: dir.join(name).with_extension("profile"),
             process: None,
+            sound: None,
+            server: None,
         };
         browser.prepare().await?;
         Ok(browser)
@@ -132,26 +190,58 @@ impl Browser {
         Ok(())
     }
 
-    /// Opens the page of this link. With `only`, it uses no other gateway than the first in the link.
-    pub fn open(
+    /// Lets somebody steer it. Call it before each [`Browser::open`] that needs it.
+    pub async fn steer(&mut self) -> anyhow::Result<Remote> {
+        self.is_steered = true;
+        Remote::prepare(&self.profile).await
+    }
+
+    pub fn url(&self, link: &str) -> String {
+        format!("http://localhost:{PORT}/#{link}")
+    }
+
+    /// Opens the page of this link.
+    pub async fn open(
         &mut self,
         page: &Path,
         relay: &Relay,
         link: &str,
-        only: bool,
+        view: View<'_>,
     ) -> anyhow::Result<()> {
-        let (page, reports) = (page.to_owned(), self.reports.clone());
-        let relays = serde_json::to_string(&[&relay.url])?;
-        self.device.spawn(async move |_| {
+        if !self.profile.exists() {
+            self.prepare().await?;
+        }
+        self.reports = Arc::default();
+        let (path, stun, only, file) = match view {
+            View::Probe { only, stun } => ("probe.html#link=", stun, only, None),
+            View::Page => ("#", &[][..], false, None),
+            View::Steered => ("", &[][..], false, None),
+            View::File(file) => ("file.html", &[][..], false, Some(file.to_owned())),
+        };
+        let site = Arc::new(Site {
+            page: page.to_owned(),
+            settings: serde_json::json!({"relays": [&relay.url], "stun": stun}).to_string(),
+            log: self.profile.with_extension(if file.is_some() {
+                "file.jsonl"
+            } else {
+                "jsonl"
+            }),
+            file,
+            is_steered: self.is_steered,
+            is_slow: self.is_slow,
+            reports: self.reports.clone(),
+        });
+        self.server = Some(self.device.spawn(async move |_| {
             let listener = TcpListener::bind(("127.0.0.1", PORT)).await?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                let (page, relays, reports) = (page.clone(), relays.clone(), reports.clone());
-                tokio::spawn(async move { serve(stream, &page, &relays, &reports).await });
+                let site = site.clone();
+                tokio::spawn(async move { serve(stream, &site).await });
             }
-            #[allow(unreachable_code)]
-            anyhow::Ok(())
-        })?;
+        })?);
+        if !matches!(view, View::Probe { .. }) {
+            self.sound = Some(self.start_sound()?);
+        }
         let profile = self.profile.to_str().context("paths are plain text")?;
         let mut args = match self.kind {
             Kind::Chromium => vec![
@@ -163,6 +253,12 @@ impl Browser {
                 "--disable-background-networking".into(),
                 "--no-first-run".into(),
                 "--ignore-certificate-errors".into(),
+                if self.is_steered {
+                    "--remote-debugging-pipe".into()
+                } else {
+                    // Nobody is there to press a button.
+                    "--autoplay-policy=no-user-gesture-required".into()
+                },
                 // Nothing outside the simulation is even asked for by name.
                 format!(
                     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE {}",
@@ -181,17 +277,22 @@ impl Browser {
             }
         };
         let only = if only { "&only=1" } else { "" };
-        args.push(format!(
-            "http://localhost:{PORT}/probe.html#link={link}{only}"
-        ));
-        let mut command = Command::new("sh");
-        match &self.cgroup {
+        args.push(match view {
+            View::Steered => "about:blank".into(),
+            _ => format!("http://localhost:{PORT}/{path}{link}{only}"),
+        });
+        let mut script = String::new();
+        if self.is_steered {
+            let [to, from] = remote::paths(&self.profile);
+            script += &format!("exec 3<>'{}' 4<>'{}'; ", to.display(), from.display());
+        }
+        if let Some(cgroup) = &self.cgroup {
             // It is limited before it begins.
-            Some(cgroup) => command
-                .args(["-c", r#"echo $$ > "$0" && exec "$@""#])
-                .arg(cgroup.join("cgroup.procs")),
-            None => command.args(["-c", r#"exec "$@""#, "sh"]),
-        };
+            script += &format!("echo $$ > '{}/cgroup.procs' && ", cgroup.display());
+        }
+        script += r#"exec "$@""#;
+        let mut command = Command::new("sh");
+        command.args(["-c", &script, "sh"]);
         let log = fs::File::create(self.profile.with_extension("err"))?;
         command
             .args(args)
@@ -203,6 +304,7 @@ impl Browser {
             .env("XDG_CONFIG_HOME", profile)
             .env("XDG_CACHE_HOME", profile)
             .env("MOZ_CRASHREPORTER_DISABLE", "1")
+            .env("PULSE_SERVER", format!("unix:{}", self.socket().display()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
@@ -211,6 +313,37 @@ impl Browser {
             .kill_on_drop(true);
         self.process = Some(self.device.spawn_command(command)?);
         Ok(())
+    }
+
+    /// A sound server without any hardware, only for this browser.
+    fn start_sound(&self) -> anyhow::Result<Child> {
+        let mut command = Command::new("pulseaudio");
+        let socket = format!(
+            "module-native-protocol-unix socket={}",
+            self.socket().display()
+        );
+        command
+            .args([
+                "-n",
+                "--daemonize=no",
+                "--exit-idle-time=-1",
+                "--use-pid-file=no",
+            ])
+            .args(["-L", &format!("{socket} auth-anonymous=1")])
+            .args(["-L", "module-null-sink sink_name=out"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.profile)
+            .env("XDG_RUNTIME_DIR", &self.profile)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        self.device.spawn_command(command)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.profile.join("sound")
     }
 
     pub fn reports(&self) -> Vec<Report> {
@@ -228,6 +361,10 @@ impl Browser {
     }
 
     pub async fn stop(&mut self) -> anyhow::Result<()> {
+        if let Some(server) = self.server.take() {
+            server.abort();
+        }
+        self.sound = None;
         let Some(mut process) = self.process.take() else {
             return Ok(());
         };
@@ -251,19 +388,27 @@ user_pref("app.update.enabled", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("media.autoplay.blocking_policy", 0);
+user_pref("media.autoplay.default", 0);
 user_pref("network.captive-portal-service.enabled", false);
 user_pref("network.connectivity-service.enabled", false);
 user_pref("network.dns.native-is-localhost", true);
 user_pref("toolkit.telemetry.enabled", false);
 "#;
 
+/// What the web server beside the browser has.
+struct Site {
+    page: PathBuf,
+    settings: String,
+    file: Option<PathBuf>,
+    is_steered: bool,
+    is_slow: bool,
+    log: PathBuf,
+    reports: Arc<Mutex<Vec<Report>>>,
+}
+
 /// Answers one request, as little of HTTP as a browser needs.
-async fn serve(
-    stream: TcpStream,
-    page: &Path,
-    relays: &str,
-    reports: &Mutex<Vec<Report>>,
-) -> anyhow::Result<()> {
+async fn serve(stream: TcpStream, site: &Site) -> anyhow::Result<()> {
     let mut stream = BufReader::new(stream);
     let mut request = String::new();
     stream.read_line(&mut request).await?;
@@ -281,25 +426,50 @@ async fn serve(
     }
     let path = request.split(' ').nth(1).unwrap_or_default();
     let mut body = Vec::new();
+    let eyes = format!(
+        r#"<script>needsTouch = {}; isSlow = {}</script><script type="module" src="eyes.js"></script>"#,
+        site.is_steered, site.is_slow
+    );
     match path {
         "/report" => {
             let mut report = vec![0; length];
             stream.read_exact(&mut report).await?;
+            // For whoever wants to know more than the summary.
+            let mut log = fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&site.log)?;
+            log.write_all(&[&report[..], b"\n"].concat())?;
             let report: Report = serde_json::from_slice(&report)?;
             if let Some(error) = &report.error {
                 println!("a page failed: {error}");
             }
-            let mut reports = reports.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut reports = site.reports.lock().unwrap_or_else(PoisonError::into_inner);
             reports.push(report);
         }
+        "/" => {
+            let html = fs::read_to_string(site.page.join("index.html"))?;
+            body = html
+                .replacen("<script", &format!("{eyes}<script"), 1)
+                .into();
+        }
+        "/file.html" => {
+            let html = r#"<!doctype html><video src="file.mp4" autoplay></video><p id="message"></p>
+                <button id="begin" hidden></button>"#;
+            body = [html, &eyes].concat().into();
+        }
+        "/file.mp4" => body = fs::read(site.file.as_ref().context("no file")?)?,
+        "/eyes.js" => body.extend_from_slice(include_bytes!("eyes.js")),
         "/probe.html" => body.extend_from_slice(include_bytes!("probe.html")),
-        "/relays.json" => body.extend_from_slice(relays.as_bytes()),
-        _ => body = fs::read(page.join(path.trim_start_matches('/'))).unwrap_or_default(),
+        "/settings.json" => body.extend_from_slice(site.settings.as_bytes()),
+        _ => body = fs::read(site.page.join(path.trim_start_matches('/'))).unwrap_or_default(),
     }
     let kind = match path.rsplit('.').next() {
         Some("js") => "text/javascript",
         Some("wasm") => "application/wasm",
-        Some("html") => "text/html",
+        Some("html" | "/") => "text/html",
+        Some("css") => "text/css",
+        Some("mp4") => "video/mp4",
         _ => "application/json",
     };
     let head = format!(

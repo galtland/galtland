@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, ensure};
 use patchbay::{
-    Device, IfaceConfig, IpSupport, Lab, LinkCondition, LinkDirection, NodeId, RouterPreset,
+    Device, IfaceConfig, IpSupport, Lab, LinkCondition, LinkDirection, NodeId, Router, RouterPreset,
 };
 use serde::Serialize;
+use tokio::process::Child;
 
 const IFACE: &str = "eth0";
 /// Bytes of Ethernet, IPv4 and UDP headers around a datagram. The shaper and the counters include them.
@@ -50,9 +54,14 @@ pub enum Access {
     Symmetric,
     /// Lets no UDP through but DNS, like the networks of some hotels.
     NoUdp,
+    /// Like [`Self::Home`], with a router that opens ports for whoever asks over this protocol.
+    Pcp,
+    NatPmp,
+    Upnp,
 }
 
 impl Access {
+    /// Those that never open a port.
     pub const ALL: [Self; 5] = [
         Self::Public,
         Self::Home,
@@ -60,11 +69,12 @@ impl Access {
         Self::Symmetric,
         Self::NoUdp,
     ];
+    pub const OPENING: [Self; 3] = [Self::Pcp, Self::NatPmp, Self::Upnp];
 
     fn router(self) -> Option<RouterPreset> {
         match self {
             Self::Public => None,
-            Self::Home => Some(RouterPreset::Home),
+            Self::Home | Self::Pcp | Self::NatPmp | Self::Upnp => Some(RouterPreset::Home),
             Self::Carrier => Some(RouterPreset::IspCgnat),
             Self::Symmetric => Some(RouterPreset::IspCgnatSymmetric),
             Self::NoUdp => Some(RouterPreset::Hotel),
@@ -78,6 +88,8 @@ pub struct Network {
     lab: Lab,
     router: NodeId,
     gateway: Ipv4Addr,
+    /// By the name of the node behind it.
+    opening: Mutex<BTreeMap<String, OpeningRouter>>,
 }
 
 impl Network {
@@ -93,6 +105,7 @@ impl Network {
         Ok(Self {
             gateway: router.downstream_gw().context("no gateway")?,
             router: router.id(),
+            opening: Mutex::default(),
             lab,
         })
     }
@@ -109,7 +122,32 @@ impl Network {
         };
         let router = self.lab.add_router(&format!("{name}-router"));
         let router = router.preset(preset).ip_support(IpSupport::V4Only);
-        self.connect(name, link, router.build().await?.id()).await
+        let router = router.build().await?;
+        let device = self.connect(name, link, router.id()).await?;
+        if Access::OPENING.contains(&access) {
+            let router = OpeningRouter::start(router, access)?;
+            self.opening().insert(name.to_owned(), router);
+        }
+        Ok(device)
+    }
+
+    fn opening(&self) -> MutexGuard<'_, BTreeMap<String, OpeningRouter>> {
+        self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The ports that the router of this node holds open now.
+    pub fn open_ports(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        let routers = self.opening();
+        let router = routers.get(name).context("not such a router")?;
+        router.open_ports()
+    }
+
+    /// Lets the router of this node forget every port and begin anew.
+    pub async fn restart_router(&self, name: &str) -> anyhow::Result<()> {
+        let router = self.opening().remove(name);
+        let router = router.context("not such a router")?.restart().await?;
+        self.opening().insert(name.to_owned(), router);
+        Ok(())
     }
 
     async fn connect(&self, name: &str, link: Link, router: NodeId) -> anyhow::Result<Device> {
@@ -133,9 +171,7 @@ impl Network {
         let router = router.build().await?.id();
         let iface = node.iface(IFACE).context("the node has no interface")?;
         iface.replug(router).await?;
-        let (up, down) = (link.condition(link.up_kbit), link.condition(link.down_kbit));
-        iface.set_condition(up, LinkDirection::Egress).await?;
-        iface.set_condition(down, LinkDirection::Ingress).await
+        restore(node, link).await
     }
 
     /// Adds a node with a public address.
@@ -145,6 +181,114 @@ impl Network {
         node.run_sync(move || route_through(gateway))?;
         Ok(node)
     }
+}
+
+/// A home router that runs the daemon of many real ones, which opens ports.
+pub struct OpeningRouter {
+    router: Router,
+    config: String,
+    // Ends when dropped.
+    daemon: Child,
+}
+
+impl OpeningRouter {
+    /// How long it keeps a port open that nobody renews. Real ones allow hours.
+    pub const LIFETIME_S: u32 = 8;
+
+    fn start(router: Router, access: Access) -> anyhow::Result<Self> {
+        let [wan, lan] = &router.interfaces()[..] else {
+            anyhow::bail!("a router with other interfaces");
+        };
+        let (wan, lan) = (wan.name(), lan.name());
+        let is_upnp = access == Access::Upnp;
+        let yes = |is_true| if is_true { "yes" } else { "no" };
+        // Chains of its own before the rules of the simulated router, which let in only answers.
+        let mut rules = String::from(
+            "add chain ip nat opened\nadd chain ip nat opened_after\nadd chain ip filter opened\n\
+             insert rule ip nat prerouting jump opened\ninsert rule ip filter forward jump opened\n\
+             insert rule inet fw forward ct status dnat accept\n",
+        );
+        // Both protocols use one port. The first byte says which it is.
+        if let Some(unknown) = match access {
+            Access::NatPmp => Some(2),
+            Access::Pcp => Some(0),
+            _ => None,
+        } {
+            rules += &format!(
+                "add table ip speaks\n\
+                 add chain ip speaks input {{ type filter hook input priority 0; }}\n\
+                 add rule ip speaks input udp dport 5351 @th,64,8 {unknown} drop\n"
+            );
+        }
+        router.run_sync(move || run("nft", &["-f", "-"], &rules).map(drop))?;
+        let config = format!(
+            "ext_ifname={wan}\nlistening_ip={lan}\nipv6_disable=yes\nenable_upnp={}\nenable_pcp_pmp={}\n\
+             min_lifetime=1\nmax_lifetime={}\nupnp_table_name=filter\nupnp_nat_table_name=nat\n\
+             upnp_nftables_family_split=yes\nupnp_forward_chain=opened\nupnp_nat_chain=opened\n\
+             upnp_nat_postrouting_chain=opened_after\nuuid=00000000-0000-0000-0000-000000000001\n\
+             allow 1024-65535 0.0.0.0/0 1024-65535\n",
+            yes(is_upnp),
+            yes(!is_upnp),
+            Self::LIFETIME_S,
+        );
+        Ok(Self {
+            daemon: Self::daemon(&router, &config)?,
+            router,
+            config,
+        })
+    }
+
+    fn daemon(router: &Router, config: &str) -> anyhow::Result<Child> {
+        // It reads its configuration only from a file.
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"exec miniupnpd -d -f /dev/stdin <<E
+$0
+E"#,
+            ])
+            .arg(config);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        router.spawn_command({
+            command.kill_on_drop(true);
+            command
+        })
+    }
+
+    fn open_ports(&self) -> anyhow::Result<Vec<String>> {
+        let rules = self
+            .router
+            .run_sync(|| run("nft", &["list", "chain", "ip", "nat", "opened"], ""))?;
+        let ports = rules.lines().map(str::trim);
+        Ok(ports
+            .filter(|rule| rule.contains("dnat"))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn restart(mut self) -> anyhow::Result<Self> {
+        self.daemon.kill().await?;
+        let flush = "flush chain ip nat opened\nflush chain ip filter opened\n";
+        self.router
+            .run_sync(|| run("nft", &["-f", "-"], flush).map(drop))?;
+        self.router.flush_nat_state().await?;
+        self.daemon = Self::daemon(&self.router, &self.config)?;
+        Ok(self)
+    }
+}
+
+/// Runs a program in the namespace that this runs in, and returns what it printed.
+fn run(program: &str, args: &[&str], input: &str) -> anyhow::Result<String> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::piped());
+    let mut child = command.stdout(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().context("stdin is piped")?;
+    stdin.write_all(input.as_bytes())?;
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    ensure!(output.status.success(), "{program} {args:?} failed");
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 /// Makes the gateway the only neighbour of the node whose namespace this runs in.
@@ -177,6 +321,14 @@ pub async fn silence(node: &Device) -> anyhow::Result<()> {
     let iface = node.iface(IFACE).context("the node has no interface")?;
     let nothing = LinkCondition::new().random_loss(100.0);
     iface.set_condition(nothing, LinkDirection::Both).await
+}
+
+/// Undoes [`silence`].
+pub async fn restore(node: &Device, link: Link) -> anyhow::Result<()> {
+    let iface = node.iface(IFACE).context("the node has no interface")?;
+    let (up, down) = (link.condition(link.up_kbit), link.condition(link.down_kbit));
+    iface.set_condition(up, LinkDirection::Egress).await?;
+    iface.set_condition(down, LinkDirection::Ingress).await
 }
 
 /// Bytes on a node's network interface.

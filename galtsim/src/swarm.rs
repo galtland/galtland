@@ -314,6 +314,32 @@ impl Node {
         printed.await.context("a gateway printed no link")
     }
 
+    /// What to enter in OBS, once the publisher listens.
+    pub async fn stream_key(&self) -> anyhow::Result<String> {
+        let printed = timeout(Duration::from_secs(15), async {
+            loop {
+                let text = self.stderr.text();
+                if let Some((_, rest)) = text.split_once("Stream Key: ")
+                    && let Some((key, _)) = rest.split_once('\n')
+                {
+                    return key.trim().to_owned();
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+        printed.await.context("the publisher printed no stream key")
+    }
+
+    /// Asks the program to stop and waits until it has.
+    pub async fn interrupt(&mut self) -> anyhow::Result<()> {
+        let mut process = self.process.take().context("it does not run")?;
+        let id = process.id().context("it has ended")?.to_string();
+        Command::new("kill").args(["-INT", &id]).status().await?;
+        let ended = timeout(Duration::from_secs(10), process.wait()).await;
+        ended.context("the program does not stop")??;
+        self.save()
+    }
+
     /// Ends the program and keeps what it wrote.
     pub async fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(mut process) = self.process.take() {

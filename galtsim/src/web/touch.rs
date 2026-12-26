@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The page on a phone's screen: what a finger can press, turning the phone, putting it away, and a line that breaks.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::time::{Instant, sleep};
+
+use super::broadcast::Broadcast;
+use super::browser::{Browser, Kind, Picture, View};
+use super::home;
+use super::remote::Remote;
+use crate::Verdict;
+use crate::network::{Access, Network, restore, silence};
+use crate::relay::Relay;
+
+/// What a phone shows of a page, in its own units.
+pub const UPRIGHT: (u32, u32) = (390, 844);
+const SIDEWAYS: (u32, u32) = (844, 390);
+/// How soon there has to be a live picture after each touch.
+const SOON: Duration = Duration::from_secs(5);
+/// After three seconds without a line. The gateway sends what was missed first.
+const SOON_AFTER_BREAK: Duration = Duration::from_secs(8);
+const BREAK: &str = "broken line";
+/// The page stops the download ten seconds after nobody watches any more.
+const LONG: Duration = Duration::from_secs(14);
+
+/// Everything to press is within the screen and as large as a finger, and nothing is wider than the screen.
+const FITS: &str = "(() => {
+  const all = [...document.querySelectorAll('main button')].filter((button) => button.offsetParent);
+  const fits = all.every((button) => {
+    const { left, right, top, bottom, height } = button.getBoundingClientRect();
+    return left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight && height >= 44;
+  });
+  return all.length >= 3 && fits && document.documentElement.scrollWidth <= innerWidth;
+})()";
+
+struct Phone {
+    browser: Browser,
+    remote: Remote,
+    /// When a live picture was there again, after each step that has to bring one.
+    waits_ms: BTreeMap<&'static str, Option<u64>>,
+    checks: BTreeMap<&'static str, bool>,
+}
+
+impl Phone {
+    /// Waits for pictures that move and are live, and notes how long that took.
+    async fn expect_picture(&mut self, after: &'static str) -> anyhow::Result<()> {
+        const LIVE_MS: f64 = 3_000.0;
+
+        let (begun, begun_ms) = (Instant::now(), now_ms());
+        let mut waited = None;
+        while waited.is_none() && begun.elapsed() < 2 * SOON {
+            sleep(Duration::from_millis(100)).await;
+            let reports = self.browser.reports();
+            let pictures = reports.iter().flat_map(|report| &report.sight.pictures);
+            // The first one may be left from before, and a single one is a still picture.
+            let is_live = |picture: &&Picture| {
+                picture.0 > begun_ms + 200.0 && picture.0 - picture.2 < LIVE_MS
+            };
+            let moving = pictures.filter(is_live).nth(5);
+            waited = moving.map(|picture| (picture.0 - begun_ms) as u64);
+        }
+        self.waits_ms.insert(after, waited);
+        Ok(())
+    }
+
+    fn payload(&self) -> f64 {
+        self.browser.last().map_or(0.0, |last| last.sight.payload)
+    }
+
+    /// Bytes of the stream that come within three seconds.
+    async fn downloads(&self) -> f64 {
+        let before = self.payload();
+        sleep(Duration::from_secs(3)).await;
+        self.payload() - before
+    }
+
+    async fn pictures(&self) -> usize {
+        let count = || {
+            let reports = self.browser.reports();
+            let counts = reports.iter().map(|report| report.sight.pictures.len());
+            counts.sum::<usize>()
+        };
+        // What was seen until now is reported within a second.
+        sleep(Duration::from_millis(1_500)).await;
+        let before = count();
+        sleep(Duration::from_secs(2)).await;
+        count() - before
+    }
+}
+
+pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
+    let network = Network::new().await?;
+    let relay = Relay::start(&network, "relay", 10, dir).await?;
+    let link = home(5_000, 20);
+    let mut browser =
+        Browser::new(&network, "phone", Kind::Chromium, link, Access::Home, dir).await?;
+    let broadcast = Broadcast::start(&network, &relay, None, galt, dir).await?;
+    let mut remote = browser.steer().await?;
+    browser
+        .open(page, &relay, &broadcast.link, View::Steered)
+        .await?;
+    remote.attach().await?;
+    remote.hold(UPRIGHT.0, UPRIGHT.1).await?;
+    let url = json!({"url": browser.url(&broadcast.link)});
+    remote.call("Page.navigate", url).await?;
+    let mut phone = Phone {
+        browser,
+        remote,
+        waits_ms: BTreeMap::new(),
+        checks: BTreeMap::new(),
+    };
+
+    // A browser plays no sound until somebody has touched the page.
+    let begun = Instant::now();
+    let is_asked = |phone: &Phone| phone.browser.last().is_some_and(|r| r.sight.needs_press);
+    while begun.elapsed() < Duration::from_secs(15) && !is_asked(&phone) {
+        sleep(Duration::from_millis(200)).await;
+    }
+    let is_asked = is_asked(&phone);
+    phone
+        .checks
+        .insert("it offers a button when it may not play", is_asked);
+    let fits = phone.remote.ask(FITS).await? == true;
+    phone.checks.insert("it fits upright", fits);
+    phone.remote.screenshot(&dir.join("upright.png")).await?;
+    if is_asked {
+        phone.remote.tap("begin").await?;
+    }
+    phone.expect_picture("play").await?;
+
+    phone.remote.hold(SIDEWAYS.0, SIDEWAYS.1).await?;
+    phone.expect_picture("turn").await?;
+    let fits = phone.remote.ask(FITS).await? == true;
+    phone.checks.insert("it fits sideways", fits);
+    phone.remote.screenshot(&dir.join("sideways.png")).await?;
+
+    phone.remote.tap("pause").await?;
+    let still = phone.pictures().await == 0;
+    phone.checks.insert("a touch pauses it", still);
+    phone.remote.tap("pause").await?;
+    phone.expect_picture("pause").await?;
+
+    // Somebody listens while another tab is in front.
+    phone.remote.hide().await?;
+    sleep(LONG).await;
+    let is_heard = phone.downloads().await > 1e6;
+    phone
+        .checks
+        .insert("it goes on in the background with sound", is_heard);
+    phone.remote.show().await?;
+    phone.expect_picture("background with sound").await?;
+
+    phone.remote.tap("sound").await?;
+    phone.remote.hide().await?;
+    sleep(LONG).await;
+    let rests = phone.downloads().await == 0.0;
+    phone.checks.insert(
+        "it downloads nothing in the background without sound",
+        rests,
+    );
+    phone.remote.show().await?;
+    phone.expect_picture("background without sound").await?;
+    phone.remote.tap("sound").await?;
+
+    // A phone that is locked pauses the picture by itself.
+    phone.remote.hide().await?;
+    phone
+        .remote
+        .ask("document.querySelector('video').pause()")
+        .await?;
+    sleep(LONG).await;
+    let rests = phone.downloads().await == 0.0;
+    phone
+        .checks
+        .insert("it downloads nothing while the phone is locked", rests);
+    phone.remote.show().await?;
+    phone.expect_picture("lock").await?;
+
+    silence(&phone.browser.device).await?;
+    sleep(Duration::from_secs(3)).await;
+    restore(&phone.browser.device, link).await?;
+    phone.expect_picture(BREAK).await?;
+
+    phone.browser.stop().await?;
+    broadcast.stop().await?;
+    let is_soon = |(after, waited): (&&str, &Option<u64>)| {
+        let limit = if *after == BREAK {
+            SOON_AFTER_BREAK
+        } else {
+            SOON
+        };
+        waited.is_some_and(|ms| u128::from(ms) <= limit.as_millis())
+    };
+    let are_soon = phone.waits_ms.iter().all(is_soon);
+    phone
+        .checks
+        .insert("a live picture soon after each", are_soon);
+    println!("live picture after, ms: {:?}", phone.waits_ms);
+    for (name, pass) in &phone.checks {
+        println!("{}: {name}", if *pass { "ok" } else { "FAILED" });
+    }
+    let verdict = if phone.checks.values().all(|pass| *pass) {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    };
+    let report = json!({"live_picture_after_ms": phone.waits_ms, "checks": phone.checks});
+    Ok((verdict, report))
+}
+
+fn now_ms() -> f64 {
+    crate::now_us() as f64 / 1e3
+}

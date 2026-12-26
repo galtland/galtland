@@ -110,6 +110,12 @@ pub struct Usage {
     pub peak_memory_kb: u64,
 }
 
+/// What the processes of a cgroup hold for themselves, without files that the kernel keeps for them.
+pub fn anonymous_mb(cgroup: &Path) -> anyhow::Result<u64> {
+    let stat = fs::read_to_string(cgroup.join("memory.stat"))?;
+    Ok(field(&stat, "anon").context("no anonymous memory")? >> 20)
+}
+
 impl Usage {
     /// What all processes of a cgroup used so far. Threads that ended no longer count as woken.
     pub fn of_cgroup(cgroup: &Path) -> anyhow::Result<Self> {
