@@ -2,7 +2,6 @@
 
 //! Which routers let a browser reach a gateway, and how long that takes.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +31,6 @@ struct Pair {
     has_helper: bool,
     /// From the start of loading the page.
     first_frame_ms: Option<u64>,
-    steps_ms: BTreeMap<String, u64>,
     /// How the browser reached it, by its own account.
     path: Option<String>,
     frames: u64,
@@ -156,7 +154,6 @@ async fn measure(
             kind: browser.kind,
             has_helper,
             first_frame_ms: last.first_ms,
-            steps_ms: last.steps,
             path: last.paths.first().and_then(|path| path.local.clone()),
             frames: last.total.frames,
         });

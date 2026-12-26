@@ -37,8 +37,9 @@ pub struct Report {
     pub now: u64,
     /// From the start of loading the page to the first frame.
     pub first_ms: Option<u64>,
-    /// The same for the steps before it.
-    pub steps: BTreeMap<String, u64>,
+    /// When that was.
+    pub begun: f64,
+    pub attempts: Vec<Attempt>,
     /// The gateway that the last new frame came from.
     pub serving: Option<String>,
     /// When each new frame came, in milliseconds, and from whom.
@@ -47,6 +48,13 @@ pub struct Report {
     pub total: Total,
     pub paths: Vec<PathReport>,
     pub ended: Option<bool>,
+}
+
+/// One gateway that the browser turned to, and when it got how far, by the clock.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Attempt {
+    pub gateway: String,
+    pub steps: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -86,7 +94,7 @@ impl Browser {
         access: Access,
         dir: &Path,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
+        let browser = Self {
             kind,
             access,
             name: name.to_owned(),
@@ -95,7 +103,25 @@ impl Browser {
             reports: Arc::default(),
             profile: dir.join(name).with_extension("profile"),
             process: None,
-        })
+        };
+        browser.prepare().await?;
+        Ok(browser)
+    }
+
+    /// Makes the profile. Chromium gets the empty certificate database that it would create, on disk, before its very first
+    /// secure connection. That takes up to a second, but only once in the life of a profile.
+    async fn prepare(&self) -> anyhow::Result<()> {
+        let database = self.profile.join(".pki/nssdb");
+        fs::create_dir_all(&database)?;
+        if self.kind == Kind::Chromium {
+            let status = Command::new("certutil")
+                .args(["-N", "--empty-password", "-d"])
+                .arg(format!("sql:{}", database.display()))
+                .status()
+                .await?;
+            anyhow::ensure!(status.success(), "certutil: {status}");
+        }
+        Ok(())
     }
 
     /// Opens the page of this link. With `only`, it uses no other gateway than the first in the link.
@@ -118,7 +144,6 @@ impl Browser {
             #[allow(unreachable_code)]
             anyhow::Ok(())
         })?;
-        fs::create_dir_all(&self.profile)?;
         let profile = self.profile.to_str().context("paths are plain text")?;
         let mut args = match self.kind {
             Kind::Chromium => vec![

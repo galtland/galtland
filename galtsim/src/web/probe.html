@@ -18,30 +18,32 @@
   let first_ms = null;
   let serving = null;
 
-  const steps = {};
-  const done = (step) => (steps[step] ??= Math.round(performance.now()));
+  // Every attempt to use a gateway, and when each step of it was done.
+  const attempts = [];
+  const done = (step, attempt) => (attempt.steps[step] ??= Date.now());
   const { hello, offer } = Talk.prototype;
   Talk.prototype.hello = async function (now) {
-    done("loaded");
     const helpers = await hello.call(this, now);
-    done("greeted");
+    done("greeted", this.attempt);
     return helpers;
   };
   Talk.prototype.offer = async function (sdp) {
-    done("described");
+    done("described", this.attempt);
     const answer = await offer.call(this, sdp);
-    done("answered");
+    done("answered", this.attempt);
     return answer;
   };
   const { talk, receive, open } = Watch.prototype;
   Watch.prototype.open = function (id, now) {
-    done("open");
+    done("open", gateways.get(id));
     open.call(this, id, now);
   };
   Watch.prototype.talk = function (step) {
-    gateways.set(step.id, step.gateway);
-    if (only && step.gateway !== gateways.values().next().value) throw new Error("not in this test");
-    return talk.call(this, step);
+    const attempt = { gateway: step.gateway, steps: { begun: Date.now() } };
+    attempts.push(attempt);
+    gateways.set(step.id, attempt);
+    if (only && step.gateway !== attempts[0].gateway) throw new Error("not in this test");
+    return Object.assign(talk.call(this, step), { attempt });
   };
   Watch.prototype.receive = function (id, message, now) {
     const begun = performance.now();
@@ -51,7 +53,8 @@
     total.bytes += message.length;
     if (isNew) {
       first_ms ??= Math.round(performance.now());
-      serving = gateways.get(id);
+      serving = gateways.get(id).gateway;
+      done("first", gateways.get(id));
       total.frames += 1;
       frames.push([now, serving]);
     }
@@ -85,7 +88,7 @@
   setInterval(async () => {
     const seen = frames.splice(0);
     const barred = state?.barred ?? [];
-    report({ now: Date.now(), first_ms, steps, serving, seen, barred, total, paths: await paths(), ended: state?.hasEnded });
+    report({ now: Date.now(), first_ms, begun: performance.timeOrigin, attempts, serving, seen, barred, total, paths: await paths(), ended: state?.hasEnded });
   }, 1000);
   const relays = await (await fetch("./relays.json")).json();
   await watch(link, relays, (now) => (state = now));

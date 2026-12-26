@@ -48,7 +48,7 @@
         inherit web;
         # The same with the browsers to test it, which are large.
         browsers = web.overrideAttrs (shell: {
-          nativeBuildInputs = shell.nativeBuildInputs ++ [ pkgs.iproute2 pkgs.nftables pkgs.chromium pkgs.firefox ];
+          nativeBuildInputs = shell.nativeBuildInputs ++ [ pkgs.iproute2 pkgs.nftables pkgs.chromium pkgs.firefox pkgs.nss.tools ];
         });
         # Builds for 64-bit ARM Linux. A shell of its own, since the cross compiler is large.
         arm64 = pkgs.mkShell {

@@ -11,7 +11,7 @@ use galtcore::random::Random;
 use serde::Serialize;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use super::browser::{Browser, Kind, Report};
+use super::browser::{Attempt, Browser, Kind, Report};
 use super::{BITRATE, home};
 use crate::host::HostProbe;
 use crate::limits::{Cgroups, Usage};
@@ -48,8 +48,9 @@ struct BrowserReport {
     /// Its processes together get only as much of a core as a simulated phone.
     is_slow: bool,
     first_frame_ms: Option<u64>,
-    /// When the steps before it were done, for the first gateway that got so far.
-    steps_ms: BTreeMap<String, u64>,
+    /// When it began to load the page.
+    begun: f64,
+    attempts: Vec<Attempt>,
     /// While nothing went wrong.
     frames_per_s: f64,
     longest_gap_ms: Option<u64>,
@@ -272,7 +273,8 @@ pub async fn run(
             access: browser.access,
             is_slow: *is_slow,
             first_frame_ms: last.first_ms,
-            steps_ms: last.steps,
+            begun: last.begun,
+            attempts: last.attempts,
             frames_per_s: steady(|report| report.total.frames as f64),
             longest_gap_ms: (!is_late).then(|| longest_gap_ms(&seen, &steady_ms)),
             checking_percent: steady(|report| report.total.checking_ms) / 10.0,
@@ -395,6 +397,7 @@ pub async fn run(
         "host": host,
         "browsers": reports,
         "gateways": gateway_reports,
+        "troubles_ms": troubles.iter().map(|(span, _)| span.start).collect::<Vec<_>>(),
         "received_bytes": received,
         "relayed_bytes": relayed,
         "relayed_percent": relayed_percent,
