@@ -251,29 +251,30 @@ infinitely late in the delay quantiles. Upload comes from the publisher's networ
 ### Acceptance
 
 Measured on 2026-12-25 with three seeds of each scenario. `hostile-top` is `hostile` with two of the five attackers in
-the publisher's slots, one of them the one that withholds everything.
+the publisher's slots, one of them the one that withholds everything. `pairs` was measured at the start of each `nat`
+run. `control`, `small`, `tree` and `links` ran before video was added, and were not repeated.
 
 | Scenario | Requirement | Median | Worst | Met |
 |---|---|---|---|---|
 | `pairs`: home and home, home and public | Connect directly | all | all | yes |
 | `nat`: 20 viewers behind routers | All that can reach some node directly get the full stream | 20 of 20 | 20 of 20 | yes |
-| `nat` | 95% of all frames within 2 s | 0.82 s | 0.93 s | yes |
-| `nat`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 1.21 s | 1.54 s | yes |
+| `nat` | 95% of all frames within 2 s | 0.97 s | 1.03 s | yes |
+| `nat`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 1.54 s | 1.57 s | yes |
 | `nat` and `phone` | [No media through a relay](#what-the-relays-carried) | none | none | yes |
 | `phone`: 6 of the 20 are phones | All get the full stream | 20 of 20 | 20 of 20 | yes |
-| `phone` | 95% of all frames within 2 s | 1.05 s | 1.13 s | yes |
-| `phone`: a viewer that shares nothing | Receives at most 1.15 times the payload | 1.075 | 1.085 | yes |
-| `phone`: a viewer that shares nothing | Sends at most 5% of the payload | 3.6% | 3.9% | yes |
-| `phone`: one phone gets another network | Goes on by itself, with a gap of at most 3 s | 2.17 s | 2.28 s | yes |
-| `phone`: a viewer without children | At most 5% of one core | 3.0% | 3.8% | yes |
-| `phone`: a viewer without children | At most 64 MB of memory | 19.6 MB | 21.3 MB | yes |
+| `phone` | 95% of all frames within 2 s | 1.13 s | 1.14 s | yes |
+| `phone`: a viewer that shares nothing | Receives at most 1.15 times the payload | 1.105 | 1.119 | yes |
+| `phone`: a viewer that shares nothing | Sends at most 5% of the payload | 4.2% | 4.8% | yes |
+| `phone`: one phone gets another network | Goes on by itself, with a gap of at most 3 s | 2.08 s | 2.38 s | yes, but [not always](#phones) |
+| `phone`: a viewer without children | At most 5% of one core | 4.1% | 6.3% | **no, [1 of 3 runs failed](#phones)** |
+| `phone`: a viewer without children | At most 64 MB of memory | 21.2 MB | 21.2 MB | yes |
 | `base`: 50 viewers, all serve | All get the full stream | 50 of 50 | 50 of 50 | yes |
 | `base` | Publisher uploads at most 3 times the payload | 2.13 | 2.13 | yes |
-| `base` | 95% of all frames within 2 s | 1.34 s | 1.34 s | yes |
-| `vanish`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 0.80 s | 1.22 s | yes |
-| `vanish`: 5 such nodes at once | Reported only | 2.08 s | 2.26 s | - |
+| `base` | 95% of all frames within 2 s | 1.31 s | 1.36 s | yes |
+| `vanish`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 0.89 s | 0.99 s | yes |
+| `vanish`: 5 such nodes at once | Reported only | 1.67 s | 2.34 s | - |
 | `hostile`: 5 of 50 attack | Honest viewers get the full stream | 45 of 45 | 45 of 45 | yes |
-| `hostile-top` | Reported only: honest viewers with the full stream | 45 of 45 | 43 of 45 | **1 of 3 runs failed** |
+| `hostile-top` | Reported only: honest viewers with the full stream | 44 of 45 | 41 of 45 | **2 of 3 runs failed** |
 | `hostile` and `hostile-top` | Bad frames used by an honest node | 0 | 0 | yes |
 | `hostile` and `hostile-top` | Children that kept a peer after it attacked them | 0 | 0 | yes |
 | `leeches`: 10 of 50 have no upload and join first | All get the full stream | 50 of 50 | 50 of 50 | yes |
@@ -286,27 +287,27 @@ Every run. The same seed does not give the same tree, since that depends on timi
 
 | Scenario | Seed | Result | Viewers with full stream | Delay, median / p95 / worst, s | Upload over payload | Host load |
 |---|---|---|---|---|---|---|
-| `nat` | 1 | pass | 20 of 20 | 0.38 / 0.72 / 1.30 | 2.13 | 9.84 |
-| `nat` | 2 | pass | 20 of 20 | 0.41 / 0.82 / 1.22 | 2.13 | 16.03 |
-| `nat` | 3 | pass | 20 of 20 | 0.42 / 0.93 / 2.22 | 2.14 | 12.99 |
-| `phone` | 1 | pass | 20 of 20 | 0.40 / 1.05 / 1.79 | 2.15 | 4.25 |
-| `phone` | 2 | pass | 20 of 20 | 0.42 / 0.99 / 1.83 | 2.13 | 17.76 |
-| `phone` | 3 | pass | 20 of 20 | 0.51 / 1.13 / 1.82 | 2.14 | 16.28 |
-| `base` | 1 | pass | 50 of 50 | 0.65 / 1.34 / 2.54 | 2.13 | 7.51 |
-| `base` | 2 | pass | 50 of 50 | 0.70 / 1.29 / 2.01 | 2.13 | 17.43 |
-| `base` | 3 | pass | 50 of 50 | 0.65 / 1.34 / 2.69 | 2.13 | 15.81 |
-| `vanish` | 1 | pass | 44 of 44 | 0.67 / 1.38 / 2.65 | 2.13 | 16.13 |
-| `vanish` | 2 | pass | 39 of 44 | 1.01 / 3.61 / missing | 1.73 | 17.35 |
-| `vanish` | 3 | pass | 44 of 44 | 0.91 / 2.68 / 4.05 | 2.16 | 8.22 |
-| `leeches` | 1 | pass | 50 of 50 | 0.53 / 1.15 / 2.32 | 2.13 | 11.51 |
-| `leeches` | 2 | pass | 50 of 50 | 0.69 / 1.22 / 2.15 | 2.12 | 17.37 |
-| `leeches` | 3 | pass | 50 of 50 | 0.78 / 1.44 / 2.71 | 2.13 | 16.39 |
-| `hostile` | 1 | pass | 45 of 45 | 0.69 / 1.58 / 3.92 | 2.14 | 8.02 |
-| `hostile` | 2 | pass | 45 of 45 | 0.93 / 1.86 / 3.06 | 2.13 | 10.29 |
-| `hostile` | 3 | pass | 45 of 45 | 0.71 / 1.29 / 3.25 | 2.13 | 17.05 |
-| `hostile-top` | 1 | fail | 43 of 45 | 0.63 / 2.65 / missing | 2.16 | 9.83 |
-| `hostile-top` | 2 | pass | 45 of 45 | 0.98 / 2.78 / 4.35 | 2.17 | 15.43 |
-| `hostile-top` | 3 | pass | 45 of 45 | 0.87 / 2.51 / 4.08 | 2.17 | 13.25 |
+| `nat` | 1 | pass | 20 of 20 | 0.39 / 0.66 / 1.33 | 2.14 | 18.15 |
+| `nat` | 2 | pass | 20 of 20 | 0.41 / 0.97 / 1.67 | 2.14 | 8.84 |
+| `nat` | 3 | pass | 20 of 20 | 0.43 / 1.03 / 2.08 | 2.14 | 30.54 |
+| `phone` | 1 | pass | 20 of 20 | 0.41 / 1.13 / 1.78 | 2.16 | 16.52 |
+| `phone` | 2 | pass | 20 of 20 | 0.48 / 1.14 / 2.06 | 2.15 | 14.13 |
+| `phone` | 3 | fail | 20 of 20 | 0.47 / 0.88 / 1.52 | 2.16 | 9.78 |
+| `base` | 1 | pass | 50 of 50 | 0.70 / 1.36 / 2.70 | 2.13 | 17.19 |
+| `base` | 2 | pass | 50 of 50 | 0.63 / 1.31 / 2.30 | 2.13 | 12.14 |
+| `base` | 3 | pass | 50 of 50 | 0.64 / 1.19 / 2.38 | 2.13 | 6.92 |
+| `vanish` | 1 | pass | 44 of 44 | 0.75 / 1.56 / 2.93 | 2.13 | 17.21 |
+| `vanish` | 2 | pass | 44 of 44 | 0.82 / 1.98 / 3.93 | 2.14 | 11.65 |
+| `vanish` | 3 | pass | 38 of 44 | 0.86 / 3.37 / missing | 2.16 | 12.30 |
+| `leeches` | 1 | pass | 50 of 50 | 0.53 / 1.07 / 2.02 | 2.13 | 16.52 |
+| `leeches` | 2 | pass | 50 of 50 | 0.63 / 1.33 / 2.33 | 2.13 | 11.39 |
+| `leeches` | 3 | pass | 50 of 50 | 0.71 / 1.40 / 2.26 | 2.13 | 17.49 |
+| `hostile` | 1 | pass | 45 of 45 | 0.91 / 1.85 / 3.64 | 2.14 | 10.25 |
+| `hostile` | 2 | pass | 45 of 45 | 1.00 / 1.99 / 4.14 | 2.13 | 17.83 |
+| `hostile` | 3 | pass | 45 of 45 | 0.66 / 1.28 / 3.51 | 2.13 | 14.50 |
+| `hostile-top` | 1 | fail | 41 of 45 | 0.76 / 3.41 / missing | 2.16 | 17.38 |
+| `hostile-top` | 2 | pass | 45 of 45 | 0.96 / 2.83 / 4.66 | 2.17 | 17.48 |
+| `hostile-top` | 3 | fail | 44 of 45 | 0.88 / 2.65 / missing | 2.16 | 17.79 |
 | `control` | 1 | pass | 0 of 50 | missing / missing / missing | 3.00 | 17.19 |
 | `control` | 2 | no verdict | - | - | - | 17.36 |
 | `control` | 2 | pass | 0 of 50 | missing / missing / missing | 3.00 | 13.19 |
@@ -321,48 +322,44 @@ Every run. The same seed does not give the same tree, since that depends on timi
 | `links` | 1 | pass | - | - | - | - |
 | `links` | 2 | pass | - | - | - | - |
 | `links` | 3 | pass | - | - | - | - |
-| `pairs` | 1 | pass | - | - | - | - |
-| `pairs` | 2 | pass | - | - | - | - |
-| `pairs` | 3 | pass | - | - | - | - |
 
 `control` with seeds 2 and 3 ran twice. The first time the simulator stopped without a verdict, because viewers had
 ended by themselves. With 50 viewers on one publisher some get no connection for 30 seconds, and then say that no direct
 path was possible and exit. Seen with seed 3, and the likely cause with seed 2, whose log was lost. The simulator was
-changed to judge such runs. In any other scenario a run now fails if a program ends by itself. `galt` stayed the same,
-byte for byte, so the other runs were not repeated.
+changed to judge such runs. In any other scenario a run now fails if a program ends by itself.
 
 Longest frame gap of the nodes below the silent ones, median / worst in seconds:
 
 | Seed | `nat`, one node silent | `vanish`, one node silent | `vanish`, five more nodes silent |
 |---|---|---|---|
-| 1 | 0.71 / 0.90 | 0.76 / 1.22 | 1.02 / 1.95 |
-| 2 | 1.05 / 1.21 | 0.71 / 0.78 | 1.15 / 2.08 |
-| 3 | 1.07 / 1.54 | 0.73 / 0.80 | 0.79 / 2.26 |
+| 1 | 0.77 / 0.78 | 0.79 / 0.89 | 0.79 / 1.04 |
+| 2 | 1.02 / 1.57 | 0.65 / 0.99 | 0.77 / 1.67 |
+| 3 | 1.42 / 1.54 | 0.70 / 0.77 | 1.59 / 2.34 |
 
 A gap counts the time without a new frame and the longest run of frames that never came. In `vanish`, the full stream
-and the delay are not required, because the nodes that fall silent take frames with them. With seeds 2 and 3 both
-children of the publisher were among the five, so that all other viewers were below them. The first silent node always
-gets the stream from another viewer. A build that does not notice silence fails with 2.59 seconds.
+and the delay are not required, because the nodes that fall silent take frames with them. With seed 3 both children of
+the publisher were among the five, so that all other viewers were below them. The first silent node always gets the
+stream from another viewer. A build that does not notice silence fails with 2.59 seconds.
 
 In `hostile`, five of the nodes that have children turn on them 5 seconds into the window: one each alters, reorders,
-replays, forges or withholds frames. In the three runs they attacked 30 children. Of those, 22 barred the attacker and
-8 left it.
+replays, forges or withholds frames. In the three runs they attacked 35 children. Of those, 28 barred the attacker and 7
+left it.
 
 In `control` the publisher's link was full at 12 Mbit/s for the whole window. So the simulated limit is real and is what
 stops the stream.
 
 ### Router pairs
 
-Seconds from dialing to a direct path, median / worst of 6 measurements on links with 10 to 50 ms of delay each way and
-no loss. The node that dials knows its relay already. "No" means that every packet had to go through the relay, so that
-galtland does not use the connection.
+Seconds from dialing to a direct path, median / worst of the 3 `nat` runs on links with 10 to 50 ms of delay each way
+and no loss. The node that dials knows its relay already. "No" means that every packet had to go through the relay, so
+that galtland does not use the connection.
 
 | From, to | Public | Home | Carrier-grade NAT | Symmetric NAT | No UDP |
 |---|---|---|---|---|---|
-| Public | 0.06 / 0.13 | 0.51 / 0.60 | 0.58 / 0.62 | 0.45 / 0.55 | no |
-| Home | 0.08 / 0.15 | 0.48 / 0.62 | 0.57 / 0.77 | no | no |
-| Carrier-grade NAT | 0.07 / 0.10 | 0.76 / 0.80 | 0.55 / 0.62 | no | no |
-| Symmetric NAT | 0.14 / 0.20 | no | no | no | no |
+| Public | 0.06 / 0.12 | 0.50 / 0.59 | 0.58 / 0.62 | 0.44 / 0.54 | no |
+| Home | 0.08 / 0.15 | 0.48 / 0.62 | 0.56 / 0.75 | no | no |
+| Carrier-grade NAT | 0.07 / 0.10 | 0.75 / 0.76 | 0.55 / 0.60 | no | no |
+| Symmetric NAT | 0.14 / 0.19 | no | no | no | no |
 | No UDP | no | no | no | no | no |
 
 - A node that has only just started takes up to 1.1 s. If the other node is on another relay, it takes up to 1.4 s.
@@ -374,21 +371,25 @@ galtland does not use the connection.
 
 | Run | Busiest second, kB | In all, MB | Relayed connections |
 |---|---|---|---|
-| `nat` 1 | 121 | 3.76 | 165 |
-| `nat` 2 | 125 | 3.57 | 163 |
-| `nat` 3 | 273 | 5.66 | 203 |
-| `phone` 1 | 218 | 4.87 | 165 |
-| `phone` 2 | 207 | 4.35 | 174 |
-| `phone` 3 | 309 | 4.98 | 181 |
+| `nat` 1 | 340 | 4.36 | 174 |
+| `nat` 2 | 247 | 5.37 | 224 |
+| `nat` 3 | 400 | 7.87 | 265 |
+| `phone` 1 | 231 | 5.54 | 178 |
+| `phone` 2 | 168 | 5.60 | 167 |
+| `phone` 3 | 334 | 8.76 | 225 |
 
-From the relays' own counters. One copy of the stream is 500 kB per second and 30 MB per minute. Each relayed
-connection costs 15 to 23 kB for the handshake and for finding a path, and up to 76 kB if it never becomes direct and
-stays open for a minute. That is the same amount in both directions.
+From the relays' own counters. One copy of the stream is 500 kB per second and 30 MB per minute. Each relayed connection
+cost 24 to 39 kB on average, for the handshake and for finding a path, and up to 76 kB if it never becomes direct and
+stays open for a minute. That is the same amount in both directions. Before video was added it was 22 to 30 kB, and 309
+kB in the busiest second. Since then a refused viewer keeps its connection longer to find a path.
 
 The requirement is that no media goes through a relay. The simulator takes it as broken if the relays carry as much as
 one copy of the stream in any second from the start of the window, or in all 1% of the media that viewers received. Two
 earlier limits, set before those costs were known, were too low: 2.5 MB in all, and 30 kB for each connection. A build
-that does send media over relays fails the check, with 592 kB in the busiest second and 10.7 MB in all.
+that does send media over relays fails the check, with 592 kB in the busiest second and 10.7 MB in all. So the check has
+little room on either side: 400 kB in the busiest second of `nat` 3 were connections only, and `phone` 3 came to 0.91%
+of the media. A development run in which six phones changed networks failed the check with 1.01%, at 300 kB in its
+busiest second. What rules out media on a relayed path is that both sides refuse it, which has tests of its own.
 
 ### Phones
 
@@ -396,25 +397,35 @@ What a viewer used in the window of `phone`, the worst of its group:
 
 | Seed | Viewers | Children | Processor, % of a core | Wakeups per second | Memory, MB | Received / payload | Sent / payload |
 |---|---|---|---|---|---|---|---|
-| 1 | 6 phones | 0 | 1.7 | 453 | 19.7 | 1.075 | 0.036 |
-| 1 | 5 others | 0 | 2.4 | 632 | 21.3 | 1.151 | 0.134 |
-| 1 | 9 others | 2 | 3.1 | 886 | 20.6 | 1.170 | 2.226 |
-| 2 | 6 phones | 0 | 2.8 | 452 | 19.5 | 1.074 | 0.036 |
-| 2 | 3 others | 0 | 3.0 | 484 | 19.1 | 1.074 | 0.046 |
-| 2 | 4 others | 1 | 4.5 | 707 | 20.7 | 1.115 | 1.136 |
-| 2 | 7 others | 2 | 5.4 | 842 | 20.7 | 1.133 | 2.185 |
-| 3 | 6 phones | 0 | 3.8 | 428 | 19.6 | 1.085 | 0.039 |
-| 3 | 3 others | 0 | 3.7 | 420 | 19.3 | 1.073 | 0.032 |
-| 3 | 4 others | 1 | 5.8 | 673 | 20.9 | 1.122 | 1.149 |
-| 3 | 7 others | 2 | 6.7 | 746 | 20.7 | 1.133 | 2.184 |
+| 1 | 6 phones | 0 | 2.8 | 459 | 20.3 | 1.119 | 0.042 |
+| 1 | 4 others | 0 | 3.6 | 572 | 21.2 | 1.128 | 0.112 |
+| 1 | 1 other | 1 | 4.4 | 677 | 20.8 | 1.133 | 1.151 |
+| 1 | 9 others | 2 | 5.1 | 835 | 21.2 | 1.162 | 2.211 |
+| 2 | 6 phones | 0 | 3.3 | 446 | 20.1 | 1.105 | 0.040 |
+| 2 | 4 others | 0 | 4.1 | 576 | 20.6 | 1.102 | 0.076 |
+| 2 | 1 other | 1 | 5.0 | 647 | 21.2 | 1.152 | 0.594 |
+| 2 | 9 others | 2 | 6.1 | 838 | 21.2 | 1.157 | 2.219 |
+| 3 | 6 phones | 0 | 4.5 | 439 | 20.1 | 1.078 | 0.048 |
+| 3 | 4 others | 0 | 6.3 | 584 | 21.2 | 1.143 | 0.135 |
+| 3 | 2 others | 1 | 7.3 | 705 | 20.6 | 1.140 | 1.170 |
+| 3 | 8 others | 2 | 8.2 | 795 | 21.1 | 1.164 | 2.220 |
 
 - "Others" without children offer to share as well, but had no child in the whole window. The limits of 1.15 and 5% are
-  for viewers that share nothing. Two of the others with seed 1 sent 12 and 13% although they had no child. Probably
-  that went to nodes that they stood by for, up to 32 of them. This was not examined.
-- The processor time depends on how busy the machine is. Seed 3 ran on a busier one than seed 1. The limits
-  held no phone back: none was ever throttled, and the kernel counted 9.4 MB at most for one.
+  for viewers that share nothing. In every run some of the others sent 8 to 14% without a child. It goes to the up to 32
+  nodes that they stand by for, and to a search for standbys that never pauses in a full tree. Only nodes that share
+  nothing pause it. For all nodes, the same pause cost frames in the tests with attackers.
+- **The processor limit failed with seed 3**, with 6.3% for one viewer that shares but had no child. It asked 81 nodes
+  for a standby in that minute. The phones, with nothing to do but receive, took 4.5% there and 2.8% with seed 1. The
+  machine is shared and slows down when it is hot, so the same work takes a different share. To see whether the program
+  got slower, seed 3 ran three more times with it and with the program from before video, in turn. The worst viewer
+  without children took 2.1, 2.1 and 1.7%, and 2.9, 1.7 and 1.7% with the older one. All six runs passed. They do not
+  replace the failed one.
+- The limits held no phone back: none was ever throttled, and the kernel counted 9.8 MB at most for one.
 - Data includes the headers of all packets, standbys and requests. Per hour of a 4 Mbit/s stream a phone thus receives
-  about 1.95 GB and sends 70 MB. 1.8 GB of it is the stream.
+  about 2 GB and sends 75 MB. 1.8 GB of it is the stream.
+- **Each change of parent costs a phone about 3% of a minute's data**, since the old and the new one send at the same
+  time. Two in a minute can go over the limit of 1.15. On five other seeds with six network changes each, phones
+  received 1.130 at most and sent 4.8%.
 - Memory is the peak of what the process had in RAM.
 - The program runs on one thread, and asks for an acknowledgement of every tenth packet instead of every second. Side by
   side on one machine, without a network between, that took a viewer from 1.67% to 1.27% of a core and from 336 to 91
@@ -422,21 +433,25 @@ What a viewer used in the window of `phone`, the worst of its group:
   that costs a battery was not measured.
 
 **Another network**, in `phone`. 66 seconds after the start of the window one phone gets a new address behind a new
-router, and its old paths are dead. It went on after 2.04, 2.17 and 2.28 seconds. iroh notices after about 0.3 seconds,
+router, and its old paths are dead. It went on after 1.80, 2.08 and 2.38 seconds. iroh notices after about 0.3 seconds,
 and reaching the relay again takes 0.8, or 1.4 if a packet is lost.
 
 A single lost packet decides whether it takes 2 seconds or 3. A private version of the simulator let all six phones
-change networks, one after the other, with seeds 301 to 303. QUIC repeats a packet after three times the round trip that
-it expects on a path not measured yet:
+change networks, one after the other. QUIC repeats a packet after three times the round trip that it expects on a path
+not measured yet:
 
 | Expected round trip | Changes | Median gap, s | Worst, s | Over 2.5 s | Over 3 s |
 |---|---|---|---|---|---|
 | 333 ms, the default | 18 | 2.08 | 3.26 | 4 | 2 |
 | 150 ms | 18 | 2.20 | 3.00 | 4 | 0 |
 | 111 ms, in use | 18 | 2.17 | 3.05 | 2 | 1 |
+| 111 ms, five later builds | 120 | 2.17 | 3.73 | 17 | 8 |
 
-So **about one change in twenty takes longer than 3 seconds**. In those that were looked at, the first packet of the TCP
-connection to the relay was lost, which the operating system repeats after a second. `galt` has no say in that.
+So **the requirement of 3 seconds is missed in about one change in fifteen**: 9 of 138 with the value in use. The first
+three rows are too few to tell the values apart. In those that were looked at, the first packet of the TCP connection to
+the relay was lost, which the operating system repeats after a second. `galt` has no say in that. The one of 3.73
+seconds had another cause: the phone had a single standby, so the loss of its parent did not look like a new network,
+and it asked two other nodes first.
 
 This does not show whether two rules above work. Without the rule for another network the phone was still back after
 2.10 seconds, since a standby happened to have a slot, and without the rule for silent parents after 1.84 seconds, since
@@ -451,22 +466,71 @@ run on such a machine.
 On 2026-12-25 a viewer in one home network watched a publisher in another, over the internet and with the public relays,
 for 10 minutes of the test signal. All 18,160 frames arrived, over a direct path, with a longest gap of 0.08 seconds.
 
+### Real video
+
+OBS 33 with generated video and sound at 720p, 30 pictures and about 47 audio frames a second and 3.9 Mbit/s, to `galt
+publish --rtmp`, to `galt play` in a window on a virtual display. The final run between two networks is still to come.
+
+**On one machine**: the picture and the sound arrive. When OBS is killed and started again, the same link and the same
+window go on. OBS with its default key frame setting is refused within about 3.5 seconds of connecting, with the setting
+to change. In what the player gets, the sound is 20 to 37 ms ahead of the picture, as OBS sends it.
+
+**A rehearsal of the final run**, 30 minutes with all nodes on one machine and the public relays. The publisher has room
+for one viewer, so the one with the window hangs below another one. That one is killed half way and comes back:
+
+| | Required | Measured |
+|---|---|---|
+| Frames within 5 s | 99.9% | 140,037 of 140,037 |
+| From the RTMP input to the player, 95% | 3 s | 0.31 s, 0.24 in the median |
+| Longest gap, which was when the serving viewer was killed | 2 s | 0.88 s |
+| Sound against picture in the stream, by their times | 100 ms | 20 ms at most |
+
+`galt publish` took 2.3% of a core and 24 MB, `galt play` 2.9% and 23 MB without `mpv`. With all nodes on one machine
+this shows that the program holds out, not how it does on a real network.
+
+An earlier rehearsal, one minute long, failed with a gap of 3.25 seconds: a publisher with one slot kept it for the
+killed viewer until the connection timed out. Now a child that has fallen silent loses its slot as soon as one other
+node says so.
+
 ### Time to the first frame
 
 | Scenario | Median, s | Worst of three runs, s |
 |---|---|---|
-| `nat` | 2.2 | 7.3 |
-| `phone` | 2.5 | 10.8 |
-| `base` | 1.6 | 3.0 |
-| `leeches` | 1.9 | 5.8 |
+| `nat` | 2.0 | 3.9 |
+| `phone` | 2.2 | 5.3 |
+| `base` | 1.3 | 3.7 |
+| `leeches` | 2.0 | 6.1 |
 
-The slowest viewers of `nat` and `phone`, 7.3 and 10.8 seconds, both with seed 2, were behind symmetric NAT. Such a
-viewer depends on the two public ones, and joined before they had the stream. The one that took 10.8 seconds also needed
-three attempts for a direct path. With the other seeds nobody took more than 5.6 seconds.
+**What made some viewers wait for 7 to 15 seconds.** Nearly all of those were behind symmetric NAT. Such a viewer has a
+direct path only to the two public ones. Its first request through a relay was often refused, and the connection was
+closed before a direct path was found. iroh then holds back further attempts to the same node for 5 seconds. Now the
+viewer keeps a refused connection for up to 1.5 seconds, for the path only. Also, a public node says at once how it can
+be reached, as soon as it knows, instead of with its next request.
+
+The same seeds before and after, 8 runs of `nat` and 7 of `phone`, from development and acceptance:
+
+| Scenario | Viewers | Median, s | 95%, s | Worst, s | Over 7 s |
+|---|---|---|---|---|---|
+| `nat` before | 160 | 2.2 | 4.3 | 14.9 | 7 |
+| `nat` after | 160 | 2.2 | 4.0 | 9.8 | 1 |
+| `phone` before | 140 | 2.8 | 5.7 | 14.7 | 5 |
+| `phone` after | 140 | 2.7 | 5.2 | 8.9 | 1 |
+
+What is left is waiting until the first public viewer has joined, and asking one node after another further down the
+tree, at 0.4 to 1.2 seconds each.
+
+An open node could also state its own address in its request, so that others need not find it. That was not the main
+cause, so it was not done.
+
+**Without IPv6**, a viewer used to wait for the whole report on its network, which can take exactly 3 seconds, and then
+warned that no relay answers. Now it asks after 0.7 seconds at the latest, with what it knows by then, and tells its
+parent what it learns later. The warning comes after 5 seconds, and only if no relay answered. On one computer with IPv4
+only and the public relays, three starts took 3.02, 3.03 and 3.40 seconds to the first frame before, and 0.93, 0.76 and
+0.72 after.
 
 ### Attackers next to the publisher
 
-**This is an open defect: `hostile-top` failed in 1 of its 3 runs, and in 4 of 10 before nodes used relays.** It is
+**This is an open defect: `hostile-top` failed in 2 of its 3 runs, and in 4 of 10 before nodes used relays.** It is
 accepted for now. Its history in short:
 
 | Version | Runs in which all 45 honest viewers got the full stream |
@@ -476,6 +540,8 @@ accepted for now. Its history in short:
 | With groups sent in parts, during development | 1 of 5: 45, 36, 38, 44 and 44 viewers |
 | With groups sent in parts, acceptance | 6 of 10 |
 | With relays and direct paths, acceptance | 2 of 3: 43, 45 and 45 viewers |
+| With video, first round | 2 of 3: 44, 45 and 45 viewers |
+| With video, acceptance | 1 of 3: 41, 45 and 44 viewers |
 
 The rest of this section is from before nodes used relays. The passes alone do not show that parts help. What they
 change shows in the single viewers. A group used to be reset as a whole when its first frame was 5 seconds old. The
@@ -529,6 +595,10 @@ favourable than the simulator.
 | Review | `hostile` and `vanish` with seed 6 | `hostile`: none of 45 viewers got the full stream |
 | Accusations decide about slots | 15 of the older scenarios, 10 of `hostile-top` | `hostile-top` four times, with 36, 41, 43 and 39 of 45 viewers |
 | Groups are sent in parts | 15 of the older scenarios, 10 of `hostile-top` | `hostile-top` four times, with 37, 44, 36 and 42 of 45 viewers |
+| Relays and direct paths | three seeds of each scenario | `hostile-top` once, with 43 of 45 viewers |
+| Video, first round | three seeds of `nat`, `phone`, `base`, `vanish`, `leeches`, `hostile` and `hostile-top`, and `phone` 3 twice more | `phone` 3, with 6.4% of a core for one viewer without children. The two repeats passed. `hostile-top` once, with 44 of 45 viewers. `hostile` 1 and `hostile-top` 1 first stopped without a verdict, because a program was missing, and then ran again |
+
+The round reported above came after the last change to the program. It is the second one with video.
 
 Development of `nat` and `phone`, with seeds 101 to 103, which the acceptance runs did not use:
 
@@ -541,6 +611,14 @@ Development of `nat` and `phone`, with seeds 101 to 103, which the acceptance ru
 | `phone` 101 | Pass, gap after the network change 2.57 s |
 | `phone` 102, first | Pass, but with a gap of 2.98 s. Since then the node waits longer for its old parent |
 | `phone` 102, 103 | Pass, gaps of 2.07 and 2.17 s |
+
+Development of video, with seeds 201 to 206. None of these is an acceptance run:
+
+| Program | Runs | Failed |
+|---|---|---|
+| Before video | `nat` and `phone` 201 to 206 | `nat` 202: a gap of 2.22 s below the silent node. `phone` 202: a phone received 1.157. `phone` 205: 3.40 s for another network |
+| Asks at once | `nat` and `phone` 201, twice each | none |
+| Keeps refused connections | `nat` 201 to 205, `phone` 201 to 204 | `phone` 203: 3.01 s for another network |
 
 Between the first two rounds, logs moved from disk to memory, because a busy disk had stopped nodes for up to 1.74
 seconds. Since then a run in which the publisher freezes for over half a second is invalid. The failed `vanish` run
@@ -589,6 +667,13 @@ Measured with `small` and one seed, before nodes served each other:
 | BBRv3 | 2 of 2 | 1.74 s |
 | CUBIC that ignores loss up to 2% | 2 of 2 | 0.18 s (0.15 s in an earlier run) |
 
+### Gaps that are rare
+
+A test of the decision logic lets a node with two children vanish from a tree in which two of twenty viewers can only be
+served by two others. No viewer may have a gap over 2 seconds, and with the 200 trees of the test none has. With 2000
+trees **32 have one, the longest of 3.55 seconds**. The logic from before video has the same 32. In 27 runs of `nat`
+over all versions it was seen once, with 2.22 seconds.
+
 ## What was not tested
 
 - Many real networks and routers. Only the pair of [real home networks](#real-home-networks) was. Everything else ran on
@@ -597,4 +682,7 @@ Measured with `small` and one seed, before nodes served each other:
 - Routers that open a port on request (UPnP and the like). Nodes do not ask for it.
 - How fairly the congestion controller shares a link with other traffic.
 - More than 50 viewers, viewers that keep coming and going, and links whose capacity changes.
+- That a parent ends a session whose path stops being direct. No small test covers it, since that takes a network where
+  paths change. A build in which neither side notices fails `phone`, with a gap of 3.45 seconds.
+- Phones behind symmetric NAT. They search for standbys without a pause, so they may send more than 5%.
 - More than 5 attackers. Attackers that accuse honest nodes together were tested only in the decision logic.
