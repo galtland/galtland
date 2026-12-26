@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 const MTU: usize = 1200;
 /// What encryption adds to a packet.
 const DTLS_OVERHEAD: usize = 37;
+/// How many packets [`Rtc::receive`] may get before [`Rtc::poll`].
+pub const BATCH: usize = 32;
 /// What both sides agree on beforehand for the only channel.
 const CHANNEL: StreamId = StreamId(0);
 const BINARY: PpId = PpId(53);
@@ -41,6 +43,7 @@ impl Identity {
         let first_repeat = Duration::from_millis(400);
         let config = dimpl::Config::builder().mtu(MTU);
         let config = config.flight_start_rto(first_repeat).flight_retries(5);
+        let config = config.max_queue_rx(2 * BATCH);
         Ok(Self {
             fingerprint: Sha256::digest(certificate.der()).into(),
             certificate: DtlsCertificate {

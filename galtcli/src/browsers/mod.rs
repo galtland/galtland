@@ -34,7 +34,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
 use self::introduction::{Asked, Event, MAX_INTRODUCTIONS};
-use self::rtc::{End, Identity, Rtc};
+use self::rtc::{BATCH, End, Identity, Rtc};
 use crate::cache::LiveCache;
 use crate::net::{is_own, now_us};
 use crate::relays::Relays;
@@ -77,9 +77,6 @@ pub async fn run(
     cache: Arc<LiveCache>,
     mut connections: mpsc::Receiver<Connection>,
 ) -> anyhow::Result<()> {
-    /// How many packets to read before anything else gets a turn.
-    const BATCH: usize = 32;
-
     let socket =
         Arc::new(UdpSocket::bind((config.bind.unwrap_or(Ipv4Addr::UNSPECIFIED), 0)).await?);
     let (for_quic, quic) = mpsc::channel(16);

@@ -39,12 +39,11 @@ pub async fn run(
 
     let shared = Shared { socket, packets };
     let runtime = Arc::new(noq::TokioRuntime);
-    let endpoint = noq::Endpoint::new_with_abstract_socket(
-        noq::EndpointConfig::default(),
-        None,
-        Box::new(shared),
-        runtime,
-    )?;
+    let mut config = noq::EndpointConfig::default();
+    // Otherwise the relay clears the bit by which the gateway tells QUIC from the rest, in every second packet.
+    config.grease_quic_bit(false);
+    let endpoint =
+        noq::Endpoint::new_with_abstract_socket(config, None, Box::new(shared), runtime)?;
     let client = QuicClient::new(endpoint, relays.tls_client()?);
     while !found.is_closed() {
         for host in relays.hosts() {

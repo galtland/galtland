@@ -236,6 +236,25 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
 }
 
 #[tokio::test]
+async fn a_browser_may_send_many_packets_at_once() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        let mut browser = gateway.browser().await?;
+        browser.say(Up::Start(None))?;
+        // The gateway runs on this thread, so it finds them all together.
+        for _ in 0..100 {
+            browser.say(Up::Confirm(0))?;
+            browser.work().await?;
+        }
+        gateway.cache.push(frame(0, 0, Flags::END_OF_GROUP, 1000));
+        let bytes = browser.count(Duration::from_secs(1)).await?;
+        assert!(bytes > 1000, "{bytes}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_browser_hears_only_of_gateways_that_have_a_slot() -> anyhow::Result<()> {
     local(async {
         let gateway = gateway(1).await?;
