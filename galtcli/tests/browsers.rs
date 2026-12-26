@@ -176,6 +176,24 @@ async fn a_browser_gets_the_stream_to_its_end() -> anyhow::Result<()> {
     .await
 }
 
+/// With a VPN, for one, there are two ways, and each side chooses its own.
+#[tokio::test]
+async fn a_browser_may_send_by_another_way_than_the_gateway() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        let detour = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let connects = Browser::connect_by(&gateway.relays, gateway.name, track(), Some(detour));
+        let mut browser = timeout(Duration::from_secs(5), connects)
+            .await
+            .context("no connection")??;
+        browser.say(Up::Start(None))?;
+        gateway.cache.push(frame(0, 0, Flags::NONE, 1000));
+        timeout(Duration::from_secs(5), browser.message()).await??;
+        Ok(())
+    })
+    .await
+}
+
 /// All that a stranger gets who never comes to the direct path.
 #[tokio::test]
 async fn no_media_goes_through_the_relay() -> anyhow::Result<()> {

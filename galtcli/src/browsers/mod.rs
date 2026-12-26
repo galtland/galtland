@@ -257,7 +257,8 @@ impl Sources {
 struct Browser {
     peer: PeerId,
     rtc: Rtc,
-    source: Option<SocketAddr>,
+    /// Which addresses belong to it.
+    sources: Vec<SocketAddr>,
     /// When it has to have come this far, and when it is due for something else.
     deadline: Instant,
     due: Instant,
@@ -469,7 +470,11 @@ impl Browsers {
                 anyhow::ensure!(!is_new || !is_full, "there is no slot any more");
                 browser.hear(message, &self.cache, now)?;
                 if is_new {
-                    info!("serving browser {:?} at {:?}", browser.peer, browser.source);
+                    info!(
+                        "serving browser {:?} at {:?}",
+                        browser.peer,
+                        browser.rtc.remote()
+                    );
                 }
             }
             for (to, packet) in &progress.packets {
@@ -481,12 +486,14 @@ impl Browsers {
                 break;
             }
         }
-        if let Some(source) = browser.rtc.remote()
-            && browser.source != Some(source)
-            && self.sources.claim(source, id, browser.rtc.has_path())
-            && let Some(old) = browser.source.replace(source)
-        {
-            self.sources.forget(old, id);
+        let (rtc, sources) = (&browser.rtc, &mut self.sources);
+        for old in (browser.sources).extract_if(.., |old| !rtc.sources().contains(old)) {
+            sources.forget(old, id);
+        }
+        for source in rtc.sources() {
+            if !browser.sources.contains(source) && sources.claim(*source, id, rtc.is_at(*source)) {
+                browser.sources.push(*source);
+            }
         }
         // A timer that is overdue waits for a moment, so that none can keep this busy.
         let soon = now + Duration::from_millis(1);
@@ -501,7 +508,7 @@ impl Browsers {
         if let Some(browser) = self.browsers.remove(&id) {
             info!("browser {:?} is gone: {why:#}", browser.peer);
             self.users.remove(&browser.rtc.description().user);
-            if let Some(source) = browser.source {
+            for source in browser.sources {
                 self.sources.forget(source, id);
             }
         }
@@ -702,7 +709,7 @@ impl Browsers {
         let browser = Browser {
             peer,
             rtc,
-            source: None,
+            sources: Vec::new(),
             deadline: now + OPENING,
             due: now,
             serving: None,

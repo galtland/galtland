@@ -71,11 +71,23 @@ impl Talk {
 pub struct Browser {
     pub rtc: Rtc,
     socket: UdpSocket,
+    /// Another way to the gateway, as a VPN next to the network is. A browser tries both, and may send all else by the
+    /// one while the gateway prefers the other.
+    detour: Option<UdpSocket>,
     messages: std::vec::IntoIter<Bytes>,
 }
 
 impl Browser {
     pub async fn connect(relays: &Relays, gateway: Gateway, track: Track) -> anyhow::Result<Self> {
+        Self::connect_by(relays, gateway, track, None).await
+    }
+
+    pub async fn connect_by(
+        relays: &Relays,
+        gateway: Gateway,
+        track: Track,
+        detour: Option<UdpSocket>,
+    ) -> anyhow::Result<Self> {
         let mut talk = Talk::begin(relays, gateway).await?;
         anyhow::ensure!(talk.has_slot(track).await?, "no slot");
         let (identity, random) = (Identity::generate()?, SecretKey::generate().to_bytes());
@@ -94,6 +106,7 @@ impl Browser {
         let mut browser = Self {
             rtc,
             socket,
+            detour,
             messages: Vec::new().into_iter(),
         };
         while !browser.rtc.is_open() {
@@ -111,6 +124,10 @@ impl Browser {
     pub async fn work(&mut self) -> anyhow::Result<()> {
         let progress = self.rtc.poll(Instant::now().into_std())?;
         for (to, packet) in &progress.packets {
+            let is_check = packet.first().is_some_and(|first| *first < 4);
+            if let Some(detour) = self.detour.as_ref().filter(|_| is_check) {
+                detour.send_to(packet, to).await?;
+            }
             self.socket.send_to(packet, to).await?;
         }
         if !progress.messages.is_empty() {
@@ -120,12 +137,29 @@ impl Browser {
         if !progress.packets.is_empty() {
             return Ok(());
         }
-        let mut buffer = [0; 2048];
+        let (mut buffer, mut other) = ([0; 2048], [0; 2048]);
         let due = Instant::from(self.rtc.due()).max(Instant::now() + Duration::from_millis(1));
-        if let Ok(received) = timeout_at(due, self.socket.recv_from(&mut buffer)).await {
-            let (len, source) = received?;
-            let now = Instant::now().into_std();
-            self.rtc.receive(&buffer[..len], source, now)?;
+        let by_detour = async {
+            match &self.detour {
+                Some(detour) => detour.recv_from(&mut other).await,
+                None => std::future::pending().await,
+            }
+        };
+        let received = async {
+            tokio::select! {
+                received = self.socket.recv_from(&mut buffer) => received.map(|from| (from, false)),
+                received = by_detour => received.map(|from| (from, true)),
+            }
+        };
+        if let Ok(received) = timeout_at(due, received).await {
+            let ((len, source), is_other) = received?;
+            let packet = if is_other {
+                &other[..len]
+            } else {
+                &buffer[..len]
+            };
+            self.rtc
+                .receive(packet, source, Instant::now().into_std())?;
         }
         Ok(())
     }

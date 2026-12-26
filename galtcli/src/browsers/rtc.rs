@@ -2,6 +2,7 @@
 
 //! One data channel to a browser: ICE, DTLS and SCTP put together. No I/O: callers pass packets and the time.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +25,8 @@ const MTU: usize = 1200;
 const DTLS_OVERHEAD: usize = 37;
 /// How many packets [`Rtc::receive`] may get before [`Rtc::poll`].
 pub const BATCH: usize = 32;
+/// How many ways to a browser are remembered.
+const MAX_PATHS: usize = 16;
 /// What both sides agree on beforehand for the only channel.
 const CHANNEL: StreamId = StreamId(0);
 const BINARY: PpId = PpId(53);
@@ -84,8 +87,9 @@ pub struct Rtc {
     local: SocketAddr,
     /// Where the browser is, as far as its checks tell.
     remote: Option<SocketAddr>,
-    /// Whether the browser chose that path, which was then tried both ways.
-    has_path: bool,
+    /// Wherever a check came from that knew the password. With a VPN, for one, there are several, and the browser may
+    /// send by another than this end does.
+    sources: VecDeque<SocketAddr>,
     created: Instant,
     is_secure: bool,
     is_open: bool,
@@ -117,7 +121,7 @@ impl Rtc {
             pass: description.password.clone(),
         });
         ice.set_controlling(end == End::Browser);
-        ice.set_max_candidate_pairs(16);
+        ice.set_max_candidate_pairs(MAX_PATHS);
         ice.add_local_candidate(Candidate::host(local, "udp")?);
         ice.set_remote_credentials(IceCreds {
             ufrag: remote.user,
@@ -151,7 +155,7 @@ impl Rtc {
             expected: remote.fingerprint,
             local,
             remote: None,
-            has_path: false,
+            sources: VecDeque::new(),
             created: now,
             is_secure: false,
             is_open: false,
@@ -183,9 +187,14 @@ impl Rtc {
         self.remote
     }
 
-    /// Whether it is really there.
-    pub fn has_path(&self) -> bool {
-        self.has_path
+    /// Wherever the browser may send from.
+    pub fn sources(&self) -> &VecDeque<SocketAddr> {
+        &self.sources
+    }
+
+    /// Whether it is really there, since it heard what was sent to it.
+    pub fn is_at(&self, source: SocketAddr) -> bool {
+        self.ice.has_viable_remote_candidate(source)
     }
 
     /// Bytes that wait to be sent for the first time.
@@ -220,8 +229,10 @@ impl Rtc {
                     },
                 );
             }
-            // Only from the address that ICE found, since anybody can send these.
-            Some(20..=63) if self.remote == Some(source) => self.dtls.handle_packet(packet)?,
+            // Only from where ICE found the browser, since anybody can send these.
+            Some(20..=63) if self.remote.is_some() && self.sources.contains(&source) => {
+                self.dtls.handle_packet(packet)?
+            }
             _ => {}
         }
         Ok(())
@@ -237,13 +248,16 @@ impl Rtc {
         }
         while let Some(event) = self.ice.poll_event() {
             match event {
-                IceAgentEvent::NominatedSend { destination, .. } => {
-                    self.remote = Some(destination);
-                    self.has_path = true;
-                }
-                // A check that knew the password came from there. Chromium takes its time to choose a path.
-                IceAgentEvent::DiscoveredRecv { source, .. } if self.end == End::Gateway => {
-                    self.remote.get_or_insert(source);
+                IceAgentEvent::NominatedSend { destination, .. } => self.remote = Some(destination),
+                IceAgentEvent::DiscoveredRecv { source, .. } => {
+                    if self.sources.len() == MAX_PATHS {
+                        self.sources.pop_front();
+                    }
+                    self.sources.push_back(source);
+                    // Chromium takes its time to choose a path.
+                    if self.end == End::Gateway {
+                        self.remote.get_or_insert(source);
+                    }
                 }
                 _ => {}
             }
