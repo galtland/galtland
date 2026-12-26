@@ -5,9 +5,9 @@ trusting each other. It is a research prototype. Do not rely on it for anything.
 
 You stream from OBS, share a link, and others watch it in a window. Viewers on ordinary connections and behind home
 routers pass the stream on among themselves, so the publisher uploads it only two or three times. How well that works
-was measured mostly on a simulated network, and between two real homes. It runs on Linux. There is no app for phones, no
-discovery, recording or payment. A web page can already receive a stream and check every frame, but **it has no player
-yet**.
+was measured mostly on a simulated network, and between two real homes. It runs on Linux, and viewers can also watch in
+a browser. The page is made for phones too, but **no real phone has tried it yet**. There is no app for phones, no
+discovery, recording or payment.
 
 ## Stream from OBS
 
@@ -60,23 +60,27 @@ connection. If yours allows none, `galt` says so and exits.
 `--no-relay` contacts none, for nodes with public addresses or on one network. The clocks of all computers must be
 right to about 2 seconds.
 
-### In a browser, without a player so far
+### In a browser
 
 ```sh
-cargo run --release --bin galt -- relay 'galt:...' --upload-kbit 60000 --browsers
+cargo run --release --bin galt -- publish --rtmp --browsers=2
 scripts/build-page.sh      # writes the page to target/page, for any web server
 ```
 
-`--browsers` lets a node serve browsers too, and prints a link for the page. The page takes the stream straight from
-such nodes over WebRTC. It uses the same relays to meet them, and no other servers. One of the nodes needs a public
-address. Trust the page only as far as whoever serves it: see [docs/browser.md](docs/browser.md).
+`--browsers` lets any node serve browsers too, and prints a link for the page. The page takes the stream straight from
+such nodes over WebRTC, checks every frame, and plays it in the browser's own player. It uses the same relays to meet
+them, and no other servers.
+
+**With `--browsers`, `galt` asks your router to open one UDP port**, so that browsers get through without anybody's
+public address, and closes it when it stops. `--no-port-mapping` turns that off. Whoever passes the stream to a browser
+sees its IP address. Trust the page only as far as whoever serves it: see [docs/browser.md](docs/browser.md).
 
 ## Layout
 
 - `galtcore`: identifiers, signing, wire and media formats, and per-peer checks. No I/O, and it builds for
   `wasm32-unknown-unknown`.
 - `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
-- `galtweb`: the web page, with `galtcore` and iroh compiled to WebAssembly.
+- `galtweb`: the web page and its player, with `galtcore` and iroh compiled to WebAssembly.
 - `galtsim`: runs real `galt` processes and browsers on a simulated network and judges what they measured. It needs
   unprivileged user namespaces, not root.
 - [docs/media.md](docs/media.md): what is taken from OBS, the media format, the player, and what a hostile publisher can
@@ -107,13 +111,18 @@ scripts/sim.sh phone       # the same with six phone-class viewers, one of which
 scripts/sim.sh web         # 10 real browsers behind routers, while two of their gateways vanish
 scripts/sim.sh web-hostile # the same with gateways that cheat, and browsers that attack
 scripts/sim.sh web-pairs   # which routers let a browser reach a gateway?
+scripts/sim.sh web-play    # do browsers show the right pictures in time, with the sound that belongs to them?
+scripts/sim.sh web-phone   # the same on a phone's link with a quarter of the speed
+scripts/sim.sh web-touch   # a phone's screen: touch, turning, another tab, a locked phone, a line that breaks
+scripts/sim.sh web-slow    # a line slower than the stream, and what else is on it
+scripts/sim.sh ports       # does a router open its port, and close it in the end?
 scripts/check-arm64.sh     # builds galt for 64-bit ARM Linux
 ```
 
-The three with browsers fetch Chromium and Firefox from nixpkgs first, and `web-pairs` takes four minutes. A scenario
-takes up to two minutes otherwise, prints a verdict and writes its measurements to `results/` as JSON. Run one at a
-time on a quiet machine: a run is invalid if the simulator itself fell behind. `phone` limits processor and memory
-through cgroups, which works without root in a unit of your own: `systemd-run --user --pty -d scripts/sim.sh phone`.
+Those with browsers fetch Chromium and Firefox from nixpkgs first. `web-pairs` takes four minutes, and the others up to
+three. A scenario prints a verdict and writes its measurements to `results/` as JSON. Run one at a time on a quiet
+machine: a run is invalid if the simulator itself fell behind. `phone` and most of those with browsers use cgroups,
+which works without root in a unit of your own: `systemd-run --user --pty -d -p Delegate=yes scripts/sim.sh phone`.
 
 ## The 2022 code
 

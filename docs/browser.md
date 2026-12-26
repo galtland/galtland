@@ -1,20 +1,22 @@
 # Watching in a browser
 
-How a web page gets a broadcast from ordinary galtland nodes and checks it, what that protects against, and what was
-measured. **There is no player yet.** The page receives the stream, checks every frame and counts them. It shows no
-picture and plays no sound.
+How a web page plays a broadcast that it gets from ordinary galtland nodes, what that protects against, and what was
+measured. The page checks every frame before it plays it. It was never tried on a real phone, see [what was not
+tested](#what-was-not-tested).
 
 The words of [the swarm](swarm.md#terms) apply here too. In addition:
 
 - **Gateway**: a node with the option `--browsers`, which also serves browsers.
-- **Helper**: a gateway with a public address, which tells browsers their own address.
+- **Open gateway**: one that anybody can send packets to, because it has a public address or its router opened a port.
+- **Helper**: who tells a browser its own address. Every open gateway does, and so do STUN servers if the page names
+  any.
 
 ## Try it
 
-A gateway is any `galt` node with `--browsers`:
+A gateway is any `galt` node with `--browsers`, the publisher included:
 
 ```sh
-cargo run --release --bin galt -- publish --rtmp --browsers=0
+cargo run --release --bin galt -- publish --rtmp --browsers=2
 cargo run --release --bin galt -- relay 'galt:...' --upload-kbit 60000 --browsers
 ```
 
@@ -25,16 +27,52 @@ scripts/build-page.sh             # writes target/page
 ```
 
 Open the page and paste the link, or open `http://localhost:PORT/#LINK`. Browsers send what follows the `#` to nobody.
-If the nodes use relays of their own, list the same ones in `relays.json` in that folder, as in
-`["https://relay.example/"]`. An empty list means the public relays of the iroh project.
+On any host but `localhost` the page needs HTTPS.
 
 - `--browsers=N` serves N browsers at most, and never more than 32. A browser takes one of the node's slots.
 - `--browsers` alone keeps two slots for other nodes and gives browsers the rest, so that the tree can still grow.
-- `--browsers=0` serves none and only tells browsers of gateways. That is the right choice for a publisher.
-- Without the option a node does not offer the protocol for browsers at all.
+- `--browsers=0` serves none and only tells browsers of gateways. That is the right choice for a publisher with little
+  upload.
+- Without the option a node does not offer the protocol for browsers at all, and asks its router for nothing.
 
-**At least one gateway needs a public address**, or browsers reach nobody behind a home router. See [router
-pairs](#router-pairs).
+### Settings of the page
+
+Whoever serves the page can change `settings.json` in that folder:
+
+```json
+{ "relays": ["https://relay.example/"], "stun": ["stun.example:3478"] }
+```
+
+Both lists are empty at first. `relays` has to be the list that the nodes use. Empty means the public relays of the iroh
+project. `stun` names servers that tell browsers their own address, for broadcasts without any open gateway. **Each of
+them learns the address of everybody who opens the page to watch**, and when. The page then says so.
+
+## Getting to a broadcast from a home
+
+Behind most routers a browser has to know its own public address, or it finds no path to a gateway behind another
+router. Somebody outside has to tell it. There are three ways, and none needs a server that galtland adds:
+
+1. **The router opens a port.** A gateway asks its own router for that over UPnP or NAT-PMP, and over PCP if neither
+   works. It keeps the port open while it runs and closes it in the end. This makes it an open gateway, which any
+   browser that can send UDP reaches directly, and which helps browsers to reach the others. A gateway believes its
+   router only if the relay sees it at the same address. Otherwise there is a second router in front, as with
+   carrier-grade NAT, and the port leads nowhere.
+2. **Some gateway has a public address.** It helps all the others.
+3. **The page names STUN servers.**
+
+`--no-port-mapping` turns the first way off. Then nothing is asked of the router.
+
+| | Who learns the address of a browser |
+|---|---|
+| Always | the relay, the gateways that the browser asks, and whoever serves the page |
+| An open gateway helps | that gateway too, even if the browser takes nothing from it |
+| STUN servers in the settings | those servers too |
+
+What an open port means for the one who runs the gateway: the UDP port leads only to the socket for browsers, not to the
+rest of the computer. The port stays open until its time is over, two hours at most, with nobody behind it, if `galt` is
+killed or the network goes away first, and with routers that ignore the request to close it. miniupnpd 2.3.7 on nftables
+is one of those over NAT-PMP. When the way out was gone, or changed, `galt` asks again, for a router that started anew
+has forgotten the port.
 
 ## How it works
 
@@ -43,24 +81,62 @@ pairs](#router-pairs).
    has a slot, what time it is, who the helpers are, and names up to eight other gateways that have a slot.
 2. **Connection.** The page and the gateway exchange the descriptions of a WebRTC connection through the relay. Each
    names the certificate of its side. Then both send packets to each other, and one reliable data channel opens on the
-   direct path. The page closes its connection to the relay.
-3. **Stream.** The browser says which frame it lacks, or that it has none. The gateway sends frames as they come, each
-   as the same signed 113-byte header and payload as between nodes, in messages of up to 16 KiB. The browser confirms
-   what it took in. A gateway never has more than 4 MiB under way.
+   direct path. The page closes its connection to the relay two seconds later, in case it needs another gateway at once.
+3. **Stream.** The browser says which frame it lacks, or that it has none that can still be seen in time. The gateway
+   sends frames as they come, each as the same signed 113-byte header and payload as between nodes, in messages of up to
+   16 KiB. The browser confirms what it took in. A gateway never has more than 4 MiB under way.
 4. **Checks.** The page hands every message to `galtcore`, the same code that nodes use, compiled to WebAssembly. There
    is no second implementation of signatures, frames or bounds.
+5. **Player.** `galtcore` puts the frames in order, as for `galt play`. The page packs them into fragmented MP4 and
+   gives them to the browser's own player through Media Source Extensions, or `ManagedMediaSource` where there is only
+   that, as on iPhones. Nothing is encoded again.
 
-**No server of a third party is added.** The usual way for a browser to learn its own address is a public STUN server.
-Here helpers answer that question. A gateway learns its own address from the relay that it uses anyway. There is no
-TURN, so no server ever forwards media.
+There is no TURN, so no server ever forwards media.
 
-**Leaving and finding.** After one second without a new frame a browser asks three gateways at once, one from its link
-and two that it heard of. It keeps listening to the old one meanwhile and goes on at the frame it lacks. A gateway that
-sends anything invalid is left at once and never asked again. The one exception is a frame that is too old, since that
-happens to an honest gateway when the device was asleep. A gateway without a stream of its own offers no slot.
+### What the viewer gets
 
-**Phones.** Nothing polls. The page runs when a message comes, and one timer is set for the time when something would be
-overdue. It keeps no frame after checking it.
+- **Behind the publisher** by about 1.2 to 1.5 seconds. The page begins with one second in its buffer, and adds a
+  quarter for each stop, up to 1.5. It plays 5% faster or slower to stay there, and leaves some out when it is three
+  quarters of a second further behind.
+- **A lost group.** The page waits 1.5 seconds for what is missing and then goes on at the next key frame. The time of a
+  whole group that is lost is left out, and a shorter hole shows as a picture that stands still.
+- **Memory.** At most 16 MB of frames wait for something before them. The browser keeps up to ten seconds of what was
+  played.
+- **A button** when the browser wants somebody to press one before it plays sound, and a plain message when nobody
+  answers, everybody is full, the network lets nothing through, the device's clock is wrong, the connection is too slow,
+  the link is wrong, or the browser cannot play this.
+- **Nobody watching.** After ten seconds in the background without sound, paused, or before the first press, the page
+  leaves its gateway and downloads nothing. It goes on with what is live when somebody comes back. **A tab in the
+  background that can be heard goes on and takes its 4 Mbit/s**, picture included, since the two are one stream.
+- **A connection slower than the stream.** See [below](#a-connection-that-is-too-slow).
+
+### A connection that is too slow
+
+A gateway always keeps at least 100 packets on the way to a browser, about 120 kB. On a line slower than the stream they
+wait in front of it, and everything else on that line waits behind them. The page finds out within 8 to 16 seconds,
+stops, and says "Your connection is too slow for this broadcast, or whoever passes it on is." Then it downloads nothing
+until somebody presses "Try again". There is one quality, so it has nothing smaller to offer.
+
+### Leaving and finding
+
+After one second without a frame that it can use, a browser asks three gateways at once, one from its link and two that
+it heard of. It keeps listening to the old one meanwhile and goes on at the frame it lacks. A gateway that sends
+anything invalid is left at once and never asked again. The one exception is a frame that is too old, since that happens
+to an honest gateway when the device was asleep. A gateway without a stream of its own offers no slot.
+
+**A gateway is judged by what can be played.** Only the next frame in order counts, and only in time. One that leaves
+out groups, or the rest of each, therefore looks as if it sent nothing, and the browser goes on with another. Besides,
+over each eight seconds nine tenths of the time have to be playable. If not, another gateway gets five seconds to do
+better. If the next eight seconds are no better, the way to the browser itself is too slow, and the page stops and says
+so. The eight seconds begin anew with a new gateway, which is not to blame for what the one before held back. They do
+not if frames came late, since the way may be to blame for that. An honest gateway on a link that loses packets sends
+everything a little later, so it keeps its browsers.
+
+**Many fake gateways.** Keys are free, so one attacker can announce any number. A gateway remembers 64 others. When
+there are more, whichever source has the most loses its oldest, and a source is an IP address from which the
+announcement came directly. All that came only through a relay count as one source. When it names some to a browser,
+every source gets its turn before any gets another. So an attacker needs about as many addresses as there are honest
+gateways to be named as often, and a browser always asks those of its link in turn with the others.
 
 ### What a gateway allows a browser
 
@@ -84,15 +160,19 @@ then it can show anything, accept forged frames, or tell somebody who watches wh
 a gateway, however honest the stream is. The checks protect you only if you trust where the page came from. There is no
 public address for the page yet.
 
+**A hostile publisher** decides what is shown. Its media reaches the browser's decoders. The page checks the sizes and
+the order, and refuses pictures larger than 33 million pixels, but not what is inside a picture.
+
 **A hostile gateway** cannot make an honest page accept an altered, forged, reordered or repeated frame. It can:
 
 - send nothing, too little or too late. The browser leaves it after a second and may ask it again later;
-- leave out some groups and send the rest. The browser does not notice that as a fault;
 - hold the stream back by up to about four seconds before the browser looks for another gateway;
 - see the browser's IP address and for how long it watches, and name other hostile gateways. It cannot crowd out those
   in the link, which are asked in turn;
 - as a helper, tell the browser a wrong address. Then the browser finds no path to gateways behind home routers;
 - as a gateway that is named to browsers, make them send a few small connection checks to addresses that it chooses.
+
+If the browser hears of nobody but hostile gateways, it shows a message and no picture.
 
 **A hostile browser** cannot make a gateway read anything unbounded, exceed the limits above, or bar another peer, and a
 gateway never bars anybody for what a browser did. It can:
@@ -108,144 +188,323 @@ gateway never bars anybody for what a browser did. It can:
 **A relay** sees the addresses of browsers and gateways, and who asks for whom. It cannot read or change what they say,
 since both sides know the other's certificate only through the encrypted introduction.
 
+**Somebody else on the gateway's home network** can ask the router to close the port or to point it elsewhere, as for
+any program that uses these protocols. Then browsers lose that gateway until it asks again.
+
 ## Measured results
 
-`scripts/sim.sh web-pairs`, `web` and `web-hostile` run real, headless Chromium 138 and Firefox 140 inside the simulated
-networks, each on a device behind its own router and link. The stream is 4 Mbit/s of payload at 30 frames per second,
-generated. The relay is one of the simulation, and nothing outside is contacted.
-
-In `web` a publisher that serves no browsers, three gateways and ten browsers are behind home routers, except that four
-of the browsers are behind carrier-grade NAT. A fourth gateway has a public address and one slot, and serves as helper.
-Links have 10 to 40 ms of delay each way for gateways and 10 to 50 ms for browsers. The four have the phone-class link
-of `phone`: 60 ms and 1% loss. Two of those also get only a quarter of one core for the whole browser. These two are
-reported but not judged for time. After 15 seconds the busiest gateway falls silent, and 12 seconds later the next one
-is killed. In `web-hostile` two gateways cheat instead, one of which forges a frame and the other alters a message now
-and then, and all browsers start at one of these. Then an attacker turns on the helper: some of it takes the stream
-without confirming it, some makes offers and stays away, and some floods the socket. An eleventh browser joins in the
-middle of that and knows only the gateway under attack.
+Real, headless Chromium 138 and Firefox 140 run inside simulated networks, each on a device behind its own router and
+link. The stream has 4 Mbit/s at 30 frames per second. The relay and the routers are part of the simulation, and nothing
+outside is contacted. "In time" means within three seconds of publishing.
 
 ### Acceptance
 
-| Check | Limit | Result |
+| Check | Limit | Result | Holds |
+|---|---|---|---|
+| Chromium and Firefox on a computer, 10 minutes from OBS | picture and sound, 99.9% of frames in time, no stop over 2 s | 100%, at most 1.03 s, sound within 14 ms of the picture | yes, [after a failed run](#playing) |
+| Limits of a phone: quarter speed, 20 Mbit/s, 1% loss, carrier-grade NAT | plays on, 95% in time | 100%, at most 2.3 s without a new picture, but [Firefox shows half of them](#on-a-phones-link-with-little-processor) | yes |
+| What a viewer receives | 1.2 times the payload | 1.085 to 1.089 | yes |
+| Memory over 30 minutes | stops growing | +0.3% and +2.8% in the last ten minutes | yes |
+| First verified frame, gateway behind a home router | 5 s | 2.8 s median, 4.4 s worst | yes |
+| A gateway is lost while another is there | 5 s without a frame | 2.8 s median, 4.4 s worst | yes |
+| Forged, altered or withheld frames | none taken, gateway left | in 3 of 3 runs | yes |
+| Media through a relay | none | none, 0.13% of the traffic at most, all of it introductions | yes |
+| Checking 4 Mbit/s | 10% of a core | 2.1% worst | yes |
+| What the page loads | 3 MB compressed | 1.14 MB | yes |
+| WebKit for Linux | tried and reported | [cannot connect](#what-was-not-tested) | - |
+| Android's emulator with Chrome | no stop over 2 s | [not run](#what-was-not-tested) | open |
+| Two real networks, 10 minutes | direct, 99.9% in time | not run yet | open |
+
+### Playing
+
+`scripts/sim.sh web-play` streams a generated clip with picture and sound, and compares what the browser shows and plays
+with the clip. Each picture carries its number, and each second begins with a beep. The publisher is at home and serves
+the browsers itself, through a port that its router opened. Nobody has a public address.
+
+| Run | Browser | In time | Pictures shown | From a file | Longest stop | Behind the publisher | Sound after picture | Received per payload | Memory, first and last minute |
+|---|---|---|---|---|---|---|---|---|---|
+| 30 min, OBS (pass) | Chromium | 100.00% | 100.0% | 100.0% | 0.90 s | 1.23 s | -2 ms | 1.085 | 244, 272 MB (+0.3%) |
+| 30 min, OBS (pass) | Firefox | 100.00% | 80.0% | 81.2% | 1.03 s | 1.18 s | +12 ms | 1.085 | 425, 421 MB (+2.8%) |
+| 10 min, OBS (fail) | Chromium | 100.00% | 100.0% | 100.0% | 0.05 s | 1.18 s | -14 ms | 1.085 | 257, 283 MB (-0.4%) |
+| 10 min, OBS (fail) | Firefox | 100.00% | 79.7% | 80.9% | 0.40 s | 1.39 s | -12 ms | 1.085 | 438, 418 MB (-2.4%) |
+| 10 min, OBS (pass) | Chromium | 100.00% | 100.0% | 100.0% | 0.42 s | 1.19 s | -9 ms | 1.085 | 257, 288 MB (-0.0%) |
+| 10 min, OBS (pass) | Firefox | 100.00% | 79.8% | 81.3% | 1.03 s | 1.22 s | -12 ms | 1.085 | 440, 399 MB (-3.4%) |
+| 1 min, seed 1 (pass) | Chromium | 100.00% | 99.8% | 100.0% | 0.84 s | 1.21 s | +12 ms | 1.088 | 256, 246 MB (+3.0%) |
+| 1 min, seed 1 (pass) | Firefox | 100.00% | 79.7% | 81.3% | 0.56 s | 1.28 s | +1 ms | 1.088 | 429, 451 MB (+5.3%) |
+| 1 min, seed 2 (pass) | Chromium | 100.00% | 99.8% | 100.0% | 1.01 s | 1.24 s | -10 ms | 1.088 | 256, 262 MB (+7.1%) |
+| 1 min, seed 2 (pass) | Firefox | 100.00% | 80.4% | 81.5% | 0.65 s | 1.27 s | +16 ms | 1.088 | 425, 450 MB (+5.0%) |
+| 1 min, seed 3 (pass) | Chromium | 100.00% | 99.8% | 100.0% | 0.96 s | 1.22 s | +4 ms | 1.088 | 255, 244 MB (+3.1%) |
+| 1 min, seed 3 (pass) | Firefox | 100.00% | 79.6% | 81.3% | 0.88 s | 1.25 s | +8 ms | 1.088 | 433, 452 MB (+5.2%) |
+
+A browser on a computer has to show as many pictures as when it plays the same clip from a file, less ten percent.
+Firefox leaves out about a fifth of them even then, since it draws without a graphics card here. "Sound" is how much
+later than its picture a beep is heard, less the same from a file. No picture came out of order. The longest stop is the
+first picture in almost every run, which stands until there is a second in the buffer. After that none stood for longer
+than 0.17 s in the runs of 10 and 30 minutes. What memory did in one minute says little.
+
+One run of ten minutes failed. All its figures here were within their limits, but in 18 of 397 pictures the piece that
+is compared was further from the clip than allowed. The browsers had shown exactly what OBS sent. OBS mixes in RGB,
+which smooths the edges between colors, and the comparison did not allow for that. It does now, with the same limit. Two
+more runs ended without a result when the machine took the simulator's limits away, and were repeated.
+
+Memory in the run of 30 minutes, all processes of the browser together, median of each five minutes. The mean of the
+last ten may be 5% above the ten before at most:
+
+| MB | 0-5 | 5-10 | 10-15 | 15-20 | 20-25 | 25-30 | Most | Last ten minutes |
+|---|---|---|---|---|---|---|---|---|
+| Chromium | 264 | 273 | 274 | 272 | 274 | 272 | 295 | +0.3% |
+| Firefox | 429 | 400 | 414 | 409 | 421 | 424 | 459 | +2.8% |
+
+Chromium stays where it is. Firefox goes up and down by about as much as it rose, so half an hour does not show whether
+it would rise further.
+
+### On a phone's link, with little processor
+
+`web-phone`: 20 Mbit/s down, 60 ms of delay each way and 1% loss, behind carrier-grade NAT. Quarter speed was tried in
+two ways: a quarter of one core for the whole browser, decoder included, and a Chromium whose page is slowed down four
+times. Five minutes each, seeds 1, 2 and 3. The limits were 95% in time and that it plays on.
+
+| Seed | Browser | In time | Shown in time | Pictures shown | Stops | Longest stop | Of one core | Received per payload |
+|---|---|---|---|---|---|---|---|---|
+| 1 (pass) | Chromium, quarter of a core | 100.00% | 100.00% | 97% | 1 | 0.7 s | 22% | 1.088 |
+| 1 (pass) | Firefox, quarter of a core | 100.00% | 100.00% | 45% | 34 | 2.3 s | 26% | 1.089 |
+| 1 (pass) | Chromium, page slowed four times | 100.00% | 100.00% | 100% | 2 | 0.9 s | 98% | 1.089 |
+| 2 (pass) | Chromium, quarter of a core | 100.00% | 100.00% | 96% | 2 | 1.0 s | 23% | 1.088 |
+| 2 (pass) | Firefox, quarter of a core | 100.00% | 100.00% | 46% | 17 | 1.0 s | 26% | 1.089 |
+| 2 (pass) | Chromium, page slowed four times | 100.00% | 100.00% | 100% | 2 | 0.9 s | 99% | 1.089 |
+| 3 (pass) | Chromium, quarter of a core | 100.00% | 100.00% | 97% | 1 | 0.9 s | 22% | 1.088 |
+| 3 (pass) | Firefox, quarter of a core | 100.00% | 100.00% | 47% | 30 | 1.4 s | 26% | 1.089 |
+| 3 (pass) | Chromium, page slowed four times | 100.00% | 100.00% | 100% | 2 | 0.9 s | 98% | 1.088 |
+
+All of it came in time, and all that was shown was shown in time. With a quarter of a core Firefox leaves out half of
+the pictures and stops again and again, though not for long. A real phone has a chip that decodes, which leaves much
+more of its processor. So the quarter of a core is harder than that, and the slowed page is easier.
+
+### By touch, in the background, and after a break
+
+`web-touch` is Chromium with a phone's screen. Seconds until a live picture moves again, median and worst of three runs:
+
+| After | Seconds |
+|---|---|
+| Another tab, with sound | 0.4 / 0.4 |
+| Another tab, without sound | 2.1 / 2.1 |
+| A line broken for 3 seconds | 5.4 / 5.5 |
+| A locked phone | 2.6 / 2.8 |
+| A pause | 0.4 / 0.4 |
+| The button to begin was pressed | 1.1 / 1.1 |
+| The phone was turned | 0.4 / 0.4 |
+
+Ten seconds after the tab went to the background without sound, or the phone was locked, nothing was downloaded. With
+sound the stream went on. All buttons were on the screen and at least 44 points high, upright and sideways.
+
+### A line of 3 Mbit/s
+
+`web-slow`: a line slower than the 4 Mbit/s stream. Chromium has it for itself, and Firefox shares it with a large
+download.
+
+| Median of runs / worst | Chromium alone | Firefox beside a download |
 |---|---|---|
-| First verified frame, gateway behind a home router | 5 s | 3.0 s median, 4.5 s worst of 48 |
-| Media through a relay | none | none. In the steady time the relay carried 0.003 to 0.2% of what browsers got, all of it introductions |
-| Altered or forged frames | none taken, gateway left | in 6 of 6 runs |
-| Gateway silent or killed, another one there | 5 s without a frame | 2.8 s median, 4.7 s worst of 55 |
-| Checking 4 Mbit/s | 10% of a core | 0.9% median, 1.7% worst |
-| What the page loads | 3 MB compressed | 1.11 MB |
+| Told that the connection is too slow, after, s | 17.3 / 17.3 | 16.6 / 17.0 |
+| Stops until then | 4 / 5 | 9 / 9 |
+| Longest of them, s | 3.6 / 3.9 | 3.6 / 3.6 |
+| Round trip before, ms | 60 / 121 | 223 / 267 |
+| Round trip while watching, ms | 266 / 270 | 265 / 270 |
+| Round trip afterwards, ms | 60 / 61 | 223 / 263 |
+| The other download before, Mbit/s |  | 2.8 |
+| The other download while watching, Mbit/s |  | 0.3 |
+| The other download afterwards, Mbit/s |  | 2.9 |
+| Stream received after the message, kbit/s | 0 | 0 |
 
-`web` and `web-hostile` each passed with seeds 1, 2 and 3, twice. Between the two rounds only one thing changed: the
-gateway now checks who an address belongs to. The figures cover both rounds and are from `web` unless the row says
-otherwise. Shares of a core vary by a factor of two with how busy the machine is, so read them as an upper limit. An
-introduction costs about 50 kB at the relay. The 0.2% came in a run in which one browser asked three gateways anew
-during the steady time.
+So a page on a line that is too slow takes most of it for about a quarter of a minute, and nothing afterwards. Until
+then the picture stops several times. Then the page says why.
 
-| Seconds, median / worst | Chromium, home | Firefox, home | Chromium, carrier | Firefox, carrier |
+### Finding, losing and attacking gateways
+
+In `web` a publisher that serves no browsers, three gateways and ten browsers are behind home routers, except that four
+of the browsers are behind carrier-grade NAT. A fourth gateway has a public address and one slot, and serves as helper.
+Links have 10 to 40 ms of delay each way for gateways and 10 to 50 ms for browsers. The four have the link of
+`web-phone`, and two of those also get only a quarter of one core. These two are reported but not judged for time. After
+15 seconds the busiest gateway falls silent, and 12 seconds later the next one is killed.
+
+In `web-hostile` three gateways cheat instead. One forges frames, one alters messages, and one holds back every fourth
+group and the end of each other. A fourth is honest and loses 2% of its packets. All browsers start at one that cheats.
+Then an attacker turns on the helper: some of it takes the stream without confirming it, some makes offers and stays
+away, and some floods the socket. An eleventh browser joins in the middle of that and knows only the gateway under
+attack.
+
+| Check | Limit | `web` | `web-hostile` |
+|---|---|---|---|
+| Runs that passed | all | 3 of 3 | 3 of 3 |
+| First verified frame, s | 5 | 2.8 / 4.4 | 2.6 / 3.7 |
+| Gap after a gateway was lost, or found to cheat, s | 5 | 2.8 / 4.4 | 0.3 / 0.5 |
+| Longest gap while browsers settle, s | 5 | 0.1 / 0.5 | 1.4 / 2.6 |
+| Longest gap in the steady time, s | | 0.12 / 0.49 | 0.27 / 0.52 |
+| Relayed in the steady time, of what browsers got | none of it media | 0.030% at most | 0.131% at most |
+| Checking, of a core | 10% | 0.7 / 1.0% | 1.6 / 2.1% |
+| Memory of a gateway, MB | 128 | 27 | 40 |
+
+| `web`, seconds, median / worst | Chromium, home | Firefox, home | Chromium, carrier | Firefox, carrier |
 |---|---|---|---|---|
-| First frame | 2.5 / 3.3 | 3.2 / 3.6 | 3.6 / 4.0 | 4.0 / 4.5 |
-| Longest gap after losing the gateway | 2.5 / 3.1 | 2.9 / 3.2 | 4.0 / 4.7 | 3.8 / 4.5 |
-| Longest gap otherwise | 0.12 / 0.12 | 0.13 / 0.15 | 0.31 / 0.46 | 0.34 / 0.49 |
-
-The first frame counts from the start of loading the page. About 1 to 1.8 seconds of that is the browser getting the
-page ready, 0.8 to 1.5 the relay and the introduction, and 0.7 to 1.5 the direct connection.
-
-In `web-hostile` the browser that joined during the attack had its first frame after 2.9 to 4.0 seconds. The other
-browsers went on without a gap over 0.5 seconds. The attacked gateway used 19 to 33% of a core and 39 MB at most, and
-turned the attacker away 145 to 277 times.
-
-### Cost in a browser
-
-| While watching | Chromium | Firefox | Chromium, quarter of a core | Firefox, quarter of a core |
-|---|---|---|---|---|
-| Checking, % of a core, median / worst | 0.9 / 1.6 | 1.0 / 1.7 | 1.0 / 1.6 | 2.5 / 10.3 |
-| Whole browser, % of a core | 8 | 10 | 10 | 15 |
-| Times the page runs, per second | 34 | 34 | 34 | 36 |
-| Wakeups of all its processes, per second | 1800 to 2400 | 3600 to 4700 | 2400 | 4200 |
-| Memory at its peak, MB, median / worst | 234 / 632 | 437 / 620 | 233 / 243 | 424 / 433 |
-| First frame, s, median / worst | | | 5.2 / 5.7 | 9.1 / 12.4 |
-
-The figures are medians of six runs, and the checking time of a throttled browser includes the time for which it was
-stopped, so that it overstates the work. In one run the slowed Firefox got 24 frames per second instead of 30, with a
-gap of 2.2 seconds. All others kept up. Memory includes files that the system cached for the browser. That most likely
-explains the two peaks above 600 MB, which only the first browser of each kind reached, in one run. The page runs once
-for each frame, and for little else. The many wakeups are within the browsers, mostly for the network packets, and a
-page cannot change them. **This is no real phone**: a quarter of a fast core stands in for one, and nothing here
-measures a battery.
-
-A gateway used about 2 to 3% of a core for each browser and 27 MB of memory at most.
+| First frame | 2.1 / 2.8 | 2.9 / 3.2 | 3.4 / 4.4 | 3.7 / 4.1 |
+| Longest gap after losing the gateway | 2.5 / 3.4 | 2.9 / 3.1 | 4.0 / 4.4 | 3.5 / 4.1 |
+| Longest gap otherwise | 0.11 / 0.13 | 0.12 / 0.13 | 0.32 / 0.32 | 0.38 / 0.49 |
 
 ### Router pairs
 
-From the start of loading the page to the first frame, seconds, median of four runs and both browsers. "No" means that
-it never worked, in any run. No pair worked only sometimes.
+`web-pairs` tries every pair of these routers with both browsers. From the start of loading the page to the first frame,
+seconds, median of 3 runs. "No" means that it never worked, in any run. No pair worked only sometimes.
+
+With an open gateway that helps, or with STUN servers in the settings of the page:
 
 | Gateway, browser | Public | Home | Carrier-grade NAT | Symmetric NAT | No UDP |
 |---|---|---|---|---|---|
-| Public | 2.6 | 3.5 | 3.0 | 2.8 | no |
-| Home | 3.1 | 3.4 | 3.3 | no | no |
-| Carrier-grade NAT | 2.8 | 3.7 | 3.0 | no | no |
-| Symmetric NAT | 3.2 | no | no | no | no |
+| Public | 2.5 | 3.1 | 2.7 | 2.5 | no |
+| Home | 3.0 | 2.9 | 2.9 | no | no |
+| Carrier-grade NAT | 2.5 | 3.4 | 3.0 | no | no |
+| Symmetric NAT | 2.4 | no | no | no | no |
 | No UDP | no | no | no | no | no |
 
-These are the same pairs that work between two nodes. **Without a helper only the first row works**, for a browser
-cannot learn its own address then, and does not tell the page the one that it has.
+These are the same pairs that work between two nodes. The rows for home and carrier-grade NAT were also tried with STUN
+servers of the settings in place of a helper: the same pairs worked, in 2.1 to 4.1 s.
 
-One of the four runs failed. Three Firefox browsers took 5.4 to 6.6 seconds, all of which started at the same moment as
-13 others. In its repeat, which also recorded when the page was ready, that alone took up to 3.0 seconds on the busy
-machine, and the rest 2.6 at most.
+**With nobody who helps**, a gateway with a public address and one whose router opened a port reach every browser that
+can send UDP, and all others reach nobody. For a browser does not know its own address then, and does not tell the page
+the one that it has.
+
+| Gateway, browser | Public | Home | Carrier-grade NAT | Symmetric NAT | No UDP |
+|---|---|---|---|---|---|
+| Public | 2.4 | 3.2 | 2.8 | 2.4 | no |
+| Home, router opened a port | 2.9 | 2.9 | 2.9 | 2.5 | no |
+| Home | no | no | no | no | no |
+| Carrier-grade NAT | no | no | no | no | no |
+| Symmetric NAT | no | no | no | no | no |
+| No UDP | no | no | no | no | no |
+
+### A router that opens ports
+
+`ports` runs miniupnpd, which many real routers have, as the router of a home, with one protocol at a time. Seconds
+until anybody could reach the gateway, median and worst
+of 3 runs:
+
+| Protocol, median / worst | Open after the start | Open again after the router started anew |
+|---|---|---|
+| UPnP | 1.2 / 1.2 | 15.0 / 18.1 |
+| NAT-PMP | 1.6 / 1.6 | 12.5 / 14.0 |
+| PCP | 5.2 / 5.2 | 3.1 / 3.1 |
+
+Without `--browsers`, and with `--no-port-mapping`, no port was ever opened. Nor was one left at the end.
+
+### Cost in a browser
+
+| While watching in `web`, median / worst | Chromium | Firefox | Chromium, quarter of a core | Firefox, quarter of a core |
+|---|---|---|---|---|
+| Checking, % of a core | 0.7 / 0.8 | 0.8 / 1.0 | 0.7 / 0.7 | 0.7 / 0.8 |
+| Whole browser, % of a core | 7 / 9 | 8 / 11 | 8 / 9 | 13 / 15 |
+| Wakeups of all its processes, per second | 2008 / 2549 | 3846 / 4632 | 2468 / 2528 | 4814 / 4938 |
+| Memory at its peak, MB | 236 / 577 | 438 / 558 | 244 / 247 | 414 / 426 |
+| First frame, s | 2.2 / 4.4 | 3.0 / 4.1 | 6.0 / 6.0 | 9.1 / 9.5 |
+| Frames per second | 30.0 / 29.9 | 30.0 / 29.7 | 30.1 / 29.7 | 31.1 / 30.5 |
 
 ### Runs that failed on the way
 
-The figures above are from the third and fourth acceptance rounds of `web`. The first failed with one of its three seeds
-and the second with two. In all, 14 of the 23 runs of `web` before the third round failed, 2 of 3 of `web-hostile`, and
-the first one of `web-pairs`. Three more runs of `web` never started, because of mistakes in the scenario. What they
-showed:
+The figures above are of all runs with the final version. Before it, these failed, of those that ran to a verdict:
+
+| | `web` | `web-hostile` | `web-pairs` | `web-play` | `web-phone` | `web-touch` | `ports` |
+|---|---|---|---|---|---|---|---|
+| Before there was a player | 14 of 29 | 2 of 9 | 2 of 6 | | | | |
+| With the player | none of 4 | 7 of 14 | none of 1 | 5 of 8 | 1 of 2 | 2 of 4 | 10 of 11 |
+
+Two more runs of `web-play` were invalid, since OBS took the whole machine. OBS draws with two threads since then.
+
+What they showed, beside mistakes in the scenarios themselves:
 
 - **Browsers dropped by mistake.** A gateway reads up to 32 packets in one go, but its encryption library gave up on a
-  connection with 30 unread ones. It happened in nearly every run and caused gaps of up to 7.5 seconds.
+  connection with 30 unread ones. It caused gaps of up to 7.5 seconds.
 - **Gateways that did not know their address** for up to 15 seconds. The relay may clear a certain bit in QUIC packets,
-  and the gateway took those for something else. No browser found a home gateway until then: first frames after 18.5 s.
+  and the gateway took those for something else. No browser found a home gateway until then.
 - **Chromium could not use a gateway with a public address**, since that gateway also named itself as helper.
-- **Honest gateways were barred** by a browser that was slow or had slept.
+- **Honest gateways were barred or left** for what others did: by a browser that was slow or had slept, or after a
+  hostile gateway had held frames back. At worst the page said that the connection was too slow, on a line that was fast
+  enough.
 - **Bad choices after a loss.** Browsers turned to gateways that were full, or had just lost the stream themselves.
+- **Ports of the router.** The library that asks for them did not notice a router that started anew, and changed the
+  port with each renewal over PCP.
+- **Seconds behind for minutes** after a pause or a short break of the line.
 - **A new browser profile.** Chromium makes a certificate database before the very first secure connection of a profile,
-  which took up to a second here. The simulator now supplies the empty database that a used browser has. Without it, the
-  first frame of a Chromium on a phone-class link came after 5.2 to 5.6 seconds in three of the runs.
-- Adding a node to a running simulated network can cut off others. All nodes are now added first.
+  which took up to a second here. The simulator supplies the empty database that a used browser has.
 
 ### What it costs `galt`
 
-A node without `--browsers` offers no protocol for browsers and opens no socket for them. The program itself grew:
+A node without `--browsers` offers no protocol for browsers, opens no socket for them and asks no router for anything.
+The program itself grew:
 
-| `galt` | Before | Now |
+| `galt` | Before browsers | Now |
 |---|---|---|
-| Size without debug information, MB | 16.6 | 19.2 |
-| Size as built, with line tables, MB | 93.6 | 107.6 |
-| Clean release build, s, one after the other on the same machine | 65.8 | 68.2 |
-| Processor time of that build, s | 434 | 477 |
+| Size without debug information, MB | 16.6 | 20.8 |
+| Size as built, with line tables, MB | 93.6 | 116.1 |
 
-The scenarios for nodes, with nobody using a browser. The limits are those of [the swarm](swarm.md#measured-results).
-These runs came one change before the final program, and that change concerns only the socket for browsers:
+The first gateway for browsers brought 2.6 MB of the 4.2. The rest came since, with the library that asks routers. In
+one round on a day when the machine was slower, a clean release build took 65.8 s without browsers and 68.2 s with the
+first gateway. In another round it took 52.7 s with the first gateway and 62.0 s now, and 361 and 443 s of processor
+time.
 
-| Scenario | Seeds 1, 2, 3 | Full stream | 95% of frames within, s |
-|---|---|---|---|
-| `nat` | pass, pass, pass | 20 of 20 | 0.62, 1.06, 0.92 |
-| `base` | pass, pass, pass | 50 of 50 | 1.48, 1.45, 1.27 |
-| `hostile` | pass, pass, pass | 45 of 45 | 1.99, 1.66, 1.35 |
-| `phone` | **fail, fail, fail** | 20 of 20 | 1.06, 1.01, 1.13 |
+The scenarios for nodes, with nobody using a browser. The limits are those of [the swarm](swarm.md#measured-results):
 
-Each failed run of `phone` missed one limit that is [known to be missed at times](swarm.md#phones): a phone sent 5.2% of
-the payload instead of 5%, and twice a viewer without children used more than 5% of a core, 6.2% at worst. To see
-whether this version made that worse, the last version without browsers and the final one then ran in turn, with seeds 1
-to 3, twice. The final one passed all six runs. The other passed four, and twice missed the limit of 3 seconds after a
-change of networks, with 3.6 and 3.2. A viewer without children used 1.8 to 3.3% of a core with the final version, and
-1.8 to 2.9% with the other. So there is no sign that it got worse, and the limits are still missed at times.
+| Scenario | Verdicts, seeds 1, 2, 3 | Full stream | Delay of 95% of frames, s | Limits missed |
+|---|---|---|---|---|
+| `nat` | pass, pass, pass | 20 of 20, 20 of 20, 20 of 20 | 0.97, 0.84, 0.90 | none |
+| `phone` | pass, pass, fail | 20 of 20, 20 of 20, 20 of 20 | 0.89, 1.08, 1.16 | seed 3: a viewer without children takes at most 5% of a core and 64 MB |
+| `base` | pass, pass, pass | 50 of 50, 50 of 50, 50 of 50 | 1.10, 1.37, 1.29 | none |
+| `vanish` | pass, pass, pass | 44 of 44, 44 of 44, 44 of 44 | 1.72, 2.10, 3.04 | none |
+| `leeches` | pass, pass, pass | 50 of 50, 50 of 50, 50 of 50 | 1.20, 1.11, 1.53 | none |
+| `hostile` | pass, fail, pass | 45 of 45, 45 of 45, 45 of 45 | 1.95, 1.74, 1.58 | seed 2: every hostile peer had children to attack; seed 2: nobody kept a peer that sent a bad frame |
+| `hostile-top` | fail, fail, fail | 42 of 45, 34 of 45, 42 of 45 | 2.94, 3.80, 3.09 | seed 1: full stream; seed 2: full stream; seed 3: full stream |
+| `small` | pass, pass, pass | 2 of 2, 2 of 2, 2 of 2 | 0.15, 0.17, 0.13 | none |
+| `tree` | pass, pass, pass | 6 of 6, 6 of 6, 6 of 6 | 0.57, 0.48, 0.51 | none |
+| `control` | pass, pass, pass | 0 of 50, 0 of 50, 0 of 50 | missing, missing, missing | none |
+| `links` | pass, pass, pass |  |  | none |
+| `pairs` | pass, pass, pass |  |  | none |
+
+- **`phone`**: one viewer without children used 5.03% of a core. This limit is [known to be missed at
+  times](swarm.md#phones). In turn with the version before, on seeds 3, 1, 2 and 3 again, that one passed all four runs
+  with 4.8% at worst, and this one failed one with 5.2%. Over all viewers of these runs the mean was 4.7 and 4.9%, and
+  single runs were between 3.5 and 5.7% with either. So there is no sign of a difference.
+- **`hostile`**: with seed 2 one of the five attackers had no child when it turned, so that its attack was not tried,
+  which counts as a failure. Nobody kept a hostile peer, and no bad frame was played. The same seed passed three more
+  times.
+- **`hostile-top`** does not always pass, as before. To see whether it got worse, three programs ran in turn, three
+  times with each seed: the one before browsers passed 4 of 9 runs, with 16 of 45 viewers at worst, the one with the
+  first gateway 3 of 9 with 37 at worst, and this one 7 of 9 with 33 at worst. In three more runs of this one, one
+  passed, and the worst had 14.
+
+## IPv6
+
+The socket for browsers uses IPv4 only. IPv6 would help most where a carrier shares one IPv4 address among many, but it
+is no small change. It takes:
+
+- a second socket, or one for both, and a second question to the relay about its public address;
+- answers to STUN requests over IPv6, and helpers that give one address of each kind;
+- both kinds of address in the link, in announcements and in the description of a connection, where the code now takes
+  only IPv4, and limits on how many a side may name;
+- an opening in the router's firewall instead of a mapping, which only PCP and some UPnP routers offer;
+- a simulated network with both, to test what happens when one of them is broken.
+
+A browser on a network with only IPv6 cannot watch now, unless its provider translates addresses.
 
 ## What was not tested
 
-- Safari and other browsers on WebKit, any browser on a real phone, and mobile networks.
+- **No real phone, neither an iPhone nor one with Android**, and no battery. The page has what iPhones need, as far as
+  that is known: `ManagedMediaSource`, a start with the press of a button, and their own full screen. Nobody has seen it
+  work there. What stands in for a phone is Chromium with a phone's screen and touch, and browsers with a quarter of a
+  fast core on a phone-class link.
+- **Safari.** WebKitGTK 2.54.3, the build of WebKit for Linux, is not Safari. The one of nixpkgs has no WebRTC, so the
+  page cannot connect there, and says that this browser cannot show the broadcast. Fragments as the page makes them did
+  play in it through `ManagedMediaSource`, 22 seconds and about 640 pictures in the right order.
+- **Chrome on Android.** The emulator comes only with the Android SDK, whose license somebody has to accept, and an
+  image of the system with Chrome comes under Google's terms too. With both, it should be possible to try the page there
+  without an account.
 - The public relays, and gateways and browsers in different real networks.
+- Real home routers. Ports were opened only by miniupnpd, on a simulated router.
 - IPv6. The socket for browsers uses IPv4 only.
 - More than 11 browsers at once, and more than 10 at one gateway.
-- A page that is hidden. Browsers slow down its timers, so it may notice a lost gateway later.
+- Browsers with their own power saving, which may stop a page in the background altogether.
