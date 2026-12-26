@@ -74,6 +74,10 @@ class Session {
   look() {
     const { state } = this.watching;
     const now = Date.now();
+    if (video.ended) {
+      $("live").textContent = "";
+      return show("The broadcast has ended.");
+    }
     if (document.hidden) {
       // Sound from a tab in the background is worth its data. A picture that nobody sees is not.
       const isHeard = !video.paused && !video.muted && video.volume > 0 && !this.isSilent();
@@ -93,8 +97,7 @@ class Session {
     const isMoving = video.currentTime !== this.shownAt && !video.paused;
     this.shownAt = video.currentTime;
     if (isMoving || this.isPaused || !$("begin").hidden) this.stoppedAt = now;
-    if (video.ended) show("The broadcast has ended.");
-    else if (now < this.stoppedAt + STOPPED_MS) show("");
+    if (now < this.stoppedAt + STOPPED_MS) show("");
     else show(TROUBLES[state.trouble] ?? (state.frames ? "Waiting for the broadcast…" : "Looking for the broadcast…"));
     const publishedMs = state.publishedMs(video.currentTime * 1000);
     $("live").textContent = isMoving && publishedMs ? `Live, ${Math.max(0, (now - publishedMs) / 1000).toFixed(1)} s ago` : "";
@@ -142,11 +145,17 @@ class Session {
   }
 }
 
+const label = () => {
+  $("pause").textContent = session?.isPaused ? "Play" : "Pause";
+  $("sound").textContent = video.muted ? "Sound on" : "Sound off";
+};
+
 // The link stays behind the #, which browsers send to nobody.
 const open = () => {
   const link = location.hash.slice(1);
   session?.stop();
   session = undefined;
+  label();
   form.link.value = link;
   main.hidden = !link;
   if (!link) return;
@@ -154,10 +163,6 @@ const open = () => {
   session.start();
 };
 
-const label = () => {
-  $("pause").textContent = session?.isPaused ? "Play" : "Pause";
-  $("sound").textContent = video.muted ? "Sound on" : "Sound off";
-};
 $("begin").onclick = () => session?.wake();
 $("again").onclick = () => (session?.isOver ? open() : session?.wake());
 $("pause").onclick = () => {
@@ -181,7 +186,7 @@ $("full").onclick = () => {
 };
 // Phones pause the picture when they are locked. Whoever comes back wants to go on.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && session && !session.isOver && !session.isPaused && (session.isResting || video.paused)) session.wake();
+  if (!document.hidden && session && !session.isOver && !session.isPaused && !video.ended && (session.isResting || video.paused)) session.wake();
 });
 form.onsubmit = (event) => {
   event.preventDefault();
@@ -191,5 +196,4 @@ form.onsubmit = (event) => {
   else location.hash = link;
 };
 addEventListener("hashchange", open);
-label();
 open();

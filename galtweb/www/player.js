@@ -118,7 +118,8 @@ export class Player {
 
   #feed(lane) {
     const { buffer, queue } = lane;
-    if (!buffer || buffer.updating || this.source?.readyState === "closed") return;
+    // It may be one of a source that was replaced or stopped.
+    if (!buffer || buffer.updating || !this.lanes.includes(lane) || this.source.readyState === "closed") return;
     const { currentTime } = this.video;
     const start = buffer.buffered.length ? buffer.buffered.start(0) : Infinity;
     if (start < currentTime - 2 * KEEP) return buffer.remove(0, currentTime - KEEP);
