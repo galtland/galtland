@@ -19,7 +19,10 @@ pub struct Cgroups(PathBuf);
 impl Cgroups {
     pub fn new() -> anyhow::Result<Self> {
         let own = fs::read_to_string("/proc/self/cgroup")?;
-        let own = own.trim().strip_prefix("0::/").context("no cgroup v2")?;
+        // Other hierarchies may be listed as well.
+        let mut lines = own.lines();
+        let own = lines.find_map(|line| line.strip_prefix("0::/"));
+        let own = own.context("no cgroup v2")?;
         let base = Path::new("/sys/fs/cgroup").join(own);
         let leaf = base.join(OWN_CGROUP);
         fs::create_dir_all(&leaf)?;
