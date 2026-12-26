@@ -9,6 +9,7 @@ pub mod id;
 pub mod link;
 pub mod media;
 pub mod peers;
+pub mod playout;
 pub mod random;
 pub mod receive;
 pub mod swarm;
