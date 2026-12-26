@@ -20,6 +20,8 @@ pub const FRAMES_PER_S: u32 = 30;
 
 pub struct Broadcast {
     pub clip: PathBuf,
+    /// Whether a program like OBS makes a new picture of the clip, instead of sending it as it is.
+    pub is_mixed: bool,
     pub publisher: Node,
     /// For browsers.
     pub link: String,
@@ -67,6 +69,7 @@ impl Broadcast {
         sleep(Duration::from_secs(2)).await;
         Ok(Self {
             clip,
+            is_mixed: source.is_some(),
             publisher,
             link,
             streaming,

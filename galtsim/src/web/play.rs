@@ -211,7 +211,7 @@ pub async fn run(
     let mut shown = Vec::new();
     for ((viewer, (reports, cpu_percent)), from_file) in viewers.iter().zip(&watched).zip(from_file)
     {
-        let judged = judge(viewer, reports, &published, &broadcast.clip, from_file);
+        let judged = judge(viewer, reports, &published, &broadcast, from_file);
         shown.push(Shown {
             cpu_percent: *cpu_percent,
             ..judged.await?
@@ -275,7 +275,7 @@ async fn judge(
     viewer: &Viewer,
     reports: &[Report],
     published: &[Entry],
-    clip: &Path,
+    broadcast: &Broadcast,
     from_file: Control,
 ) -> anyhow::Result<Shown> {
     let sights = || reports.iter().map(|report| &report.sight);
@@ -318,7 +318,7 @@ async fn judge(
     };
 
     let pieces = sights().flat_map(|sight| &sight.pieces);
-    let (mut likeness, to_others) = likeness(pieces, clip).await?;
+    let (mut likeness, to_others) = likeness(pieces, broadcast).await?;
     likeness.sort_by(f64::total_cmp);
     let offsets = offsets(reports);
     let worst_offset = offsets
@@ -433,16 +433,20 @@ fn offset(beep: f64, pictures: &[(f64, u32)]) -> Option<f64> {
 /// Signal to noise of each piece against the same picture of the clip, in dB, and the most against another one.
 async fn likeness(
     pieces: impl Iterator<Item = &(u32, String)>,
-    clip: &Path,
+    broadcast: &Broadcast,
 ) -> anyhow::Result<(Vec<f64>, f64)> {
     const EVERY: usize = 45;
+    /// A mixer turns the picture into RGB and back, which smooths the edges between colors once. The stream has them so.
+    const MIXED: &str = "scale=in_color_matrix=bt709:in_range=tv:sws_flags=bilinear+accurate_rnd+full_chroma_int,format=gbrp,scale=out_color_matrix=bt709:out_range=tv:sws_flags=bilinear+accurate_rnd+full_chroma_inp,format=yuv420p,";
 
-    let filter =
-        "select='not(mod(n,45))',scale=in_color_matrix=bt709:in_range=tv,format=rgb24,crop=64:36";
+    let mixed = if broadcast.is_mixed { MIXED } else { "" };
+    let filter = format!(
+        "select='not(mod(n,45))',{mixed}scale=in_color_matrix=bt709:in_range=tv,format=rgb24,crop=64:36"
+    );
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
-        .arg(clip)
-        .args(["-vf", filter, "-fps_mode", "passthrough"])
+        .arg(&broadcast.clip)
+        .args(["-vf", &filter, "-fps_mode", "passthrough"])
         .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .stderr(Stdio::inherit())
         .output()
