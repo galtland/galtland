@@ -3,6 +3,7 @@
 //! Identifiers, signing, wire format, per-peer checks and the decisions that shape the tree. No I/O: callers pass
 //! bytes, events and the current time.
 
+pub mod browser;
 pub mod frame;
 pub mod id;
 pub mod link;

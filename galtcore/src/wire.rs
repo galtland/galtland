@@ -234,7 +234,7 @@ fn encode_peers(out: &mut Vec<u8>, peers: &[PeerId], max: usize) {
     }
 }
 
-fn encode_relay(out: &mut Vec<u8>, relay: Option<RelayId>) {
+pub(crate) fn encode_relay(out: &mut Vec<u8>, relay: Option<RelayId>) {
     out.push(relay.is_some().into());
     out.extend_from_slice(&relay.map_or([0; 8], |relay| relay.0));
 }
@@ -243,7 +243,11 @@ pub(crate) fn encode_candidate(out: &mut Vec<u8>, candidate: &Candidate) {
     let Candidate { peer, relay, addrs } = candidate;
     out.extend_from_slice(&peer.0);
     encode_relay(out, *relay);
-    let addrs = &addrs[..addrs.len().min(MAX_ADDRS)];
+    encode_addrs(out, addrs, MAX_ADDRS);
+}
+
+pub(crate) fn encode_addrs(out: &mut Vec<u8>, addrs: &[SocketAddr], max: usize) {
+    let addrs = &addrs[..addrs.len().min(max)];
     out.push(addrs.len() as u8);
     for addr in addrs {
         match addr.ip() {
@@ -272,6 +276,12 @@ impl<'a> Reader<'a> {
         let (head, tail) = self.0.split_first_chunk()?;
         self.0 = tail;
         Some(*head)
+    }
+
+    pub(crate) fn array_ref<const N: usize>(&mut self) -> Option<&'a [u8; N]> {
+        let (head, tail) = self.0.split_first_chunk()?;
+        self.0 = tail;
+        Some(head)
     }
 
     pub(crate) fn u8(&mut self) -> Option<u8> {
@@ -303,7 +313,7 @@ impl<'a> Reader<'a> {
         self.0
     }
 
-    fn bool(&mut self) -> Option<bool> {
+    pub(crate) fn bool(&mut self) -> Option<bool> {
         match self.u8()? {
             0 => Some(false),
             1 => Some(true),
@@ -319,7 +329,7 @@ impl<'a> Reader<'a> {
         (0..count).map(|_| self.array().map(PeerId)).collect()
     }
 
-    fn relay(&mut self) -> Option<Option<RelayId>> {
+    pub(crate) fn relay(&mut self) -> Option<Option<RelayId>> {
         match (self.bool()?, self.array()?) {
             (false, [0, 0, 0, 0, 0, 0, 0, 0]) => Some(None),
             (true, id) => Some(Some(RelayId(id))),
@@ -335,7 +345,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn addrs(&mut self) -> Option<Vec<SocketAddr>> {
+    pub(crate) fn addrs(&mut self) -> Option<Vec<SocketAddr>> {
         let count = usize::from(self.u8()?);
         if count > MAX_ADDRS {
             return None;
