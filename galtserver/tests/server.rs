@@ -192,7 +192,28 @@ async fn visit(server: &Server) -> anyhow::Result<()> {
     let mut observed = connection.observed_external_addr();
     let seen = timeout(Duration::from_secs(5), observed.next()).await?;
     assert_eq!(seen, Some(own));
+    assert!(wants_proof(server).await?);
     Ok(())
+}
+
+/// Whether somebody who asks over QUIC first has to show that the address is theirs.
+async fn wants_proof(server: &Server) -> anyhow::Result<bool> {
+    const RETRY: u8 = 0b1011_0000;
+
+    let (between, own) = (
+        UdpSocket::bind((HERE, 0)).await?,
+        UdpSocket::bind((HERE, 0)).await?,
+    );
+    let endpoint = noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into())?;
+    let client = QuicClient::new(endpoint, server.tls.clone());
+    let mut packet = [0; 1_500];
+    let len = tokio::select! {
+        _ = client.create_conn(between.local_addr()?, HERE) => anyhow::bail!("nobody answers there"),
+        len = between.recv(&mut packet) => len?,
+    };
+    own.send_to(&packet[..len], (HERE, server.ports[2])).await?;
+    timeout(Duration::from_secs(5), own.recv(&mut packet)).await??;
+    Ok(packet[0] & RETRY == RETRY)
 }
 
 /// Asks so often for this socket's address. Returns how often it was told.

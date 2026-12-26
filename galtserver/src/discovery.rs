@@ -61,6 +61,11 @@ impl Discovery {
         const HANDSHAKE: Duration = Duration::from_secs(10);
 
         while let Some(incoming) = endpoint.accept().await {
+            // Whoever forges an address must not use up what is there for it, or for all.
+            if !incoming.remote_address_validated() {
+                let _ = incoming.retry();
+                continue;
+            }
             let ip = incoming.remote_address().ip().to_canonical();
             let seat = self.seats.take(ip);
             let Some(seat) = seat.filter(|_| self.new.take(ip, 1).is_ok()) else {
