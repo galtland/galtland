@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
+use galtcore::browser;
 use galtcore::id::{PeerId, RelayId};
 use galtcore::receive::Violation;
 use galtcore::wire::{ALPN, MAX_CONTROL_LEN, Reach};
@@ -43,6 +44,8 @@ pub struct NetConfig {
     /// Hand packets to the kernel one by one instead of in batches.
     pub no_offload: bool,
     pub relays: Relays,
+    /// Also listen for browsers.
+    pub browsers: bool,
 }
 
 /// Streams with media a peer may have open at once. Five seconds of 60 pictures and 47 pieces of
@@ -57,6 +60,7 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
         bind,
         no_offload,
         relays,
+        browsers,
     } = config;
     /// Every connection carries something several times a second, so a vanished peer frees its slot this soon.
     const IDLE: Duration = Duration::from_secs(3);
@@ -84,8 +88,10 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
         .congestion_controller_factory(Arc::new(LossTolerantConfig::default()))
         .enable_segmentation_offload(!no_offload)
         .build();
+    let mut alpns = vec![ALPN.to_vec()];
+    alpns.extend(browsers.then(|| browser::ALPN.to_vec()));
     let mut builder = Endpoint::builder(presets::Minimal)
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(alpns)
         .transport_config(transport)
         .relay_mode(relays.mode())
         .ca_tls_config(relays.tls());
@@ -169,10 +175,17 @@ pub async fn is_located(endpoint: &Endpoint) {
     }
 }
 
+/// Whether an address belongs to this computer, and not to a router in front of it.
+pub fn is_own(ip: IpAddr) -> bool {
+    UdpSocket::bind((ip, 0)).is_ok()
+}
+
 /// With whom a node can have a direct path, by what relays saw of it.
 pub fn reach(report: &NetReport) -> Reach {
-    let is_own = |addr| UdpSocket::bind((addr, 0)).is_ok();
-    if report.global_v4.is_some_and(|addr| is_own(*addr.ip())) {
+    if report
+        .global_v4
+        .is_some_and(|addr| is_own((*addr.ip()).into()))
+    {
         Reach::Open
     } else if report.mapping_varies_by_dest_ipv4 == Some(true) && !report.udp_v6 {
         Reach::Confined

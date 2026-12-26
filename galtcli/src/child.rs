@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
+use galtcore::browser;
 use galtcore::id::PeerId;
 use galtcore::receive::{FORWARD_AGE_US, Violation};
 use galtcore::swarm::{ChildId, HEARTBEAT};
@@ -66,6 +67,8 @@ pub struct Shared {
     /// This node's current path.
     pub path: watch::Receiver<Vec<PeerId>>,
     pub events: mpsc::Sender<Event>,
+    /// Where connections from browsers go.
+    pub browsers: Option<mpsc::Sender<Connection>>,
 }
 
 /// `setup` is held until the child is taken in, to bound the number of strangers.
@@ -78,6 +81,13 @@ pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: OwnedSe
         Ok(Err(error)) => return debug!("handshake failed: {error:#}"),
         Err(_) => return debug!("handshake timed out"),
     };
+    if conn.alpn() == browser::ALPN {
+        if let Some(browsers) = &shared.browsers {
+            // If there are too many, this one is closed.
+            let _ = browsers.try_send(conn);
+        }
+        return;
+    }
     let peer = peer_id(&conn);
     let (commands, receiver) = mpsc::unbounded_channel();
     let heard_us = Arc::new(AtomicU64::new(now_us()));

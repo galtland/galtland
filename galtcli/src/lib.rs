@@ -2,6 +2,7 @@
 
 //! The networked node behind the `galt` command.
 
+pub mod browsers;
 pub mod cache;
 pub mod channel;
 pub mod child;

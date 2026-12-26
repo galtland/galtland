@@ -15,7 +15,7 @@ use galtcore::media::Media;
 use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation, WRONG_CLOCK_US};
 use galtcore::swarm::{Action, ChildId, Millis, ParentId, SILENT, Swarm};
 use galtcore::wire::{Notice, NoticeKind, Request};
-use iroh::endpoint::Incoming;
+use iroh::endpoint::{Connection, Incoming};
 use iroh::{Endpoint, Watcher};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -97,6 +97,8 @@ pub struct Config {
     /// Those that the endpoint was bound with.
     pub relays: Relays,
     pub send_group: GroupSender,
+    /// Takes the connections of browsers, if the endpoint listens for them.
+    pub browsers: Option<mpsc::Sender<Connection>>,
 }
 
 impl Config {
@@ -107,6 +109,7 @@ impl Config {
             slots,
             relays: Relays::default(),
             send_group: Arc::new(|job| Box::pin(send_group(job))),
+            browsers: None,
         }
     }
 }
@@ -254,6 +257,7 @@ impl Node {
             slots,
             relays,
             send_group,
+            browsers,
         } = config;
         let publisher = root.as_ref().map(|root| root.peer);
         let me = PeerId(*endpoint.id().as_bytes());
@@ -265,6 +269,7 @@ impl Node {
             send_group,
             path: path.subscribe(),
             events,
+            browsers,
         };
         let node = Self {
             endpoint: endpoint.clone(),

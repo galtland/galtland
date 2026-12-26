@@ -4,8 +4,9 @@ use std::path::Path;
 
 use anyhow::Context;
 use galtcore::id::RelayId;
+use galtcore::link::Candidate;
 use iroh::tls::CaTlsConfig;
-use iroh::{RelayMode, RelayUrl};
+use iroh::{EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
 
 /// The only relay servers a node contacts. Links and peers name relays by [`RelayId`], which means something only to
 /// a node that has the same relay in its list. So nobody can send a node to a server of their choice.
@@ -44,6 +45,28 @@ impl Relays {
     pub fn url(&self, id: RelayId) -> Option<&RelayUrl> {
         let mut known = self.known.iter();
         known.find(|(known, _)| *known == id).map(|(_, url)| url)
+    }
+
+    /// How to dial a node.
+    pub(crate) fn locate(&self, node: &Candidate) -> anyhow::Result<EndpointAddr> {
+        let id = EndpointId::from_bytes(&node.peer.0).context("no such node can exist")?;
+        let addrs = node.addrs.iter().copied().map(TransportAddr::Ip);
+        // A relay that is not in this list is not contacted, and could not be: only its hash is known.
+        let relay = node.relay.and_then(|relay| self.url(relay));
+        let relay = relay.cloned().map(TransportAddr::Relay);
+        Ok(EndpointAddr::from_parts(id, addrs.chain(relay)))
+    }
+
+    /// Names or addresses of their computers.
+    pub(crate) fn hosts(&self) -> impl Iterator<Item = String> {
+        let hosts = self.known.iter().filter_map(|(_, url)| url.host_str());
+        hosts.map(|host| host.trim_end_matches('.').to_owned())
+    }
+
+    pub(crate) fn tls_client(&self) -> anyhow::Result<noq::rustls::ClientConfig> {
+        Ok(self
+            .tls()
+            .client_config(iroh_relay::tls::default_provider())?)
     }
 
     pub(crate) fn mode(&self) -> RelayMode {

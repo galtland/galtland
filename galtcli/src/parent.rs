@@ -14,8 +14,8 @@ use galtcore::swarm::ParentId;
 use galtcore::wire::{
     ALPN, GROUP_HEADER_LEN, Notice, NoticeKind, Request, Want, decode_group_header,
 };
+use iroh::Endpoint;
 use iroh::endpoint::{Connection, ReadError, RecvStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -71,15 +71,7 @@ async fn connect(
     relays: &Relays,
     to: &Candidate,
 ) -> anyhow::Result<Connection> {
-    let id = EndpointId::from_bytes(&to.peer.0).context("no such node can exist")?;
-    let addrs = to.addrs.iter();
-    let addr = addrs.fold(EndpointAddr::new(id), |addr, ip| addr.with_ip_addr(*ip));
-    // A relay that is not in this node's list is not contacted, and could not be: only its hash is known.
-    let relay = to.relay.and_then(|relay| relays.url(relay));
-    let addr = relay
-        .into_iter()
-        .fold(addr, |addr, url| addr.with_relay_url(url.clone()));
-    timeout(SETUP_TIMEOUT, endpoint.connect(addr, ALPN))
+    timeout(SETUP_TIMEOUT, endpoint.connect(relays.locate(to)?, ALPN))
         .await
         .context("no answer in time")?
         .context("could not connect")

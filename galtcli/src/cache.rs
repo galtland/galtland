@@ -16,6 +16,7 @@ pub type GroupFrames = watch::Receiver<Vec<Frame>>;
 #[derive(Default)]
 pub struct LiveCache {
     state: watch::Sender<State>,
+    arrivals: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -70,6 +71,29 @@ impl LiveCache {
             state.finished |= position.flags.ends_broadcast();
             is_new || state.finished
         });
+        self.arrivals.send_replace(());
+    }
+
+    /// Notifies about every frame.
+    pub fn arrivals(&self) -> watch::Receiver<()> {
+        self.arrivals.subscribe()
+    }
+
+    /// The next frame for somebody who gets one after the other: the oldest group from `start` on that has one more than
+    /// `taken` counts. As on other connections, the rest of a group is given up with the first frame that is too old.
+    pub fn take(&self, start: u64, taken: &mut BTreeMap<u64, u32>) -> Option<Frame> {
+        let state = self.state.borrow();
+        taken.retain(|group, _| state.groups.contains_key(group));
+        state.groups.range(start..).find_map(|(number, group)| {
+            let next = taken.entry(*number).or_insert(0);
+            let frame = group.frames.borrow().get(*next as usize).cloned()?;
+            if frame.position().timestamp_us.saturating_add(FORWARD_AGE_US) < now_us() {
+                *next = u32::MAX;
+                return None;
+            }
+            *next += 1;
+            Some(frame)
+        })
     }
 
     /// Publisher's time up to which the stream is here without a hole. A hole counts until the group after it is the

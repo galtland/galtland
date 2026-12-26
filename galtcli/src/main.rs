@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use data_encoding::HEXLOWER;
+use galtcli::browsers::{self, MAX_BROWSERS};
 use galtcli::cache::LiveCache;
 use galtcli::log::Log;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
@@ -20,10 +21,11 @@ use galtcli::publish::{Publisher, Signal, forward, generate};
 use galtcli::relays::Relays;
 use galtcli::summary::Summary;
 use galtcli::{channel, ingest};
+use galtcore::browser::{Gateway, WebLink};
 use galtcore::frame::Frame;
 use galtcore::id::{PeerId, Track};
 use galtcore::link::{Candidate, Link};
-use iroh::RelayUrl;
+use iroh::{Endpoint, RelayUrl};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
@@ -116,6 +118,11 @@ struct Node {
     /// Contact no relay. Only nodes with public addresses, or on the same network, can then be reached.
     #[arg(long, conflicts_with = "relays")]
     no_relay: bool,
+    /// Serve web browsers too, this many at most, and print what to give them. They pass nothing on, so each takes a slot
+    /// that other nodes could use to pass the stream on. Without a number, two slots are kept for those.
+    #[arg(long, value_name = "SLOTS", num_args = 0..=1, require_equals = true, conflicts_with = "no_relay")]
+    #[arg(value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_BROWSERS)))]
+    browsers: Option<Option<u8>>,
     /// Write a CSV line for each frame, parent and barred peer.
     #[arg(long)]
     log: Option<PathBuf>,
@@ -133,9 +140,85 @@ impl Node {
             bind: self.bind,
             no_offload: self.no_offload,
             relays: authorities.try_fold(relays, |relays, file| relays.with_ca(file))?,
+            browsers: self.browsers.is_some(),
         })
     }
+
+    /// Divides the slots into those for nodes and those for browsers.
+    fn divide(&self, slots: u8) -> anyhow::Result<(u8, u8)> {
+        /// With fewer than two for each node, a tree of them cannot grow.
+        const FOR_NODES: u8 = 2;
+
+        let browsers = match self.browsers {
+            None => 0,
+            Some(None) => slots.saturating_sub(FOR_NODES).min(MAX_BROWSERS),
+            Some(Some(browsers)) => browsers,
+        };
+        anyhow::ensure!(
+            browsers <= slots && (browsers > 0 || self.browsers.is_none()),
+            "the upload is enough for {slots} slots, which leaves too few for browsers. See --upload-kbit"
+        );
+        Ok((slots - browsers, browsers))
+    }
 }
+
+/// Takes part in a broadcast, and serves `slots` browsers as well.
+async fn run_node(
+    endpoint: &Endpoint,
+    mut config: Config,
+    slots: u8,
+    bind: Option<SocketAddr>,
+    cache: Arc<LiveCache>,
+    observe: impl FnMut(Observed<'_>),
+) -> anyhow::Result<()> {
+    /// How long browsers may take to get the end of the broadcast.
+    const LAST_FRAMES: Duration = Duration::from_secs(5);
+
+    if slots == 0 {
+        return node::run(endpoint, config, cache, observe).await;
+    }
+    let (connections, received) = mpsc::channel(16);
+    config.browsers = Some(connections);
+    let gateway = browsers::Config {
+        track: config.track,
+        slots,
+        bind: bind.and_then(|addr| match addr.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        }),
+        relays: config.relays.clone(),
+        root: config.root.clone(),
+    };
+    let own = Gateway {
+        peer: PeerId(*endpoint.id().as_bytes()),
+        relay: home_relay(endpoint),
+    };
+    let root = config.root.as_ref().map(|root| Gateway {
+        peer: root.peer,
+        relay: root.relay,
+    });
+    let link = WebLink {
+        channel: config.track.channel,
+        broadcast: config.track.broadcast,
+        gateways: [own].into_iter().chain(root).collect(),
+    };
+    println!("for browsers: {link}");
+    let mut serving = pin!(browsers::run(endpoint, gateway, cache.clone(), received));
+    let mut node = pin!(node::run(endpoint, config, cache, observe));
+    tokio::select! {
+        result = &mut node => result?,
+        result = &mut serving => {
+            result?;
+            return node.await;
+        }
+    }
+    // Some may be gone without a word.
+    let _ = timeout(LAST_FRAMES, serving).await;
+    Ok(())
+}
+
+/// How long to wait for a relay before printing a link, which has to say where to ask for this node.
+const LOCATE: Duration = Duration::from_secs(10);
 
 // The work fits easily, and waking threads for every packet costs more than it does.
 #[tokio::main(flavor = "current_thread")]
@@ -212,8 +295,6 @@ async fn run_play(args: Watch) -> anyhow::Result<()> {
 }
 
 async fn run_publish(args: Publish) -> anyhow::Result<()> {
-    /// The link has to say where to ask for this node.
-    const LOCATE: Duration = Duration::from_secs(10);
     const STREAM_KEY: &str = "galtland 2026 RTMP stream key";
 
     let Publish {
@@ -261,6 +342,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
             addrs,
         },
     };
+    let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
     println!("{link}");
     let source = match listener {
         None => None,
@@ -298,7 +380,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let cache = Arc::new(LiveCache::default());
     let config = Config {
         relays,
-        ..Config::new(track, None, link.slots(upload_kbit))
+        ..Config::new(track, None, slots)
     };
     let publisher = Publisher::new(key, track, cache.clone(), |frame: &Frame| {
         log.borrow_mut().write(&Observed::Frame(frame));
@@ -314,9 +396,16 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         }
     };
     let (serving, ()) = tokio::join!(
-        node::run(&endpoint, config, cache, |observed| log
-            .borrow_mut()
-            .write(&observed)),
+        run_node(
+            &endpoint,
+            config,
+            for_browsers,
+            node.bind,
+            cache,
+            |observed| {
+                log.borrow_mut().write(&observed);
+            }
+        ),
         publishing,
     );
     endpoint.close().await;
@@ -336,7 +425,11 @@ async fn follow(
     let net = node.net()?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
-    let slots = link.slots(upload_kbit);
+    let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
+    if for_browsers > 0 {
+        // Browsers can only ask for this node at a relay.
+        let _ = timeout(LOCATE, is_located(&endpoint)).await;
+    }
     let track = Track {
         channel: link.channel,
         broadcast: link.broadcast,
@@ -348,7 +441,7 @@ async fn follow(
     };
     let mut summary = Summary::default();
     let result = tokio::select! {
-        result = node::run(&endpoint, config, Arc::default(), |observed| {
+        result = run_node(&endpoint, config, for_browsers, node.bind, Arc::default(), |observed| {
             if let Observed::Frame(frame) = observed {
                 summary.frame(frame.position(), now_us());
                 show(frame);

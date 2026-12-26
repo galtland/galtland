@@ -18,11 +18,21 @@ blake3 = "1.8"
 bytes.workspace = true
 clap.workspace = true
 data-encoding = "2"
+# One data channel to a browser: SCTP, DTLS and ICE. Parts of a WebRTC library that has all three did not get a stream
+# over a link that loses packets.
+dcsctp = "0.1.18"
+dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
+is = "0.12.1"
 galtcore.workspace = true
 iroh.workspace = true
+iroh-relay = { version = "1.7.0", default-features = false }
+n0-future = "0.3.2"
+noq = { version = "1.7.0", default-features = false }
 # Only for its congestion controllers. Must be the version iroh uses.
 noq-proto = { version = "1.7.0", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustix = { version = "1.1", features = ["time"] }
+sha2 = "0.11"
 thiserror = "2"
 tokio.workspace = true
 tracing.workspace = true
