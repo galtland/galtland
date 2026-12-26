@@ -82,8 +82,10 @@ pub struct Rtc {
     /// Of the browser's certificate.
     expected: [u8; 32],
     local: SocketAddr,
-    /// Where the browser is, once there is a path.
+    /// Where the browser is, as far as its checks tell.
     remote: Option<SocketAddr>,
+    /// Whether the browser chose that path, which was then tried both ways.
+    has_path: bool,
     created: Instant,
     is_secure: bool,
     is_open: bool,
@@ -149,6 +151,7 @@ impl Rtc {
             expected: remote.fingerprint,
             local,
             remote: None,
+            has_path: false,
             created: now,
             is_secure: false,
             is_open: false,
@@ -175,9 +178,14 @@ impl Rtc {
         self.ice.state() == IceConnectionState::Disconnected
     }
 
-    /// Where the browser is, if packets go straight to it.
+    /// Where the browser says it is, with a check that only it could make.
     pub fn remote(&self) -> Option<SocketAddr> {
         self.remote
+    }
+
+    /// Whether it is really there.
+    pub fn has_path(&self) -> bool {
+        self.has_path
     }
 
     /// Bytes that wait to be sent for the first time.
@@ -231,6 +239,7 @@ impl Rtc {
             match event {
                 IceAgentEvent::NominatedSend { destination, .. } => {
                     self.remote = Some(destination);
+                    self.has_path = true;
                 }
                 // A check that knew the password came from there. Chromium takes its time to choose a path.
                 IceAgentEvent::DiscoveredRecv { source, .. } if self.end == End::Gateway => {

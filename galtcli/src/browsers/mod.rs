@@ -206,8 +206,8 @@ struct Browsers {
     is_open: bool,
     browsers: BTreeMap<u64, Browser>,
     next: u64,
-    /// Which browser sends from an address, and which one a check of ICE is for.
-    sources: HashMap<SocketAddr, u64>,
+    sources: Sources,
+    /// Which browser a check of ICE is for.
     users: HashMap<String, u64>,
     /// Gateways that announced themselves here, or that the publisher told of.
     known: Vec<Known>,
@@ -223,6 +223,29 @@ struct Known {
     has_slot: bool,
     helper: Option<SocketAddr>,
     until: Instant,
+}
+
+/// Which browser sends from an address.
+#[derive(Default)]
+struct Sources(HashMap<SocketAddr, u64>);
+
+impl Sources {
+    /// Returns whether the address belongs to this browser now. Anybody can pretend to send from somewhere else, but not
+    /// hear the answer, so only a path that was tried both ways can take an address from another browser.
+    fn claim(&mut self, source: SocketAddr, id: u64, has_path: bool) -> bool {
+        let owner = self.0.entry(source).or_insert(id);
+        if has_path {
+            *owner = id;
+        }
+        *owner == id
+    }
+
+    /// Unless the address belongs to another browser by now.
+    fn forget(&mut self, source: SocketAddr, id: u64) {
+        if self.0.get(&source) == Some(&id) {
+            self.0.remove(&source);
+        }
+    }
 }
 
 struct Browser {
@@ -371,7 +394,7 @@ impl Browsers {
             is_open: false,
             browsers: BTreeMap::new(),
             next: 0,
-            sources: HashMap::new(),
+            sources: Sources::default(),
             users: HashMap::new(),
             known: Vec::new(),
             helpers: Vec::new(),
@@ -452,13 +475,12 @@ impl Browsers {
                 break;
             }
         }
-        let source = browser.rtc.remote();
-        if source != browser.source {
-            if let Some(old) = browser.source.take() {
-                self.sources.remove(&old);
-            }
-            self.sources.extend(source.map(|source| (source, id)));
-            browser.source = source;
+        if let Some(source) = browser.rtc.remote()
+            && browser.source != Some(source)
+            && self.sources.claim(source, id, browser.rtc.has_path())
+            && let Some(old) = browser.source.replace(source)
+        {
+            self.sources.forget(old, id);
         }
         // A timer that is overdue waits for a moment, so that none can keep this busy.
         let soon = now + Duration::from_millis(1);
@@ -474,7 +496,7 @@ impl Browsers {
             info!("browser {:?} is gone: {why:#}", browser.peer);
             self.users.remove(&browser.rtc.description().user);
             if let Some(source) = browser.source {
-                self.sources.remove(&source);
+                self.sources.forget(source, id);
             }
         }
     }
@@ -494,9 +516,7 @@ impl Browsers {
         const QUIC: u8 = 0x40;
 
         let is_stun = packet.first().is_some_and(|first| *first < 4);
-        let id = if let Some(id) = self.sources.get(&source) {
-            Some(*id)
-        } else if is_stun {
+        let id = if is_stun {
             if self.is_open
                 && let Some(answer) = discovery::answer_stun(packet, source)
             {
@@ -504,6 +524,8 @@ impl Browsers {
                 return;
             }
             self.asked_by(packet)
+        } else if let Some(id) = self.sources.0.get(&source) {
+            Some(*id)
         } else {
             if packet.first().is_some_and(|first| first & QUIC != 0) {
                 let _ = self.for_quic.try_send((packet.to_vec(), source));
@@ -695,5 +717,23 @@ impl Browsers {
         addrs.dedup();
         addrs.truncate(MAX_CANDIDATES);
         addrs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_takes_the_address_of_another_browser() {
+        let source = ([192, 0, 2, 1], 9).into();
+        let (liar, honest) = (1, 2);
+        let mut sources = Sources::default();
+        assert!(sources.claim(source, liar, false));
+        assert!(!sources.claim(source, honest, false));
+        assert!(sources.claim(source, honest, true));
+        assert!(!sources.claim(source, liar, false));
+        sources.forget(source, liar);
+        assert_eq!(sources.0.get(&source), Some(&honest));
     }
 }
