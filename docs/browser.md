@@ -426,6 +426,19 @@ Without `--browsers`, and with `--no-port-mapping`, no port was ever opened. Nor
 | First frame, s | 2.2 / 4.4 | 3.0 / 4.1 | 6.0 / 6.0 | 9.1 / 9.5 |
 | Frames per second | 30.0 / 29.9 | 30.0 / 29.7 | 30.1 / 29.7 | 31.1 / 30.5 |
 
+### Runs with other seeds
+
+The version with the repair for two paths ran once more with seeds that nobody had used before: `web` and `web-pairs` 54,
+and `web-play`, `web-phone`, `web-touch`, `web-slow` and `ports` 51 all passed. `web-hostile` passed two of four runs, 54
+and 55. The other two, both with seed 54, failed one check each:
+
+- **Nobody stays with a hostile gateway.** A browser with a quarter of a core could not keep up, tried the gateway that
+  holds frames back, left it after 3.4 seconds and stayed with an honest one. The check counts every frame after a
+  certain moment, and this visit crossed it.
+- **First frame within 5 s.** One browser on a phone-class link needed 6.9 s, 3.8 of them to open its connection. That
+  is rare: 1 of 42 connections in these runs took over 2 seconds, and 2 of 120 before the repair, 3.9 s at worst. Lost
+  packets of the handshake are the likely cause. **This is an open defect.**
+
 ### Runs that failed on the way
 
 The figures above are of all runs with the final version. Before it, these failed, of those that ran to a verdict:
