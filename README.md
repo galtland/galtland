@@ -104,12 +104,13 @@ scripts/sim.sh base        # 50 viewers that serve each other
 scripts/sim.sh vanish      # nodes with children fall silent, first one and then five at once
 scripts/sim.sh leeches     # 10 of 50 cannot upload, and join first
 scripts/sim.sh hostile     # 5 of 50 alter, reorder, replay, forge or withhold frames
-scripts/sim.sh hostile-top # the same with two of them next to the publisher: does not always pass yet
+scripts/sim.sh hostile-top # the same with two of them next to the publisher
 scripts/sim.sh pairs       # which routers let two nodes connect directly, and how fast?
 scripts/sim.sh nat         # 20 viewers behind home, carrier-grade and symmetric NAT
 scripts/sim.sh phone       # the same with six phone-class viewers, one of which changes networks
 scripts/sim.sh web         # 10 real browsers behind routers, while two of their gateways vanish
 scripts/sim.sh web-hostile # the same with gateways that cheat, and browsers that attack
+scripts/sim.sh web-crowd   # one address with 50 browsers at a gateway with 4 slots, and people who come later
 scripts/sim.sh web-pairs   # which routers let a browser reach a gateway?
 scripts/sim.sh web-play    # do browsers show the right pictures in time, with the sound that belongs to them?
 scripts/sim.sh web-phone   # the same on a phone's link with a quarter of the speed

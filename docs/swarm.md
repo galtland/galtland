@@ -229,6 +229,17 @@ This can be unfair to other traffic. On a congested link that loses less than 2%
 galtland does not, so it can take more than its share. This was not measured. The rate is bounded only by the stream
 itself, times the number of children.
 
+**Queues.** What loses less than 2% can still keep the queue of a home router full. A node with two children uses 88% of
+its upload, so as soon as they have something to catch up on, it sends as fast as it can for a long time. Then each part
+waits in that queue, and often for a repeat too, at every hop. So a round trip of over 60 ms more than the shortest one
+also counts as congestion, once per round trip. A child that acknowledges late to look like that slows down only what it
+gets itself.
+
+Others can fill the same queue, for example an upload to somewhere else. A node that always gave way to them would send
+next to nothing. So its window never goes below the 128 KiB of the start for this reason, which carry 4.4 Mbit/s with a
+round trip of 240 ms. If somebody else keeps a queue of a whole second full, that is not enough for a stream, and the
+children have to look for another parent. This was not measured.
+
 A connection starts with a window of 128 KiB, since a node takes a child only if it has the upload for it.
 
 ## Measured results
@@ -252,9 +263,31 @@ infinitely late in the delay quantiles. Upload comes from the publisher's networ
 
 ### Acceptance
 
-Measured on 2026-12-25 with three seeds of each scenario. `hostile-top` is `hostile` with two of the five attackers in
-the publisher's slots, one of them the one that withholds everything. `pairs` was measured at the start of each `nat`
-run. `control`, `small`, `tree` and `links` ran before video was added, and were not repeated.
+The present version, with [short queues](#congestion-control), on 2026-12-26. Seconds are the median and the worst of
+the runs. The delay is that of 95% of all frames, and "furthest behind" that of the last frame of the worst viewer:
+
+| Scenario | Passed | Viewers with the full stream | Delay, s | Furthest behind, s | Limits missed |
+|---|---|---|---|---|---|
+| `hostile-top` | 10 of 10 | 45 of 45 | 2.03 / 2.64 | 3.32 / 4.77 | none |
+| `hostile` | 3 of 3 | 45 of 45 | 1.24 / 1.29 | 2.52 / 2.54 | none |
+| `phone` | 3 of 3 | 20 of 20 | 0.87 / 0.95 | 1.40 / 1.45 | none |
+| `nat` | 3 of 3 | 20 of 20 | 0.72 / 0.96 | 1.08 / 1.46 | none |
+| `base` | 3 of 3 | 50 of 50 | 1.07 / 1.08 | 1.63 / 2.06 | none |
+| `vanish` | 3 of 3 | 44 of 44 | 1.55 / 1.89 | 2.86 / 3.29 | none |
+| `leeches` | 3 of 3 | 50 of 50 | 1.15 / 1.18 | 1.64 / 1.66 | none |
+| `small` | 3 of 3 | 2 of 2 | 0.14 / 0.17 | 0.25 / 0.30 | none |
+| `tree` | 3 of 3 | 6 of 6 | 0.37 / 0.56 | 0.62 / 0.83 | none |
+| `control` | 3 of 3 | 0 of 50 | missing | missing | none |
+| `links` | 3 of 3 |  |  |  | none |
+
+In `phone` the phones sent 3.7% of the payload at most, viewers without children took 2.9% of a core at most, and the
+phone that got another network went on after 2.43 seconds at most. The [known limits](#phones) remain, since one run in
+several missed them before.
+
+The rest of this section, up to the attackers, is from the version before, measured on 2026-12-25 with three seeds of
+each scenario. `hostile-top` is `hostile` with two of the five attackers in the publisher's slots, one of them the one
+that withholds everything. `pairs` was measured at the start of each `nat` run. `control`, `small`, `tree` and `links`
+ran before video was added, and were not repeated.
 
 | Scenario | Requirement | Median | Worst | Met |
 |---|---|---|---|---|
@@ -276,7 +309,7 @@ run. `control`, `small`, `tree` and `links` ran before video was added, and were
 | `vanish`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 0.89 s | 0.99 s | yes |
 | `vanish`: 5 such nodes at once | Reported only | 1.67 s | 2.34 s | - |
 | `hostile`: 5 of 50 attack | Honest viewers get the full stream | 45 of 45 | 45 of 45 | yes |
-| `hostile-top` | Reported only: honest viewers with the full stream | 44 of 45 | 41 of 45 | **2 of 3 runs failed** |
+| `hostile-top` | Honest viewers get the full stream | 44 of 45 | 41 of 45 | **2 of 3 runs failed**, [none since](#attackers-next-to-the-publisher) |
 | `hostile` and `hostile-top` | Bad frames used by an honest node | 0 | 0 | yes |
 | `hostile` and `hostile-top` | Children that kept a peer after it attacked them | 0 | 0 | yes |
 | `leeches`: 10 of 50 have no upload and join first | All get the full stream | 50 of 50 | 50 of 50 | yes |
@@ -433,6 +466,11 @@ What a viewer used in the window of `phone`, the worst of its group:
   side on one machine, without a network between, that took a viewer from 1.67% to 1.27% of a core and from 336 to 91
   wakeups per second. Over real links packets arrive one by one, so a phone still wakes about 450 times a second. What
   that costs a battery was not measured.
+- **Most phones acknowledge every second packet all the same.** The QUIC library keeps this setting for each path, and a
+  path that takes over from a relay begins with the default. A few phones sent 1.2 to 1.7% of the payload in place of
+  3.4 to 4.0%, which is what the setting would save, with a tenth of the processor time. The library asks again only
+  if the delay that it asks for changes. Making that follow the round trip was tried: it then asks all the time, and 2
+  of 20 viewers got the full stream. So this takes a change in the library.
 
 **Another network**, in `phone`. 66 seconds after the start of the window one phone gets a new address behind a new
 router, and its old paths are dead. It went on after 1.80, 2.08 and 2.38 seconds. iroh notices after about 0.3 seconds,
@@ -547,61 +585,52 @@ only and the public relays, three starts took 3.02, 3.03 and 3.40 seconds to the
 
 ### Attackers next to the publisher
 
-**This is an open defect: `hostile-top` failed in 2 of its 3 runs, and in 4 of 10 before nodes used relays.** It is
-accepted for now. Its history in short:
+In `hostile-top` two of the five attackers hold both slots of the publisher, so nobody gets anything that did not pass
+through one of them. It used to fail in about every second run, by a few viewers. **Now all 45 honest viewers got the
+full stream in all 10 acceptance runs**, five of them with seeds that the development had not used:
 
-| Version | Runs in which all 45 honest viewers got the full stream |
+| Seed | 1 | 2 | 3 | 4 | 5 | 71 | 72 | 73 | 74 | 75 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Furthest that any honest viewer fell behind, s | 3.53 | 3.16 | 3.34 | 4.77 | 3.93 | 2.78 | 3.20 | 3.56 | 3.30 | 2.61 |
+
+A frame is lost when it is 5 seconds late, so seed 4 had little to spare. A run that fails is still possible.
+
+The program before and the present one ran in turn with nine other seeds. The old one passed 5 of 9, with 44, 30, 39 and
+39 viewers in the other four, and the new one 9 of 9:
+
+| Seed | 305 | 306 | 307 | 308 | 309 | 310 | 311 | 312 | 313 |
+|---|---|---|---|---|---|---|---|---|---|
+| Before, s | 4.39 | lost | 4.18 | 4.91 | 4.10 | lost | lost | lost | 3.87 |
+| Now, s | 3.62 | 3.59 | 3.78 | 2.68 | 3.66 | 3.56 | 3.27 | 3.52 | 4.87 |
+
+What an attack does, and what the change was:
+
+- An attacker loses its slot 0.7 to 2.7 seconds after the signal to attack. Until then nobody below it gets anything.
+  Four to six branches of the tree compete for the two slots, and the others attach to the ends of those that win.
+- That alone costs nobody a frame. But then the whole tree has to catch up, and nodes with two children use 88% of their
+  upload in normal times already. They filled the queues of their own links, lost up to 3% of their packets there, and
+  each part of the stream waited for the queue and for repeats, at every hop. The tree fell behind for ten seconds more.
+- In four runs all viewers together waited 132 seconds for parts that their parent had already, for up to 1.7 seconds
+  over a single hop. With [short queues](#congestion-control) it was 20 seconds.
+
+**What an attacker next to the publisher can still do** is to stop the stream for everybody below it for one or two
+seconds, once for each slot that it gets. It is not trusted more for having behaved: whoever two children accuse loses
+the slot. More attackers than here, or some that come back again and again, were not tried.
+
+Other ideas were tried in the replay below or thought through, and not used:
+
+| Idea | Why not |
 |---|---|
-| Before accusations decided about slots | 0 of 3: only 1, 0 and 0 viewers did. `hostile` with seed 6 failed as well |
-| With the rules for accusations and slots above | 6 of 10, and 3 of 10 when repeated in turn with the version below |
-| With groups sent in parts, during development | 1 of 5: 45, 36, 38, 44 and 44 viewers |
-| With groups sent in parts, acceptance | 6 of 10 |
-| With relays and direct paths, acceptance | 2 of 3: 43, 45 and 45 viewers |
-| With video, first round | 2 of 3: 44, 45 and 45 viewers |
-| With video, acceptance | 1 of 3: 41, 45 and 44 viewers |
-
-The rest of this section is from before nodes used relays. The passes alone do not show that parts help. What they
-change shows in the single viewers. A group used to be reset as a whole when its first frame was 5 seconds old. The
-first failures lost 330 frames that way, all at the ends of groups and 4.0 to 4.8 seconds old. Now a frame is given up
-4.87 seconds after its publication at the earliest. Viewers of `hostile-top` that lost a frame, by the furthest that
-they fell behind in the 20 seconds after the attack:
-
-| Furthest behind | Whole groups expire, 20 runs | Parts expire, 15 runs |
-|---|---|---|
-| Under 4.0 s | 6 of 785 | 0 of 543 |
-| 4.0 to 4.4 s | 25 of 68 | 2 of 58 |
-| 4.4 to 4.8 s | 21 of 26 | 3 of 29 |
-| Over 4.8 s | 21 of 21 | 34 of 45 |
-
-Frames are now lost because they really are 5 seconds late, and no deadline can help with that. Why some are:
-
-- An attacker loses its slot 0.7 to 2.1 seconds after the attack begins, 1.6 in the median. Until then nobody below it
-  gets anything.
-- Four to six branches of the tree then compete for the two slots. In the ten acceptance runs 19 branches won one and
-  30 did not. Those without attach to the ends of the others. Of the viewers in the first kind 2 of 190 lost frames, in
-  the second 19 of 260.
-- A viewer is 0.9 seconds behind before the attack in the median, and 1.5 at the 90th percentile. In the failed runs the
-  worst viewers then fell 4.8 to 6.9 seconds behind.
-- A node with two children uses 88% of its upload, so a branch makes up only 0.14 to 0.21 seconds per second.
-
-What the two remaining ideas would have to achieve. Neither was tried.
-
-- **In general**: no viewer may fall more than 4.8 seconds behind. The worst one has to gain 2.1 seconds.
-- **A spare slot at the publisher.** Two copies take 8.6 of its 12 Mbit/s. What is left carries 78% of a third, so a
-  third child would fall behind by 0.22 seconds per second. That is bearable for a few seconds only. One spare slot also
-  serves only one of about three branches that go without. A slot for all five would take 21.6 Mbit/s. And even
-  with that, 2 of the 4 failed runs would have failed, because a viewer in a branch with a slot lost frames too.
-- **Two parents at once.** Every path begins at one of the publisher's two children, and here both are hostile. A second
-  parent therefore brings nothing until a slot is won back. It would have to come with more than two children of the
-  publisher, for example four that get half of the stream each, at the same upload. Attackers in two of the four slots
-  must then not hold the same half. A viewer that loses one half needs 2.2 Mbit/s more from its other parent, which has
-  1.4 to spare.
+| Give up a silent parent after 0.5 s in place of 0.7 | Gains 0.13 to 0.2 seconds. An honest new parent may need longer for its first frame |
+| A late node borrows missing parts from others | Gains 0.5 seconds at best, costs data, and others lose frames if many borrow |
+| More children of the publisher, each with a part of the stream | A third whole copy does not fit in its upload. Parts of the stream need another protocol |
+| Trials before somebody may be next to the publisher | An attacker behaves for as long as it is tried |
 
 The tests of the decision logic replay the attack on simulated trees, with every pair of behaviours in the publisher's
 slots. None of the 440 trees in the test loses a frame. On 1760 others, not used while the rules were written, 12 did.
 In 10 of those it was a single node, which searched for too long. With a third attacker right below the publisher's
-children it was 22 of 1600. These tests send frames without the losses and streams of a real link, so they are more
-favourable than the simulator.
+children it was 22 of 1600. These tests send frames without the losses and queues of a real link, so they do not show
+what short queues change.
 
 ### Earlier acceptance rounds
 
@@ -711,7 +740,8 @@ over all versions it was seen once, with 2.22 seconds.
   simulated links on one machine, with one shared clock and over IPv4. The routers there are models of common kinds.
 - A real phone, its battery, and mobile operating systems, which stop programs in the background.
 - Routers that open a port on request (UPnP and the like). Nodes do not ask for it.
-- How fairly the congestion controller shares a link with other traffic.
+- How fairly the congestion controller shares a link with other traffic, and what a queue that others keep full does to
+  the stream.
 - More than 50 viewers, viewers that keep coming and going, and links whose capacity changes.
 - That a parent ends a session whose path stops being direct. No small test covers it, since that takes a network where
   paths change. A build in which neither side notices fails `phone`, with a gap of 3.45 seconds.

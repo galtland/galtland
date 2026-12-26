@@ -143,13 +143,23 @@ gateways to be named as often, and a browser always asks those of its link in tu
 | What | Limit |
 |---|---|
 | Browsers served at once | `--browsers`, 32 at most |
-| Browsers still finding a path | 16, for 8 seconds each. They take no slot |
-| Introductions at once | bounded, with 10 messages and 10 seconds each |
-| Offers, which cost a signature each | 30 per second |
+| Browsers still finding a path | 128, for 8 seconds each. They take no slot. One more takes the place of the oldest at the address that has the most |
+| Introductions at once | 64, with 10 messages and 10 seconds each. One more ends the oldest |
+| Offers | 100 per second. The handshake, which costs a few signatures, comes later, and only if there is a slot for that address |
 | Data sent but not confirmed | 4 MiB, and then the browser has 8 seconds |
 | Data waiting in a connection's queue | 64 KiB |
 | Packets read | 60,000 per second, and for each browser 100 per second plus one for each packet sent to it |
 | Messages from a browser | two kinds, of fixed length. Any other ends the connection |
+
+**Who gets a slot.** When all are taken, somebody new gets the slot of another browser if that one's address has at
+least two more than the address of the new one. The address with the most slots gives one up, and the last to come
+leaves. Keys are free, and addresses are not. There is no fixed number for each address, because many honest people
+share the one of their carrier: they can fill a gateway that nobody else wants.
+
+A gateway knows an address only from packets that came directly, and only once the other side answered from there.
+Nothing that comes through a relay shows it. Until then all browsers count as one address. That is why somebody behind a
+shared address can be told that there is a slot, and then not get it. The page goes on with another gateway, as with any
+that fails.
 
 One task does all of this, so browsers together never use more than one core of a gateway.
 
@@ -179,9 +189,15 @@ gateway never bars anybody for what a browser did. It can:
 
 - spoil one attempt of somebody else to connect, if it can forge sender addresses and guess the port of that browser at
   the right moment. The page tries again from another port;
-- take slots. Keys are free, so one attacker can be many browsers, and hold every slot of a gateway for as long as it
-  really receives the stream. Slots for nodes are not affected;
-- fill the places for browsers that are still finding a path, so that others have to try again;
+- take slots that nobody else wants, for as long as it really receives the stream. One attacker can be many browsers,
+  but each newcomer from another address takes a slot from it until it has only one. To hold all slots against them it
+  needs as many addresses as there are slots. Slots for nodes are not affected;
+- make somebody leave who shares an address with others that watch at the same gateway: each address that it has gets a
+  slot from the address with the most. Whoever leaves goes on with another gateway;
+- hide a gateway. One without a free slot is not named to other browsers, even if it would make room for them. Those
+  with a link to it still get in;
+- make others try again to find a path, if it makes far more than 100 offers or introductions a second. A relay does not
+  say from where these come, so only the relay could limit them for each address;
 - make the gateway send a few connection checks to addresses that it names;
 - cost the relay traffic with introductions, 5 to 11 MB in 24 seconds in the runs below.
 
@@ -353,6 +369,32 @@ Then an attacker turns on the helper: some of it takes the stream without confir
 away, and some floods the socket. An eleventh browser joins in the middle of that and knows only the gateway under
 attack.
 
+In `web-crowd` one computer with one address is 50 browsers at a gateway with a public address and four slots. Whoever
+of them finds a slot watches as a viewer does, and all others offer and stay away, again and again. After twelve seconds
+Chromium comes, and 20 seconds later Firefox, each from a home of its own. **Both watched in each of 5 runs, at 30
+frames per second, after 3.2 seconds in the median and 4.1 at worst.** The limit is 10 seconds. The gateway took 11% of
+a core and 38 MB at most. With the version before, which had no limit for an address, neither got a frame.
+
+The runs of the present version, on 2026-12-26. In the one that failed, a browser on a phone's link needed 5.3 seconds,
+2.6 of them for the first answer through the relay. That is the [rare defect](#runs-with-other-seeds) known before, and
+still open:
+
+| Scenario | Passed | Limits missed |
+|---|---|---|
+| `ports` | 3 of 3 | none |
+| `web` | 2 of 3 | seed 1: first frame within 5 s |
+| `web-hostile` | 3 of 3 | none |
+| `web-crowd` | 5 of 5 | none |
+| `web-pairs` | 3 of 3 | none |
+| `web-play` | 3 of 3 | none |
+| `web-phone` | 3 of 3 | none |
+| `web-touch` | 3 of 3 | none |
+| `web-slow` | 3 of 3 | none |
+
+In `web-hostile` no browser stayed longer than 9.0 seconds with gateways that cheat. The limit is 16, since the page
+judges a gateway every 8 seconds and leaves it after twice that at the latest. The figures below are from the version
+before.
+
 | Check | Limit | `web` | `web-hostile` |
 |---|---|---|---|
 | Runs that passed | all | 3 of 3 | 3 of 3 |
@@ -434,7 +476,7 @@ and 55. The other two, both with seed 54, failed one check each:
 
 - **Nobody stays with a hostile gateway.** A browser with a quarter of a core could not keep up, tried the gateway that
   holds frames back, left it after 3.4 seconds and stayed with an honest one. The check counts every frame after a
-  certain moment, and this visit crossed it.
+  certain moment, and this visit crossed it. Since then the check is how long anybody stays.
 - **First frame within 5 s.** One browser on a phone-class link needed 6.9 s, 3.8 of them to open its connection. That
   is rare: 1 of 42 connections in these runs took over 2 seconds, and 2 of 120 before the repair, 3.9 s at worst. Lost
   packets of the handshake are the likely cause. **This is an open defect.**
@@ -506,10 +548,10 @@ The scenarios for nodes, with nobody using a browser. The limits are those of [t
 - **`hostile`**: with seed 2 one of the five attackers had no child when it turned, so that its attack was not tried,
   which counts as a failure. Nobody kept a hostile peer, and no bad frame was played. The same seed passed three more
   times.
-- **`hostile-top`** does not always pass, as before. To see whether it got worse, three programs ran in turn, three
-  times with each seed: the one before browsers passed 4 of 9 runs, with 16 of 45 viewers at worst, the one with the
-  first gateway 3 of 9 with 37 at worst, and this one 7 of 9 with 33 at worst. In three more runs of this one, one
-  passed, and the worst had 14.
+- **`hostile-top`** did not always pass then. [It does since](swarm.md#attackers-next-to-the-publisher). To see whether
+  it got worse, three programs ran in turn, three times with each seed: the one before browsers passed 4 of 9 runs, with
+  16 of 45 viewers at worst, the one with the first gateway 3 of 9 with 37 at worst, and this one 7 of 9 with 33 at
+  worst. In three more runs of this one, one passed, and the worst had 14.
 
 ## IPv6
 
