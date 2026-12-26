@@ -103,6 +103,7 @@ scripts/sim.sh tree        # 6 viewers that serve each other: a quick check
 scripts/sim.sh base        # 50 viewers that serve each other
 scripts/sim.sh vanish      # nodes with children fall silent, first one and then five at once
 scripts/sim.sh leeches     # 10 of 50 cannot upload, and join first
+scripts/sim.sh farther     # routes get 100 ms longer in mid-stream
 scripts/sim.sh hostile     # 5 of 50 alter, reorder, replay, forge or withhold frames
 scripts/sim.sh hostile-top # the same with two of them next to the publisher
 scripts/sim.sh pairs       # which routers let two nodes connect directly, and how fast?

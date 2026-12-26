@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use crate::host::HostProbe;
 use crate::limits::{Cgroups, Limited, Usage};
 use crate::measure::{DEADLINE_US, NodeLog};
-use crate::network::{Access, Link, Network, Traffic, silence, traffic};
+use crate::network::{Access, Link, Network, Traffic, restore, silence, traffic};
 use crate::relay::Relay;
 use crate::report::{Observations, Relayed, Roamed, Silenced, judge};
 use crate::{Verdict, now_us};
@@ -78,6 +78,8 @@ pub struct Scenario {
     phones: bool,
     /// How many seconds after the measured window opens one of the phones changes to another network.
     roams_at: Option<u64>,
+    /// How much longer the way to and from each viewer gets in the middle of the window, as after a change of route.
+    detour_ms: u32,
     /// Whether the full-stream check must fail instead.
     pub is_control: bool,
 }
@@ -124,7 +126,16 @@ impl Scenario {
             routers: &[],
             phones: false,
             roams_at: None,
+            detour_ms: 0,
             is_control: false,
+        }
+    }
+
+    /// `base` on routes that get longer. A round trip between two viewers then takes 100 ms more.
+    pub fn farther() -> Self {
+        Self {
+            detour_ms: 25,
+            ..Self::base()
         }
     }
 
@@ -174,7 +185,11 @@ impl Scenario {
 
     /// Whether delay is judged. The owner's limit is for swarms where everyone does their part.
     pub fn judges_delay(&self) -> bool {
-        !self.is_control && self.leeches == 0 && !self.hostile && !self.disturbs_window()
+        !self.is_control
+            && self.leeches == 0
+            && !self.hostile
+            && self.detour_ms == 0
+            && !self.disturbs_window()
     }
 
     /// Whether nodes go silent while the full stream is measured.
@@ -499,6 +514,7 @@ pub async fn run(
     const JOIN_GRACE: Duration = Duration::from_secs(10);
     /// Second of the measured window in which peers turn hostile. Until then the swarm comes to depend on them.
     const TURN_AT: u64 = 5;
+    const DETOUR_AT: u64 = 20;
     /// More than turn, because it takes children to attack. All are honest until then.
     const CAN_TURN: usize = 4 * BEHAVIOURS.len();
     /// The publisher's children are among the first to join.
@@ -633,6 +649,16 @@ pub async fn run(
         if let Some((_, which)) = plan.filter(|(at, _)| *at <= second) {
             silenced.push(silence_parents(&viewers, &silenced, *which, &mut random).await?);
             plan = plans.next();
+        }
+        if scenario.detour_ms > 0 && second == DETOUR_AT {
+            for viewer in &viewers {
+                let delay_ms = viewer.link.delay_ms + scenario.detour_ms;
+                let link = Link {
+                    delay_ms,
+                    ..viewer.link
+                };
+                restore(&viewer.device, link).await?;
+            }
         }
         if scenario.roams_at == Some(second) {
             let phones = (0..viewers.len()).filter(|index| viewers[*index].is_phone);

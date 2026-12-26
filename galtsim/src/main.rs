@@ -74,6 +74,8 @@ enum Name {
     Phone,
     /// 10 of the 50 viewers have no upload to give and join first.
     Leeches,
+    /// Routes get longer in mid-stream.
+    Farther,
     /// 5 of the 50 viewers alter, reorder, replay, forge and withhold.
     Hostile,
     /// The same, with two of the 5 in the publisher's slots.
@@ -164,6 +166,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Name::Phone => swarm::run(&Scenario::phone(), seed, &galt, &dir).await?,
         Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
+        Name::Farther => swarm::run(&Scenario::farther(), seed, &galt, &dir).await?,
         Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
         Name::HostileTop => swarm::run(&Scenario::hostile_top(), seed, &galt, &dir).await?,
         Name::WebPlay | Name::WebPhone => {

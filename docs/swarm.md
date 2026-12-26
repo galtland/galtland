@@ -235,10 +235,11 @@ waits in that queue, and often for a repeat too, at every hop. So a round trip o
 also counts as congestion, once per round trip. A child that acknowledges late to look like that slows down only what it
 gets itself.
 
-Others can fill the same queue, for example an upload to somewhere else. A node that always gave way to them would send
-next to nothing. So its window never goes below the 128 KiB of the start for this reason, which carry 4.4 Mbit/s with a
-round trip of 240 ms. If somebody else keeps a queue of a whole second full, that is not enough for a stream, and the
-children have to look for another parent. This was not measured.
+Not every long round trip is a queue that this node can shorten. Others can fill it, for example with an upload to
+somewhere else, and a route can get longer for good, as when a phone moves on. The library remembers the shortest round
+trip for as long as the path lives, so the node cannot tell. Therefore a queue alone never takes a sender below one
+stream, 4.8 Mbit/s at the round trip of the moment, and a window that is smaller than that grows in spite of a queue.
+Two children at this rate leave room on a link that has just enough for them, so a queue of their own does get shorter.
 
 A connection starts with a window of 128 KiB, since a node takes a child only if it has the upload for it.
 
@@ -263,8 +264,9 @@ infinitely late in the delay quantiles. Upload comes from the publisher's networ
 
 ### Acceptance
 
-The present version, with [short queues](#congestion-control), on 2026-12-26. Seconds are the median and the worst of
-the runs. The delay is that of 95% of all frames, and "furthest behind" that of the last frame of the worst viewer:
+With the first form of [short queues](#congestion-control), on 2026-12-26. What changed since is
+[below](#runs-with-other-seeds). Seconds are the median and the worst of the runs. The delay is that of 95% of all
+frames, and "furthest behind" that of the last frame of the worst viewer:
 
 | Scenario | Passed | Viewers with the full stream | Delay, s | Furthest behind, s | Limits missed |
 |---|---|---|---|---|---|
@@ -462,15 +464,13 @@ What a viewer used in the window of `phone`, the worst of its group:
   time. Two in a minute can go over the limit of 1.15. On five other seeds with six network changes each, phones
   received 1.130 at most and sent 4.8%.
 - Memory is the peak of what the process had in RAM.
-- The program runs on one thread, and asks for an acknowledgement of every tenth packet instead of every second. Side by
-  side on one machine, without a network between, that took a viewer from 1.67% to 1.27% of a core and from 336 to 91
-  wakeups per second. Over real links packets arrive one by one, so a phone still wakes about 450 times a second. What
-  that costs a battery was not measured.
-- **Most phones acknowledge every second packet all the same.** The QUIC library keeps this setting for each path, and a
-  path that takes over from a relay begins with the default. A few phones sent 1.2 to 1.7% of the payload in place of
-  3.4 to 4.0%, which is what the setting would save, with a tenth of the processor time. The library asks again only
-  if the delay that it asks for changes. Making that follow the round trip was tried: it then asks all the time, and 2
-  of 20 viewers got the full stream. So this takes a change in the library.
+- The program runs on one thread. A phone wakes about 450 times a second. What that costs a battery was not measured.
+- **Phones acknowledge every second packet.** Every tenth would do, and took a viewer from 1.67% to 1.27% of a core side
+  by side on one machine. `galt` asked for that until 2026-12-26. It no longer does: with this setting the QUIC library
+  can panic after losses while a connection begins ([noq 957](https://github.com/n0-computer/noq/issues/957)), which no
+  run here has shown. It also forgot the setting on each path that took over from a relay ([noq
+  953](https://github.com/n0-computer/noq/issues/953)), so most phones sent 3.4 to 4.0% of the payload with it as well,
+  and only a few 1.2 to 1.7%.
 
 **Another network**, in `phone`. 66 seconds after the start of the window one phone gets a new address behind a new
 router, and its old paths are dead. It went on after 1.80, 2.08 and 2.38 seconds. iroh notices after about 0.3 seconds,
@@ -684,9 +684,24 @@ A review ran the same program with seeds that its development had not used: `nat
   had sent none: the attacker next to the publisher had cut it off just before the frame that it spoils, and its two
   children had left it for that reason. The check does not know this case. It can fail wrongly, but not pass wrongly.
 
-The slowest first frames came after 12.1 seconds in `nat` 52 and 12.0 in `phone` 52. The longest gap for another
-network was 2.06 seconds, and below a silent node 0.94. At first `phone` did not start on a machine that also has the
-older kind of cgroups, which the simulator now handles.
+**Of the version with short queues**, a review let all routes get longer in mid-stream, which no scenario had done. In
+the first form of the rule a sender then stayed at 90 KiB for good. The way to and from each viewer took longer from
+second 20 on, which adds four times as much to a round trip between two viewers. Viewers with the full stream, of 50:
+
+| Longer by | Seed | Before short queues | First form | Now |
+|---|---|---|---|---|
+| 25 ms | 81 | 50 | **0** | 50 |
+| 25 ms | 82 | 50 | not run | 50 |
+| 50 ms | 81 | 47 | **0** | 42 |
+| 50 ms | 82 | 50 | not run | 45 |
+
+The first of these is a scenario now, `farther`. **When all routes get 200 ms longer at once, a few viewers more lose
+frames than without the rule.** With the rule as it is now, `hostile-top` passed with seeds 81, 306, 310, 311 and 312,
+of which the version before short queues had failed the last four, and `phone` with seeds 1 to 3.
+
+The slowest first frames of the older review came after 12.1 seconds in `nat` 52 and 12.0 in `phone` 52. The longest gap
+for another network was 2.06 seconds, and below a silent node 0.94. At first `phone` did not start on a machine that
+also has the older kind of cgroups, which the simulator now handles.
 
 ### Delay by distance from the publisher
 
@@ -742,6 +757,7 @@ over all versions it was seen once, with 2.22 seconds.
 - Routers that open a port on request (UPnP and the like). Nodes do not ask for it.
 - How fairly the congestion controller shares a link with other traffic, and what a queue that others keep full does to
   the stream.
+- `farther` with a phone, or with only a few routes that change.
 - More than 50 viewers, viewers that keep coming and going, and links whose capacity changes.
 - That a parent ends a session whose path stops being direct. No small test covers it, since that takes a network where
   paths change. A build in which neither side notices fails `phone`, with a gap of 3.45 seconds.
