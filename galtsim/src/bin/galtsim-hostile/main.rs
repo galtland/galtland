@@ -42,6 +42,9 @@ struct Cli {
     /// Attack this gateway as many browsers, instead of being a node.
     #[arg(long)]
     attack: Option<WebLink>,
+    /// Be so many browsers that watch there and take all the room, instead of trying different attacks.
+    #[arg(long)]
+    crowd: Option<usize>,
     #[arg(long = "relay")]
     relays: Vec<RelayUrl>,
     #[arg(long)]
@@ -80,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         turn,
         gateway,
         attack: target,
+        crowd,
         relays,
         relay_ca,
         log,
@@ -89,7 +93,10 @@ async fn main() -> anyhow::Result<()> {
     let mut authorities = relay_ca.iter();
     let relays = authorities.try_fold(Relays::new(relays), |relays, file| relays.with_ca(file))?;
     if let Some(target) = target {
-        return browsers::attack(target, relays).await;
+        return match crowd {
+            Some(count) => browsers::crowd(target, relays, count).await,
+            None => browsers::attack(target, relays).await,
+        };
     }
     let endpoint = bind(NetConfig {
         no_offload,

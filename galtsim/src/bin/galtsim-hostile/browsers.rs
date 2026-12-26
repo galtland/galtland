@@ -4,28 +4,77 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use galtcli::browsers::client::{Browser, Talk};
 use galtcli::browsers::rtc::Identity;
 use galtcli::relays::Relays;
-use galtcore::browser::{Ask, Gateway, Reply, Up, WebLink};
+use galtcore::browser::{Ask, CONFIRM_EVERY, Gateway, Reply, Up, WebLink};
 use galtcore::id::Track;
 use galtcore::random::Random;
 use tokio::net::UdpSocket;
 use tokio::task::LocalSet;
-use tokio::time::{MissedTickBehavior, interval, sleep};
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
-/// Attacks the first gateway of the link until it is stopped. All of these have new keys each time.
-pub async fn attack(target: WebLink, relays: Relays) -> anyhow::Result<()> {
-    const EACH: usize = 6;
-
+/// The first gateway of a link, and what to ask it for.
+fn aim(target: &WebLink) -> anyhow::Result<(Gateway, Track)> {
     let track = Track {
         channel: target.channel,
         broadcast: target.broadcast,
         track: 0,
     };
-    let Some(gateway) = target.gateways.first().copied() else {
-        anyhow::bail!("no gateway in the link");
-    };
+    let gateway = target.gateways.first().context("no gateway in the link")?;
+    Ok((*gateway, track))
+}
+
+/// Watches as so many browsers, until it is stopped. Whoever finds no slot is in the way of others who look for a path,
+/// and tries again. All have new keys each time.
+pub async fn crowd(target: WebLink, relays: Relays, count: usize) -> anyhow::Result<()> {
+    let (gateway, track) = aim(&target)?;
+    let crowd = LocalSet::new();
+    for _ in 0..count {
+        let relays = relays.clone();
+        crowd.spawn_local(async move {
+            loop {
+                let _ = watch(&relays, gateway, track).await;
+                let _ = offer_and_wait(&relays, gateway).await;
+                sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+    crowd.await;
+    Ok(())
+}
+
+/// Takes the stream as a viewer does.
+async fn watch(relays: &Relays, gateway: Gateway, track: Track) -> anyhow::Result<()> {
+    const PATIENCE: Duration = Duration::from_secs(3);
+
+    let connects = Browser::connect(relays, gateway, track);
+    let mut browser = timeout(PATIENCE, connects).await??;
+    browser.say(Up::Start(None))?;
+    let (mut taken, mut confirmed) = (0, 0);
+    loop {
+        taken += timeout(PATIENCE, browser.message()).await??.len() as u64;
+        if taken - confirmed >= CONFIRM_EVERY {
+            confirmed = taken;
+            browser.say(Up::Confirm(taken))?;
+        }
+    }
+}
+
+async fn offer_and_wait(relays: &Relays, gateway: Gateway) -> anyhow::Result<()> {
+    let mut talk = Talk::begin(relays, gateway).await?;
+    let offer = Identity::generate()?.describe(&[6; 32]);
+    talk.ask(Ask::Offer(offer)).await?;
+    talk.conn.closed().await;
+    Ok(())
+}
+
+/// Attacks the first gateway of the link until it is stopped. All of these have new keys each time.
+pub async fn attack(target: WebLink, relays: Relays) -> anyhow::Result<()> {
+    const EACH: usize = 6;
+
+    let (gateway, track) = aim(&target)?;
     let attackers = LocalSet::new();
     for _ in 0..EACH {
         let of_greedy = relays.clone();

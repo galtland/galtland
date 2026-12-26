@@ -31,6 +31,8 @@ pub enum Scenario {
 
 const FIRST_FRAME_MS: u64 = 5_000;
 const LONGEST_GAP_MS: u64 = 5_000;
+/// The page judges a gateway every 8 s, so it knows after twice that at the latest.
+const LONGEST_STAY_MS: u64 = 16_000;
 /// Of one core.
 const CHECKING_PERCENT: f64 = 10.0;
 /// Of what all browsers received in the steady time. Nodes and gateways keep in touch through the relay.
@@ -67,8 +69,8 @@ struct BrowserReport {
     peak_memory_mb: u64,
     /// The longest time without a new frame after each trouble, if it concerned this browser.
     gaps_ms: Vec<Option<u64>>,
-    /// Who served it after the steady time, or in the last seconds if it came late, and whom it barred.
-    served_late_by: BTreeSet<String>,
+    /// The longest that a hostile gateway served it, beside others or not.
+    hostile_stay_ms: u64,
     /// Whom it left for another during the steady time.
     left_in_steady_time: BTreeSet<String>,
     served_in_steady_time: BTreeSet<String>,
@@ -264,6 +266,10 @@ pub async fn run(
         gateway.stop_counting()?;
     }
 
+    let hostile: BTreeSet<String> = gateways[..hostile_count]
+        .iter()
+        .map(|gateway| anyhow::Ok(gateway.log()?.peer))
+        .collect::<anyhow::Result<_>>()?;
     let seconds = STEADY.as_secs_f64();
     let mut reports = Vec::new();
     for (index, (browser, is_slow)) in browsers.iter_mut().enumerate() {
@@ -280,11 +286,6 @@ pub async fn run(
             })
         };
         let is_late = index == LATECOMER;
-        let settled_ms = if is_late {
-            now_ms() - 5_000
-        } else {
-            steady_ms.end
-        };
         let gap = |(span, peer): &(Range<u64>, Option<String>)| {
             let concerns = match peer {
                 Some(peer) => serving_at(&seen, span.start).as_ref() == Some(peer),
@@ -314,10 +315,7 @@ pub async fn run(
             wakeups_per_s: after.wakeups.saturating_sub(before.wakeups) as f64 / seconds,
             peak_memory_mb: after.peak_memory_kb >> 10,
             gaps_ms: troubles.iter().map(gap).collect(),
-            served_late_by: arrivals(&seen)
-                .filter(|(at, _)| *at >= settled_ms)
-                .map(|(_, peer)| peer.clone())
-                .collect(),
+            hostile_stay_ms: longest_stay_ms(&seen, &hostile),
             served_in_steady_time: arrivals(&seen)
                 .filter(|(at, _)| steady_ms.contains(at))
                 .map(|(_, peer)| peer.clone())
@@ -358,10 +356,6 @@ pub async fn run(
     } else {
         BTreeSet::new()
     };
-    let hostile: BTreeSet<String> = gateways[..hostile_count]
-        .iter()
-        .map(|gateway| anyhow::Ok(gateway.log()?.peer))
-        .collect::<anyhow::Result<_>>()?;
     let lossy = BTreeSet::from([gateways[hostile_count].log()?.peer]);
     for node in gateways.iter_mut().chain([&mut publisher, &mut attacker]) {
         node.stop().await?;
@@ -410,7 +404,7 @@ pub async fn run(
         ),
         (
             "nobody stays with a hostile gateway",
-            of_all(&|r| r.served_late_by.is_disjoint(&hostile)),
+            of_all(&|r| r.hostile_stay_ms <= LONGEST_STAY_MS),
         ),
         (
             "nobody leaves an honest gateway while all is well",
@@ -500,6 +494,21 @@ fn arrivals(reports: &[Report]) -> impl Iterator<Item = &(u64, String)> {
 fn serving_at(reports: &[Report], at_ms: u64) -> Option<String> {
     let before = arrivals(reports).filter(|(at, _)| *at <= at_ms).last();
     before.map(|(_, peer)| peer.clone())
+}
+
+/// The longest time in which these gateways sent new frames, with no pause as long as a trial of another one.
+fn longest_stay_ms(reports: &[Report], gateways: &BTreeSet<String>) -> u64 {
+    const PAUSE_MS: u64 = 5_000;
+
+    let (mut begun, mut last, mut longest) = (0, 0, 0);
+    for (at, _) in arrivals(reports).filter(|(_, peer)| gateways.contains(peer)) {
+        if *at > last + PAUSE_MS {
+            begun = *at;
+        }
+        last = *at;
+        longest = longest.max(last - begun);
+    }
+    longest
 }
 
 /// The longest time within `span` without a new frame.

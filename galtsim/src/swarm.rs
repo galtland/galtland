@@ -414,6 +414,11 @@ impl Node {
         self.stderr.text().matches("a relay introduced").count()
     }
 
+    /// How many browsers got a slot here so far.
+    pub fn browsers_served(&self) -> usize {
+        self.stderr.text().matches("serving browser").count()
+    }
+
     fn save(&self) -> anyhow::Result<()> {
         fs::write(self.path.with_extension("csv"), self.log_text())?;
         fs::write(self.path.with_extension("err"), self.stderr.text())?;

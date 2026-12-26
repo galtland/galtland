@@ -92,6 +92,8 @@ enum Name {
     Web,
     /// The same, with gateways that forge and alter, and hostile browsers at the others.
     WebHostile,
+    /// One computer that is fifty browsers, at a gateway with four slots, and people who come later.
+    WebCrowd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -177,6 +179,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::WebSlow => web::slow(&galt, &page, &dir).await?,
         Name::WebPairs => web::pairs(seed, &galt, &page, &dir).await?,
         Name::Web => web::run(web::Scenario::Vanish, seed, &galt, &page, &dir).await?,
+        Name::WebCrowd => web::crowd(seed, &galt, &page, &dir).await?,
         Name::WebHostile => web::run(web::Scenario::Hostile, seed, &galt, &page, &dir).await?,
     };
     let result = serde_json::json!({
