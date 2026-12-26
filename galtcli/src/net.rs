@@ -36,7 +36,7 @@ pub enum SessionError {
     Lost(#[from] anyhow::Error),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct NetConfig {
     /// Listen only here instead of on every interface.
     pub bind: Option<SocketAddr>,
@@ -45,6 +45,20 @@ pub struct NetConfig {
     pub relays: Relays,
     /// Also listen for browsers.
     pub browsers: bool,
+    /// Bits per second of the stream that connections are for.
+    pub bitrate: u32,
+}
+
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self {
+            bind: None,
+            no_offload: false,
+            relays: Relays::default(),
+            browsers: false,
+            bitrate: 4_000_000,
+        }
+    }
 }
 
 /// Streams with media a peer may have open at once. Five seconds of 60 pictures and 47 pieces of
@@ -60,6 +74,7 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
         no_offload,
         relays,
         browsers,
+        bitrate,
     } = config;
     /// Every connection carries something several times a second, so a vanished peer frees its slot this soon.
     const IDLE: Duration = Duration::from_secs(3);
@@ -81,7 +96,7 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
         .max_concurrent_bidi_streams(1u8.into())
         .max_concurrent_uni_streams(MAX_STREAMS.into())
         .receive_window(MAX_UNREAD.into())
-        .congestion_controller_factory(Arc::new(LossTolerantConfig::default()))
+        .congestion_controller_factory(Arc::new(LossTolerantConfig::new(bitrate)))
         .enable_segmentation_offload(!no_offload)
         .build();
     let mut alpns = vec![ALPN.to_vec()];

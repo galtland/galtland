@@ -19,28 +19,52 @@ use noq_proto::congestion::CubicConfig;
 #[derive(Debug)]
 pub struct LossTolerantConfig {
     cubic: Arc<CubicConfig>,
+    least: Least,
 }
 
-/// A tenth of a second at 10 Mbit/s, or two large first frames. A node takes a child only if its upload has room for one
-/// more copy, so there is no rate to find out from next to nothing. Starting there put every new child about a second
+/// What a queue never slows the sender down below.
+#[derive(Clone, Copy, Debug)]
+struct Least {
+    window: f64,
+    /// Bytes per second of the round trip.
+    rate: f64,
+}
+
+/// The stream that the numbers below were measured with. For others they grow and shrink with it: many small streams
+/// with room for a large one each would fill any queue.
+const USUAL_BITRATE: u32 = 4_000_000;
+/// A quarter of a second of the stream, or two large first frames. A node takes a child only if its upload has room for
+/// one more copy, so there is no rate to find out from next to nothing. Starting there put every new child about a second
 /// behind, and its own children further.
 const INITIAL_WINDOW: u64 = 128 * 1024;
+/// Ten packets, which any connection may begin with.
+const SMALLEST_WINDOW: u64 = 14_000;
 /// How much longer than the shortest round trip one may take. More is time in a queue, which this sender does not have
 /// to fill to use the link.
 const LONGEST_QUEUE: Duration = Duration::from_millis(60);
-/// What a queue never slows the sender down below, in bytes for each second of the round trip: a stream of 4 Mbit/s with
-/// its overhead. A route can also get longer for good, which looks like a queue that nobody can shorten. Two children at
+/// What a queue never slows the sender down below, in bytes for each second of the round trip: the stream with its
+/// overhead. A route can also get longer for good, which looks like a queue that nobody can shorten. Two children at
 /// this rate still leave room on a link that has just enough for them, so that a real queue does get shorter.
 const STREAM_RATE: f64 = 600_000.0;
 /// What CUBIC keeps of its window when there is congestion.
 const KEPT: f64 = 0.7;
 
-impl Default for LossTolerantConfig {
-    fn default() -> Self {
+impl LossTolerantConfig {
+    /// For connections that carry a stream of so many bits per second.
+    pub fn new(bitrate: u32) -> Self {
+        /// Whatever a link says.
+        const MAX_BITRATE: u32 = 32_000_000;
+
+        let share = f64::from(bitrate.min(MAX_BITRATE)) / f64::from(USUAL_BITRATE);
+        let window = ((INITIAL_WINDOW as f64 * share) as u64).max(SMALLEST_WINDOW);
         let mut cubic = CubicConfig::default();
-        cubic.initial_window(INITIAL_WINDOW);
+        cubic.initial_window(window);
         Self {
             cubic: Arc::new(cubic),
+            least: Least {
+                window: KEPT * window as f64,
+                rate: STREAM_RATE * share,
+            },
         }
     }
 }
@@ -50,6 +74,7 @@ impl ControllerFactory for LossTolerantConfig {
         let cubic = self.cubic.clone().build(now, current_mtu);
         Box::new(LossTolerant {
             cubic,
+            least: self.least,
             recent: RecentLoss::default(),
         })
     }
@@ -59,6 +84,7 @@ impl ControllerFactory for LossTolerantConfig {
 #[derive(Debug)]
 struct LossTolerant {
     cubic: Box<dyn Controller>,
+    least: Least,
     recent: RecentLoss,
 }
 
@@ -103,9 +129,9 @@ enum Pace {
 }
 
 /// What to do about a window, given the shortest round trip and the one of now.
-fn pace(window: u64, shortest: Duration, trip: Duration) -> Pace {
+fn pace(least: Least, window: u64, shortest: Duration, trip: Duration) -> Pace {
     // Others may have filled the queue, and would take the whole link if this one always gave way.
-    let least = (KEPT * INITIAL_WINDOW as f64).max(STREAM_RATE * trip.as_secs_f64());
+    let least = least.window.max(least.rate * trip.as_secs_f64());
     if trip.saturating_sub(shortest) <= LONGEST_QUEUE || (window as f64) < least {
         Pace::Faster
     } else if KEPT * window as f64 > least {
@@ -126,7 +152,7 @@ impl Controller for LossTolerant {
         rtt: &RttEstimator,
     ) {
         self.recent.on_ack(bytes);
-        match pace(self.window(), rtt.min(), rtt.get()) {
+        match pace(self.least, self.window(), rtt.min(), rtt.get()) {
             Pace::Faster => (self.cubic).on_ack(now, sent, bytes, pn, app_limited, rtt),
             Pace::Same => {}
             // Once for all that was sent before the last time.
@@ -170,6 +196,7 @@ impl Controller for LossTolerant {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             cubic: self.cubic.clone_box(),
+            least: self.least,
             recent: self.recent,
         })
     }
@@ -210,6 +237,10 @@ mod tests {
         assert_eq!(congestion_events(&mut recent, 200, 20_000), 0);
     }
 
+    fn usual() -> Least {
+        LossTolerantConfig::new(USUAL_BITRATE).least
+    }
+
     /// Where the window of a sender ends up that begins with a large one.
     fn settled(shortest: Duration, trip: Duration) -> u64 {
         let begun = Instant::now();
@@ -220,7 +251,7 @@ mod tests {
             let sent = begun + trip * round;
             for packet in 1..=cubic.window() / PACKET {
                 let sent = sent + Duration::from_micros(packet);
-                if pace(cubic.window(), shortest, trip) == Pace::Slower {
+                if pace(usual(), cubic.window(), shortest, trip) == Pace::Slower {
                     cubic.on_congestion_event(sent + trip, sent, false, false, 0, 0);
                 }
             }
@@ -247,8 +278,11 @@ mod tests {
     #[test]
     fn a_window_too_small_for_a_stream_grows_in_spite_of_a_queue() {
         let (shortest, trip) = (Duration::from_millis(40), Duration::from_millis(300));
-        assert_eq!(pace(100_000, shortest, trip), Pace::Faster);
-        assert_eq!(pace(200_000, shortest, trip), Pace::Same);
+        assert_eq!(pace(usual(), 100_000, shortest, trip), Pace::Faster);
+        assert_eq!(pace(usual(), 200_000, shortest, trip), Pace::Same);
+        // It is more than enough for a small one.
+        let small = LossTolerantConfig::new(300_000).least;
+        assert_eq!(pace(small, 100_000, shortest, trip), Pace::Slower);
     }
 
     #[test]

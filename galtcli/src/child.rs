@@ -21,6 +21,7 @@ use tokio::time::{Instant, interval, sleep_until, timeout, timeout_at};
 use tracing::debug;
 
 use crate::cache::{GroupFrames, LiveCache, Updates};
+use crate::line::{Line, Owed};
 use crate::net::{
     CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, direct_addr, now_us,
     peer_id, read_control, stops_being_direct, unexpected_bi, unexpected_uni, write_control,
@@ -56,6 +57,8 @@ pub struct GroupJob {
     /// Number of the first frame the child wants.
     pub first: u32,
     pub frames: GroupFrames,
+    /// What the child did not get yet.
+    pub owed: Arc<Owed>,
 }
 
 /// What every child connection of a node shares.
@@ -67,6 +70,7 @@ pub struct Shared {
     /// This node's current path.
     pub path: watch::Receiver<Vec<PeerId>>,
     pub events: mpsc::Sender<Event>,
+    pub line: Arc<Line>,
     /// Where connections from browsers go.
     pub browsers: Option<mpsc::Sender<Connection>>,
 }
@@ -244,11 +248,27 @@ async fn serve(
     // The child saw a direct path before it asked. This side may see it a moment later.
     let direct = timeout(SETUP_TIMEOUT, becomes_direct(conn));
     direct.await.context("no direct path")?;
+    let owed = Arc::new(Owed::default());
     tokio::select! {
         // First, because each packet that is sent afterwards may go through the relay.
         biased;
         () = stops_being_direct(conn) => Err(anyhow::anyhow!("the direct path is gone").into()),
-        sent = send_groups(conn, shared, resume, begin, end_before) => sent,
+        sent = send_groups(conn, shared, resume, begin, end_before, &owed) => sent,
+        () = report(conn, &shared.line, &owed) => Ok(()),
+    }
+}
+
+/// Tells the line all the time how far this copy got.
+async fn report(conn: &Connection, line: &Arc<Line>, owed: &Owed) {
+    let mut copy = line.begin();
+    let mut ticks = interval(Duration::from_millis(100));
+    loop {
+        ticks.tick().await;
+        let sent = conn.stats();
+        copy.report(
+            owed.oldest(),
+            sent.udp_tx.bytes.saturating_sub(sent.lost_bytes),
+        );
     }
 }
 
@@ -259,6 +279,7 @@ async fn send_groups(
     resume: Option<(u64, u32)>,
     begin: Option<u64>,
     mut end_before: watch::Receiver<u64>,
+    owed: &Arc<Owed>,
 ) -> Result<(), SessionError> {
     let mut updates = shared.cache.updates();
     if let Some(begin) = begin {
@@ -286,6 +307,7 @@ async fn send_groups(
                     group,
                     first: resume.map_or(0, |(_, frame)| frame),
                     frames,
+                    owed: owed.clone(),
                 };
                 sending.spawn((shared.send_group)(job));
             }
@@ -346,10 +368,12 @@ async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
         group,
         first,
         mut frames,
+        owed,
     } = job;
     let age = Duration::from_micros(FORWARD_AGE_US);
     let mut deadline = Instant::now() + age;
     let mut stream = None;
+    let mut debt = None;
     // Parts the child has yet to acknowledge. They are reset if this future is dropped.
     let mut written = JoinSet::new();
     for next in first as usize.. {
@@ -362,6 +386,7 @@ async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
         };
         // The oldest frame in the stream decides, since any of them may still wait for a retransmission.
         let position = frame.position();
+        debt.get_or_insert_with(|| owed.add());
         deadline = deadline.min(send_deadline(position.timestamp_us));
         let write = async {
             let stream = match &mut stream {
@@ -398,7 +423,9 @@ async fn write_group(job: GroupJob) -> anyhow::Result<Option<()>> {
             && let Some(mut part) = stream.take()
         {
             part.0.finish()?;
+            let debt = debt.take();
             written.spawn(async move {
+                let _debt = debt;
                 let _ = timeout_at(deadline, part.0.stopped()).await;
             });
             deadline = Instant::now() + age;

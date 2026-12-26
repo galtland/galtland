@@ -8,6 +8,7 @@ pub mod channel;
 pub mod child;
 mod congestion;
 pub mod ingest;
+pub mod line;
 pub mod log;
 pub mod net;
 pub mod node;

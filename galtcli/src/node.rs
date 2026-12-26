@@ -3,6 +3,7 @@
 //! A node: publisher, viewer or relay. One task owns all state and turns events into the actions [`Swarm`] decides on.
 
 use std::collections::HashMap;
+use std::mem;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::cache::LiveCache;
 use crate::child::{self, Command, GroupSender, Shared, send_group};
+use crate::line::{Finding, Judge, Upload};
 use crate::net::{SessionError, home_relay, is_located, now_us, reach};
 use crate::parent;
 use crate::relays::Relays;
@@ -93,8 +95,7 @@ pub struct Config {
     pub track: Track,
     /// Where to look for the stream. `None` for the publisher, whose frames come from the cache.
     pub root: Option<Candidate>,
-    /// Children served at once.
-    pub slots: u8,
+    pub upload: Arc<Upload>,
     /// Those that the endpoint was bound with.
     pub relays: Relays,
     pub send_group: GroupSender,
@@ -103,11 +104,15 @@ pub struct Config {
 }
 
 impl Config {
+    /// Serves so many nodes at once, and no browsers.
     pub fn new(track: Track, root: Option<Candidate>, slots: u8) -> Self {
+        /// Counts only if the node had to find out what its line carries.
+        const BITRATE: u32 = 4_000_000;
+
         Self {
             track,
             root,
-            slots,
+            upload: Arc::new(Upload::new(BITRATE, slots, true, Some((slots, 0)))),
             relays: Relays::default(),
             send_group: Arc::new(|job| Box::pin(send_group(job))),
             browsers: None,
@@ -206,7 +211,7 @@ pub async fn run(
             Ok(_) = addrs.updated() => {}
             Ok(_) = reports.updated() => {}
             () = &mut home => {}
-            _ = ticks.tick() => {}
+            _ = ticks.tick() => node.look_at_line(),
             () = updates.finished(), if is_publisher => break,
             () = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
                 warn!("the broadcast ended with groups missing");
@@ -222,6 +227,10 @@ struct Node {
     endpoint: Endpoint,
     relays: Arc<Relays>,
     track: Track,
+    upload: Arc<Upload>,
+    judge: Judge,
+    /// Whether the user knows that the line is too small.
+    is_told: bool,
     swarm: Swarm,
     timeline: Timeline,
     cache: Arc<LiveCache>,
@@ -258,7 +267,7 @@ impl Node {
         let Config {
             track,
             root,
-            slots,
+            upload,
             relays,
             send_group,
             browsers,
@@ -273,13 +282,18 @@ impl Node {
             send_group,
             path: path.subscribe(),
             events,
+            line: upload.line.clone(),
             browsers,
         };
+        let judge = upload.judge();
         let node = Self {
             endpoint: endpoint.clone(),
             relays: Arc::new(relays),
             track,
-            swarm: Swarm::new(me, root, slots, now_us()),
+            swarm: Swarm::new(me, root, judge.slots(), now_us()),
+            upload,
+            judge,
+            is_told: false,
             timeline: Timeline::default(),
             cache,
             shared,
@@ -316,8 +330,42 @@ impl Node {
         self.swarm.locate(home_relay(&self.endpoint), reach);
     }
 
+    /// Finds out whether this node promised more than its line carries.
+    fn look_at_line(&mut self) {
+        let Some(finding) = self.upload.look(&mut self.judge, self.cache.rate()) else {
+            return;
+        };
+        let (slots, need) = (self.judge.slots(), self.cache.rate() as f64 / 1e6);
+        let is_new = !mem::replace(&mut self.is_told, true);
+        match finding {
+            Finding::Full(carries) if !self.upload.is_told() => {
+                self.is_told = !is_new;
+                info!(
+                    "the upload is full at {:.1} Mbit/s, so {slots} at a time get the stream from here now",
+                    carries as f64 / 1e6
+                );
+            }
+            Finding::Full(carries) if is_new => warn!(
+                "the upload is full at {:.1} Mbit/s, which is less than --upload-kbit says. Everyone who watches gets \
+                 the stream late. Give a lower number, or none, and galt finds out by itself",
+                carries as f64 / 1e6
+            ),
+            Finding::TooSmall(carries) if is_new && self.root.is_none() => warn!(
+                "the upload carries {:.1} Mbit/s, and the stream takes {need:.1}. People will see it stop and jump. Set \
+                 a lower video bitrate in OBS, under Settings > Output: {:.0} Kbps or less",
+                carries as f64 / 1e6,
+                // Some room for the sound, and for what is lost on the way.
+                ((carries as f64 / 1e5 / 1.2).floor() - 2.0).max(3.0) * 100.0
+            ),
+            _ => {}
+        }
+    }
+
     /// Carries out what is due.
     fn decide(&mut self, observe: &mut impl FnMut(Observed<'_>)) {
+        let served = u8::try_from(self.swarm.served()).unwrap_or(u8::MAX);
+        let slots = self.upload.divide(self.judge.slots(), served);
+        self.swarm.set_slots(slots);
         let actions = self.swarm.poll(self.now());
         // Children hear of a new path before they get anything over it.
         let path = self.swarm.path();

@@ -283,9 +283,9 @@ also loads the page and asks for its address once, as a browser does.
 So a server with 100 Mbit/s is held up by the page before anything else. 10,000 at once, the limit, would need about
 1.3 GB if memory grows as it does here. That is reckoned and not measured.
 
-**The publisher has to have upload to spare.** When it promised all of its 10 Mbit/s to 27 children, its introductions
-found no room, and 70 of the 200 never got in. No server can help with that. With `--upload-kbit` at half of what the
-line has, all got in.
+**The publisher needs no setting for that any more.** When it promised all of its 10 Mbit/s to 27 children, its
+introductions found no room, and 70 of the 200 never got in. Now [it finds out what its line
+carries](swarm.md#the-tree). This publisher assumes 12 Mbit/s, which is more than its line has.
 
 ### Somebody abuses it
 

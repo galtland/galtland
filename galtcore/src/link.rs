@@ -88,12 +88,19 @@ impl Link {
 
     /// How many children `upload_kbit` carries.
     pub fn slots(&self, upload_kbit: u32) -> u8 {
-        /// One copy costs about 1.08 times its payload on the wire. The rest is room for resends and catching up.
-        const COPY_PERCENT: u64 = 120;
-
-        let copy = (u64::from(self.bitrate) * COPY_PERCENT / 100).max(1);
-        u8::try_from(u64::from(upload_kbit) * 1000 / copy).unwrap_or(u8::MAX)
+        slots(self.bitrate, u64::from(upload_kbit) * 1000)
     }
+}
+
+/// How many copies of a stream an upload carries. Both in bits per second.
+pub fn slots(bitrate: u32, upload: u64) -> u8 {
+    /// One copy costs about 1.08 times its payload on the wire. The rest is room for resends and catching up.
+    const COPY_PERCENT: u64 = 120;
+    /// What each child costs however small the stream is: heartbeats, acknowledgements, and tests of other paths.
+    const CHILD: u64 = 60_000;
+
+    let copy = u64::from(bitrate) * COPY_PERCENT / 100 + CHILD;
+    u8::try_from(upload / copy).unwrap_or(u8::MAX)
 }
 
 impl fmt::Display for Link {
@@ -181,5 +188,7 @@ mod tests {
             [0, 4_000, 5_000, 10_000, 12_000, u32::MAX].map(|kbit| link().slots(kbit)),
             [0, 0, 1, 2, 2, u8::MAX]
         );
+        // Of a small stream, what does not depend on its size is a good part.
+        assert_eq!(slots(300_000, 10_000_000), 23);
     }
 }

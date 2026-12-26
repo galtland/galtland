@@ -11,6 +11,7 @@ use bytes::Bytes;
 use clap::ValueEnum;
 use galtcli::browsers::{self, Config};
 use galtcli::cache::LiveCache;
+use galtcli::line::Upload;
 use galtcli::log::Log;
 use galtcli::net::{home_relay, is_located};
 use galtcli::node::{self, Observed};
@@ -65,7 +66,7 @@ pub async fn run(
     };
     let config = Config {
         track,
-        slots: 8,
+        upload: Arc::new(Upload::new(1, 8, true, Some((0, 8)))),
         bind: None,
         relays,
         root: Some(root),

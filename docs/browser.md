@@ -31,7 +31,8 @@ Open the page and paste the link, or open `http://localhost:PORT/#LINK`. Browser
 On any host but `localhost` the page needs HTTPS.
 
 - `--browsers=N` serves N browsers at most, and never more than 32. A browser takes one of the node's slots.
-- `--browsers` alone keeps two slots for other nodes and gives browsers the rest, so that the tree can still grow.
+- `--browsers` alone gives browsers all slots that nodes leave. If browsers have them all, up to two nodes that come
+  later still get one, and a browser goes elsewhere for each, so that the tree can still grow.
 - `--browsers=0` serves none and only tells browsers of gateways. That is the right choice for a publisher with little
   upload.
 - Without the option a node does not offer the protocol for browsers at all, and asks its router for nothing.

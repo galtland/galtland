@@ -12,6 +12,7 @@ use galtcli::browsers::client::{Browser, Talk};
 use galtcli::browsers::rtc::Identity;
 use galtcli::browsers::{self, Config};
 use galtcli::cache::LiveCache;
+use galtcli::line::Upload;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
 use galtcli::node;
 use galtcli::relays::Relays;
@@ -86,7 +87,7 @@ async fn gateway(slots: u8) -> anyhow::Result<Gateway> {
     };
     let config = Config {
         track: track(),
-        slots,
+        upload: Arc::new(Upload::new(4_000_000, slots, true, Some((0, slots)))),
         bind: None,
         relays: relays.clone(),
         root: None,

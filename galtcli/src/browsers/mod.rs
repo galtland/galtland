@@ -44,11 +44,10 @@ use self::introduction::{Asked, Event, MAX_INTRODUCTIONS};
 pub use self::router::Router;
 use self::rtc::{BATCH, End, Identity, Rtc};
 use crate::cache::LiveCache;
+use crate::line::{Copy, Line, Upload};
 use crate::net::{is_own, now_us};
 use crate::relays::Relays;
 
-/// Most browsers of one gateway, whatever its upload.
-pub const MAX_BROWSERS: u8 = 32;
 /// Browsers that may be looking for a path at once. They take no slot yet. With [`MAX_OFFERS`], each has over a second
 /// before others can push it out.
 const MAX_OPENING: usize = 128;
@@ -60,15 +59,15 @@ const UNCONFIRMED: Duration = Duration::from_secs(8);
 const QUEUE: usize = 64 * 1024;
 /// Browsers per second that may begin to look for a path.
 const MAX_OFFERS: u32 = 100;
-/// Packets per second that this gateway reads. Ten times what [`MAX_BROWSERS`] send to confirm 4 Mbit/s.
+/// Packets per second that this gateway reads. Ten times what [`MAX_BROWSERS`](crate::line::MAX_BROWSERS) send to confirm 4 Mbit/s.
 const MAX_PACKETS: u32 = 60_000;
 /// How often gateways tell the publisher and their browsers what they know.
 const TELL: Duration = Duration::from_secs(30);
 
 pub struct Config {
     pub track: Track,
-    /// Browsers served at once.
-    pub slots: u8,
+    /// Says how many browsers are served at once.
+    pub upload: Arc<Upload>,
     /// Listen only here instead of on every interface.
     pub bind: Option<Ipv4Addr>,
     /// Those that the endpoint was bound with.
@@ -108,7 +107,8 @@ pub async fn run(
         tasks.spawn(async move { router.keep_open(port, found).await });
     }
     let (events, mut asked) = mpsc::channel(MAX_INTRODUCTIONS);
-    let (has_slot, is_free) = watch::channel(config.slots > 0);
+    let mut slots = config.upload.for_browsers();
+    let (has_slot, is_free) = watch::channel(*slots.borrow() > 0);
     if let Some(root) = config.root.clone() {
         let announcing = introduction::announce(
             endpoint.clone(),
@@ -132,7 +132,9 @@ pub async fn run(
     loop {
         let now = Instant::now();
 
+        gateway.keep_to(usize::from(*slots.borrow_and_update()));
         gateway.serve(now).await;
+        gateway.config.upload.browsers_take(gateway.taken());
         has_slot.send_replace(gateway.has_slot());
         if is_finished && gateway.is_done() {
             return Ok(());
@@ -172,6 +174,7 @@ pub async fn run(
                 }
             }
             Ok(()) = arrivals.changed(), if gateway.is_serving() => gateway.wake_all(),
+            Ok(()) = slots.changed() => {}
             Ok(()) = located.changed() => gateway.locate(*located.borrow_and_update()),
             () = finished.finished(), if !is_finished => {
                 is_finished = true;
@@ -220,6 +223,7 @@ struct Browsers {
     endpoint: Endpoint,
     me: PeerId,
     config: Config,
+    slots: usize,
     cache: Arc<LiveCache>,
     identity: Identity,
     socket: Arc<UdpSocket>,
@@ -285,6 +289,9 @@ struct Serving {
     sent: u64,
     confirmed: u64,
     tell_at: Instant,
+    copy: Copy,
+    /// Since when something waits to be sent.
+    waits_since: Option<Instant>,
 }
 
 /// Where a browser is. All that did not show it yet count as one place.
@@ -300,13 +307,18 @@ fn count(browsers: &[(u64, Place)], place: Place) -> usize {
     browsers.iter().filter(|(_, at)| *at == place).count()
 }
 
+/// The last one at the place with the most slots.
+fn last_of_most(serving: &[(u64, Place)]) -> Option<(u64, Place)> {
+    let most = |(id, at): &&(u64, Place)| (count(serving, *at), *id);
+    serving.iter().max_by_key(most).copied()
+}
+
 /// Which of those with a slot leaves for one more at `place`. Keys are free and addresses are not, so whichever place
 /// has the most gives one up, but never to have fewer than the other. People who share an address can have all slots
 /// until somebody else comes.
 fn gives_way(serving: &[(u64, Place)], place: Place) -> Option<u64> {
-    let most = |(id, at): &&(u64, Place)| (count(serving, *at), *id);
-    let (last, at) = serving.iter().max_by_key(most)?;
-    (count(serving, *at) > count(serving, place) + 1).then_some(*last)
+    let (last, at) = last_of_most(serving)?;
+    (count(serving, at) > count(serving, place) + 1).then_some(last)
 }
 
 impl Browser {
@@ -330,7 +342,13 @@ impl Browser {
         may_send
     }
 
-    fn hear(&mut self, message: &[u8], cache: &LiveCache, now: Instant) -> anyhow::Result<()> {
+    fn hear(
+        &mut self,
+        message: &[u8],
+        cache: &LiveCache,
+        line: &Arc<Line>,
+        now: Instant,
+    ) -> anyhow::Result<()> {
         match (Up::decode(message), &mut self.serving) {
             (Some(Up::Start(resume)), serving @ None) => {
                 // Nobody depends on a browser, so it does not matter to others if it starts in the middle of a group.
@@ -343,6 +361,8 @@ impl Browser {
                     sent: 0,
                     confirmed: 0,
                     tell_at: now,
+                    copy: line.begin(),
+                    waits_since: None,
                 });
                 self.deadline = now + UNCONFIRMED;
             }
@@ -392,6 +412,21 @@ impl Browser {
         Ok(())
     }
 
+    /// Tells the line how far this copy got.
+    fn report(&mut self, now: Instant) {
+        let Some(serving) = &mut self.serving else {
+            return;
+        };
+        let queued = self.rtc.queued() as u64;
+        if queued == 0 {
+            serving.waits_since = None;
+        } else {
+            serving.waits_since.get_or_insert(now);
+        }
+        let sent = serving.sent.saturating_sub(queued);
+        serving.copy.report(serving.waits_since, sent);
+    }
+
     /// Whether it has to be left: it did not get through, or does not confirm what it got.
     fn is_overdue(&self, now: Instant) -> bool {
         let is_late = now >= self.deadline;
@@ -428,6 +463,7 @@ impl Browsers {
             endpoint: endpoint.clone(),
             me: PeerId(*endpoint.id().as_bytes()),
             config,
+            slots: 0,
             cache,
             identity: Identity::generate()?,
             port: socket.local_addr()?.port(),
@@ -500,12 +536,13 @@ impl Browsers {
             serving.tell_at = now + TELL;
             serving.send(&mut browser.rtc, others)?;
         }
+        let line = &self.config.upload.line;
         // Messages can make room for more to send, and that makes more packets.
         loop {
             browser.feed(&self.cache, self.config.spoil, now)?;
             let progress = browser.rtc.poll(now.into_std())?;
             for message in &progress.messages {
-                browser.hear(message, &self.cache, now)?;
+                browser.hear(message, &self.cache, line, now)?;
             }
             for (to, packet) in &progress.packets {
                 browser.allowance += 1.0;
@@ -516,6 +553,7 @@ impl Browsers {
                 break;
             }
         }
+        browser.report(now);
         let (rtc, sources) = (&browser.rtc, &mut self.sources);
         for old in (browser.sources).extract_if(.., |old| !rtc.sources().contains(old)) {
             sources.forget(old, id);
@@ -555,6 +593,16 @@ impl Browsers {
         browsers.filter(|browser| browser.serving.is_some()).count()
     }
 
+    /// Lets browsers go until there are only so many.
+    fn keep_to(&mut self, slots: usize) {
+        self.slots = slots;
+        while self.taken() > slots
+            && let Some((last, _)) = last_of_most(&self.places(true))
+        {
+            self.leave(last, &anyhow::anyhow!("there is no upload left for it"));
+        }
+    }
+
     /// Of the browsers that have a slot, or of those that do not.
     fn places(&self, is_serving: bool) -> Vec<(u64, Place)> {
         let browsers = self.browsers.iter();
@@ -566,7 +614,7 @@ impl Browsers {
 
     /// What slot a browser at `place` would get.
     fn room(&self, place: Place) -> Option<Room> {
-        if self.taken() < usize::from(self.config.slots) {
+        if self.taken() < self.slots {
             return Some(Room::Free);
         }
         gives_way(&self.places(true), place).map(Room::Of)
@@ -574,7 +622,7 @@ impl Browsers {
 
     /// Whether a slot is free. Somebody else is better while this node looks for the stream itself.
     fn has_slot(&self) -> bool {
-        self.taken() < usize::from(self.config.slots) && !self.cache.is_stalled()
+        self.taken() < self.slots && !self.cache.is_stalled()
     }
 
     /// Takes a packet to the browser it is from.

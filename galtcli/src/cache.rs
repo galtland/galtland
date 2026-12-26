@@ -80,6 +80,19 @@ impl LiveCache {
         self.arrivals.subscribe()
     }
 
+    /// Bits per second of the stream, by its own clock. 0 if it only just began.
+    pub fn rate(&self) -> u64 {
+        let state = self.state.borrow();
+        let groups = &state.groups;
+        let ends = groups.first_key_value().zip(groups.last_key_value());
+        let Some(((_, first), (_, last))) = ends else {
+            return 0;
+        };
+        let bits = 8 * (state.bytes - last.bytes) as u64;
+        let span_us = last.begun_us.saturating_sub(first.begun_us);
+        (bits * 1_000_000).checked_div(span_us).unwrap_or(0)
+    }
+
     /// Whether frames came before but no longer do.
     pub fn is_stalled(&self) -> bool {
         const STALLED_US: u64 = 1_000_000;

@@ -135,8 +135,9 @@ pub async fn crowd(
     }
     let host = HostProbe::start();
     let (ip, ca) = (server.ip.to_string(), server.ca.display().to_string());
-    // A small stream, since the server has nothing to do with its size.
-    let mut args = vec!["publish", "--bitrate", "300000", "--upload-kbit", "5000"];
+    // A small stream, since the server has nothing to do with its size. The publisher is not told that its line carries
+    // less than it assumes, so it has far more copies to send than there is room for.
+    let mut args = vec!["publish", "--bitrate", "300000"];
     args.extend(["--server", &ip, "--relay-ca", &ca]);
     publisher.start(galt, &args)?;
     let link = publisher.link().await?;

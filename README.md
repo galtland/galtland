@@ -123,6 +123,7 @@ scripts/sim.sh hostile-top # the same with two of them next to the publisher
 scripts/sim.sh pairs       # which routers let two nodes connect directly, and how fast?
 scripts/sim.sh nat         # 20 viewers behind home, carrier-grade and symmetric NAT
 scripts/sim.sh phone       # the same with six phone-class viewers, one of which changes networks
+scripts/sim.sh narrow      # a publisher whose line carries less than it assumes
 scripts/sim.sh web         # 10 real browsers behind routers, while two of their gateways vanish
 scripts/sim.sh web-hostile # the same with gateways that cheat, and browsers that attack
 scripts/sim.sh web-crowd   # one address with 50 browsers at a gateway with 4 slots, and people who come later

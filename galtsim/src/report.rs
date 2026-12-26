@@ -17,6 +17,7 @@ use crate::swarm::{FRAMES_PER_SECOND, Node, Scenario};
 const MAX_DELAY_P95_US: u64 = 2_000_000;
 const MAX_UPLOAD_OVER_PAYLOAD: f64 = 3.0;
 const MAX_GAP_US: u64 = 2_000_000;
+const MAX_START_US: u64 = 10_000_000;
 const MAX_ROAMING_GAP_US: u64 = 3_000_000;
 /// What a viewer that shares nothing may receive and send, compared with the payload.
 const MAX_RECEIVED: f64 = 1.15;
@@ -297,6 +298,13 @@ pub fn judge(
             "95% of frames within 2 s",
             delay.p95_us.is_some_and(|p95| p95 < MAX_DELAY_P95_US),
             scenario.judges_delay(),
+        ),
+        check(
+            "all have a first frame within 10 s",
+            startup
+                .iter()
+                .all(|start| start.is_some_and(|start| start <= MAX_START_US)),
+            scenario.judges_start(),
         ),
         check(
             "publisher sent at most 3 copies",

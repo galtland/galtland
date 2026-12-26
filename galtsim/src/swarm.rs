@@ -59,8 +59,10 @@ pub struct Scenario {
     /// Viewers start at random times within this span.
     join_within: Duration,
     measure_s: u64,
-    /// Upload the publisher says it has. Its link is the same in every scenario.
-    publisher_claims_kbit: u32,
+    publisher_up_kbit: u32,
+    /// Upload that the publisher is told to give. Without it, it assumes as much as most scenarios have and has to find
+    /// out whether that is true.
+    publisher_claims_kbit: Option<u32>,
     /// Whether viewers pass the stream on.
     viewers_serve: bool,
     /// Viewers without upload to give. They join before all others.
@@ -87,7 +89,7 @@ pub struct Scenario {
 impl Scenario {
     pub fn control() -> Self {
         Self {
-            publisher_claims_kbit: 1_000_000,
+            publisher_claims_kbit: Some(1_000_000),
             viewers_serve: false,
             is_control: true,
             ..Self::base()
@@ -117,7 +119,8 @@ impl Scenario {
             viewers: 50,
             join_within: JOIN_WITHIN,
             measure_s: 60,
-            publisher_claims_kbit: PUBLISHER.up_kbit,
+            publisher_up_kbit: PUBLISHER.up_kbit,
+            publisher_claims_kbit: None,
             viewers_serve: true,
             leeches: 0,
             hostile: false,
@@ -176,6 +179,17 @@ impl Scenario {
         }
     }
 
+    /// `nat` with a publisher whose line carries one copy of the stream, and who does not know that. People come while
+    /// it finds out.
+    pub fn narrow() -> Self {
+        Self {
+            publisher_up_kbit: 5_000,
+            join_within: Duration::from_secs(20),
+            silence: &[],
+            ..Self::nat()
+        }
+    }
+
     pub fn leeches() -> Self {
         Self {
             leeches: 10,
@@ -190,6 +204,11 @@ impl Scenario {
             && !self.hostile
             && self.detour_ms == 0
             && !self.disturbs_window()
+    }
+
+    /// Whether the time to the first frame is judged.
+    pub fn judges_start(&self) -> bool {
+        self.publisher_up_kbit < PUBLISHER.up_kbit
     }
 
     /// Whether nodes go silent while the full stream is measured.
@@ -547,7 +566,11 @@ pub async fn run(
         relays.push(Relay::start(&network, "relay1", 30, dir).await?);
         access = Access::Home;
     }
-    let mut publisher = Node::new(&network, "publisher".into(), PUBLISHER, access, dir).await?;
+    let link = Link {
+        up_kbit: scenario.publisher_up_kbit,
+        ..PUBLISHER
+    };
+    let mut publisher = Node::new(&network, "publisher".into(), link, access, dir).await?;
     let mut viewers = Vec::new();
     let links = viewer_links(scenario, &mut random);
     let cgroups = scenario.phones.then(Cgroups::new).transpose();
@@ -580,10 +603,8 @@ pub async fn run(
 
     let host = HostProbe::start();
     let bitrate = BITRATE.to_string();
-    let (rate, claim) = (
-        FRAMES_PER_SECOND.to_string(),
-        scenario.publisher_claims_kbit.to_string(),
-    );
+    let rate = FRAMES_PER_SECOND.to_string();
+    let claim = scenario.publisher_claims_kbit.map(|kbit| kbit.to_string());
     let mut relay_args = Vec::new();
     for relay in &relays {
         let ca = relay.ca.to_str().context("paths are plain text")?;
@@ -598,9 +619,10 @@ pub async fn run(
         &bitrate,
         "--frames-per-second",
         &rate,
-        "--upload-kbit",
-        &claim,
     ];
+    if let Some(claim) = &claim {
+        args.extend(["--upload-kbit", claim]);
+    }
     args.extend(&relay_args);
     publisher.start(galt, &args)?;
     let link = publisher.link().await?;

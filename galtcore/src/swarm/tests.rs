@@ -666,6 +666,30 @@ fn leeches_make_room_without_a_gap() {
     assert!(worst <= 1_000, "someone waited {worst} ms");
 }
 
+/// The publisher finds out that its line carries one copy, not three. Those that leave go to one that stays, with all
+/// that hang from them.
+#[test]
+fn a_smaller_line_sends_children_away_without_a_long_gap() {
+    let worst = worst_of(100, |seed| {
+        let mut world = World::new(seed);
+        world.nodes[ROOT].swarm.set_slots(3);
+        for index in 0..20 {
+            world.join(if index == 0 { 0 } else { 2 }, Nature::Honest);
+            let pause = world.random.below(400);
+            world.run(pause);
+        }
+        world.run(10_000);
+        world.nodes[ROOT].swarm.set_slots(1);
+        world.run(10_000);
+        assert_eq!(world.nodes[ROOT].swarm.served(), 1, "seed {seed}");
+        for index in 1..=20 {
+            assert!(world.has_stream(index), "seed {seed}: {index} is left out");
+        }
+        world.longest_gap()
+    });
+    assert!(worst <= 1_500, "someone waited {worst} ms");
+}
+
 /// Liars come first and take both of the publisher's slots. Each viewer they fail may have one replaced.
 #[test]
 fn liars_around_the_publisher_do_not_keep_the_others_out() {

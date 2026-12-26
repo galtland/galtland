@@ -11,8 +11,9 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use data_encoding::HEXLOWER;
-use galtcli::browsers::{self, MAX_BROWSERS, Router};
+use galtcli::browsers::{self, Router};
 use galtcli::cache::LiveCache;
+use galtcli::line::{MAX_BROWSERS, Upload};
 use galtcli::log::Log;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
 use galtcli::node::{self, Config, MEDIA_TRACK, Observed};
@@ -72,9 +73,10 @@ struct Publish {
     /// Stop after this many seconds. Without it, publish until interrupted.
     #[arg(long)]
     seconds: Option<u64>,
-    /// Upload to give, in kbit/s. It decides how many viewers are served directly.
-    #[arg(long, default_value_t = 12_000)]
-    upload_kbit: u32,
+    /// Upload to give, in kbit/s. It decides how many viewers are served directly. Without it, up to 12000, and less if
+    /// the line turns out to carry less.
+    #[arg(long)]
+    upload_kbit: Option<u32>,
     #[command(flatten)]
     node: Node,
 }
@@ -124,7 +126,7 @@ struct Node {
     #[arg(long, conflicts_with_all = ["servers", "relays"])]
     no_relay: bool,
     /// Serve web browsers too, this many at most, and print a link for them. They pass nothing on, so each takes a slot
-    /// that other nodes could use to pass the stream on. Without a number, two slots are kept for those. With 0, this
+    /// that other nodes could use to pass the stream on. Without a number, they get what nodes leave. With 0, this
     /// node only tells browsers of others that serve them.
     #[arg(long, value_name = "SLOTS", num_args = 0..=1, require_equals = true, conflicts_with = "no_relay")]
     #[arg(value_parser = clap::value_parser!(u8).range(..=i64::from(MAX_BROWSERS)))]
@@ -154,7 +156,7 @@ impl Node {
         }
     }
 
-    fn net(&self) -> anyhow::Result<NetConfig> {
+    fn net(&self, bitrate: u32) -> anyhow::Result<NetConfig> {
         let relays = if self.no_relay {
             Relays::default()
         } else if self.servers.is_empty() && self.relays.is_empty() {
@@ -173,6 +175,7 @@ impl Node {
             no_offload: self.no_offload,
             relays: authorities.try_fold(relays, |relays, file| relays.with_ca(file))?,
             browsers: self.browsers.is_some(),
+            bitrate,
         })
     }
 
@@ -181,29 +184,32 @@ impl Node {
         (self.browsers.is_some() && !self.no_port_mapping).then(Router::default)
     }
 
-    /// Divides the slots into those for nodes and those for browsers.
-    fn divide(&self, slots: u8) -> anyhow::Result<(u8, Option<u8>)> {
-        /// With fewer than two for each node, a tree of them cannot grow.
-        const FOR_NODES: u8 = 2;
+    /// What there is for nodes and for browsers. `told` is what the user gives, if they said so.
+    fn upload(&self, link: &Link, told: Option<u32>) -> anyhow::Result<Arc<Upload>> {
+        const USUAL_KBIT: u32 = 12_000;
 
-        let Some(browsers) = self.browsers else {
-            return Ok((slots, None));
+        let slots = link.slots(told.unwrap_or(USUAL_KBIT));
+        let fixed = match self.browsers {
+            None => Some((slots, 0)),
+            Some(None) => None,
+            Some(Some(browsers)) => {
+                let left = slots.checked_sub(browsers).with_context(|| {
+                    format!(
+                        "the upload is enough for {slots} slots, but --browsers asks for {browsers}"
+                    )
+                })?;
+                Some((left, browsers))
+            }
         };
-        let left = slots.saturating_sub(FOR_NODES).min(MAX_BROWSERS);
-        let browsers = browsers.unwrap_or(left);
-        anyhow::ensure!(
-            browsers <= slots,
-            "the upload is enough for {slots} slots, but --browsers asks for {browsers}"
-        );
-        Ok((slots - browsers, Some(browsers)))
+        let upload = Upload::new(link.bitrate, slots, told.is_some(), fixed);
+        Ok(Arc::new(upload))
     }
 }
 
-/// Takes part in a broadcast, and serves browsers as well if there are `slots` for them, even if those are 0.
+/// Takes part in a broadcast, and serves browsers as well if the user wants that.
 async fn run_node(
     endpoint: &Endpoint,
     mut config: Config,
-    slots: Option<u8>,
     router: Option<Router>,
     args: &Node,
     cache: Arc<LiveCache>,
@@ -212,14 +218,14 @@ async fn run_node(
     /// How long browsers may take to get the end of the broadcast.
     const LAST_FRAMES: Duration = Duration::from_secs(5);
 
-    let Some(slots) = slots else {
+    if args.browsers.is_none() {
         return node::run(endpoint, config, cache, observe).await;
-    };
+    }
     let (connections, received) = mpsc::channel(16);
     config.browsers = Some(connections);
     let gateway = browsers::Config {
         track: config.track,
-        slots,
+        upload: config.upload.clone(),
         bind: args.bind.and_then(|addr| match addr.ip() {
             IpAddr::V4(ip) => Some(ip),
             IpAddr::V6(_) => None,
@@ -384,7 +390,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         broadcast,
         track: MEDIA_TRACK,
     };
-    let net = node.net()?;
+    let net = node.net(bitrate)?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
     if !relays.is_empty()
@@ -405,7 +411,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         },
         servers: node.servers.clone(),
     };
-    let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
+    let upload = node.upload(&link, upload_kbit)?;
     let router = node.router();
     println!("{link}");
     let source = match listener {
@@ -444,7 +450,8 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let cache = Arc::new(LiveCache::default());
     let config = Config {
         relays,
-        ..Config::new(track, None, slots)
+        upload,
+        ..Config::new(track, None, 0)
     };
     let publisher = Publisher::new(key, track, cache.clone(), |frame: &Frame| {
         log.borrow_mut().write(&Observed::Frame(frame));
@@ -463,7 +470,6 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         run_node(
             &endpoint,
             config,
-            for_browsers,
             router.clone(),
             &node,
             cache,
@@ -489,12 +495,12 @@ async fn follow(
     until: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<(Summary, anyhow::Result<()>)> {
     node.take_servers(&link);
-    let net = node.net()?;
+    let net = node.net(link.bitrate)?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
-    let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
+    let upload = node.upload(&link, Some(upload_kbit))?;
     let router = node.router();
-    if for_browsers.is_some() {
+    if node.browsers.is_some() {
         // Browsers can only ask for this node at a relay.
         let _ = timeout(LOCATE, is_located(&endpoint)).await;
     }
@@ -505,11 +511,12 @@ async fn follow(
     };
     let config = Config {
         relays,
-        ..Config::new(track, Some(link.root), slots)
+        upload,
+        ..Config::new(track, Some(link.root), 0)
     };
     let mut summary = Summary::default();
     let result = tokio::select! {
-        result = run_node(&endpoint, config, for_browsers, router.clone(), &node, Arc::default(), |observed| {
+        result = run_node(&endpoint, config, router.clone(), &node, Arc::default(), |observed| {
             if let Observed::Frame(frame) = observed {
                 summary.frame(frame.position(), now_us());
                 show(frame);

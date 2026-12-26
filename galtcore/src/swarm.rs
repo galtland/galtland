@@ -422,6 +422,39 @@ impl Swarm {
         mem::take(&mut self.actions)
     }
 
+    /// How many children this node serves.
+    pub fn served(&self) -> usize {
+        self.with_role(Role::Served).len()
+    }
+
+    /// Serves no more than this from now on. Whoever has to leave goes to one that stands by for it. A child that stays
+    /// is a worse choice, since its slots may be taken.
+    pub fn set_slots(&mut self, slots: u8) {
+        // Such a node serves nobody, whatever its line carries.
+        if self.reach == Reach::Confined {
+            return;
+        }
+        self.slots = slots;
+        while self.served() > usize::from(slots) {
+            // One that nobody hangs from, or else the last that came.
+            let children = self.children.iter();
+            let served = children.filter(|(_, child)| child.role == Role::Served);
+            let leaves = served.max_by_key(|(id, child)| (child.slots == 0, **id));
+            let Some(leaves) = leaves.map(|(id, _)| *id) else {
+                return;
+            };
+            self.children.remove(&leaves);
+            let notice = Notice {
+                kind: NoticeKind::Move,
+                path: self.path(),
+                candidates: Vec::new(),
+                complete_us: 0,
+                clock_us: 0,
+            };
+            self.actions.push(Action::Dismiss(leaves, notice));
+        }
+    }
+
     fn free_slots(&self) -> usize {
         let takes_slot = |child: &&Child| match child.role {
             Role::Served => true,

@@ -73,6 +73,8 @@ enum Name {
     Nat,
     /// The same viewers, six of them phones: limited, on mobile links, and sharing nothing. One changes networks.
     Phone,
+    /// 20 viewers behind routers, and a publisher whose upload is smaller than it assumes.
+    Narrow,
     /// 10 of the 50 viewers have no upload to give and join first.
     Leeches,
     /// Routes get longer in mid-stream.
@@ -172,6 +174,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             (verdict, serde_json::json!({"pairs": pairs, "swarm": swarm}))
         }
         Name::Phone => swarm::run(&Scenario::phone(), seed, &galt, &dir).await?,
+        Name::Narrow => swarm::run(&Scenario::narrow(), seed, &galt, &dir).await?,
         Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
         Name::Farther => swarm::run(&Scenario::farther(), seed, &galt, &dir).await?,
         Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
