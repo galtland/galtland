@@ -248,6 +248,12 @@ impl Timeline {
         (first..=u64::MAX).find_map(missing)
     }
 
+    /// Publisher's time of the newest frame up to that group.
+    pub fn time_at(&self, group: u64) -> Option<u64> {
+        let (_, progress) = self.groups.range(..=group).next_back()?;
+        Some(progress.newest_us)
+    }
+
     /// Whether nothing is missing from the first group received up to the end of `last`.
     pub fn is_complete(&self, last: u64) -> bool {
         self.resume(0).is_some_and(|(group, _)| group > last)

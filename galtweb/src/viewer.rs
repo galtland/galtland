@@ -16,6 +16,8 @@ const STALLED_US: u64 = 1_000_000;
 /// Frames that are older than this when they come are not in time, and neither are those after a missing one, until
 /// nobody would send that any more. Soon gateways would give them up.
 const LATE_US: u64 = 4_000_000;
+/// What is older comes too late to be seen, and all that comes after it would wait for it.
+const USEFUL_US: u64 = 3_000_000;
 /// How long to wait for one gateway before asking the next one as well.
 const STAGGER_US: u64 = 700_000;
 /// How much longer to wait for one that has greeted, so it is there. Then come a few round trips and the start of the
@@ -316,7 +318,10 @@ impl Viewer {
 
     /// The data channel is open.
     pub fn open(&mut self, id: u32, now_us: u64) {
-        let start = self.missing(now_us);
+        let start = self.missing(now_us).filter(|(group, _)| {
+            let before_us = self.timeline.time_at(*group);
+            before_us.is_some_and(|before_us| now_us < before_us + USEFUL_US)
+        });
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.heard_us = now_us;
             connection.receiver = Some(Receiver::new(self.track, start));
@@ -447,9 +452,9 @@ impl Viewer {
         if self.serving == Some(id) && now_us < self.trial_until_us {
             return;
         }
+        self.trial_until_us = 0;
         // What another held back says nothing about this one.
-        let is_trial = std::mem::take(&mut self.trial_until_us) > now_us;
-        if self.serving != Some(id) && !is_trial && !self.pace.is_late {
+        if self.serving != Some(id) && !self.pace.is_late {
             self.pace.begin(now_us);
         }
         let others = self.connections.keys().copied();
@@ -862,29 +867,50 @@ mod tests {
         assert_eq!(watch_slowly(100, |s| s % 6 != 2).1, Some(17));
     }
 
-    #[test]
-    fn a_gateway_is_not_judged_for_what_the_one_before_held_back() {
+    /// The first gateway holds back half of each second until another takes over, `after` seconds from the start.
+    fn hold_back(after: u64) -> Viewer {
         let mut viewer = viewer(3);
         run(&mut viewer, NOW, NOW);
         open(&mut viewer, 1, NOW);
-        for group in 0..3 {
+        for group in 0..after {
             let now_us = NOW + group * 1_000 * MS;
             send_part(&mut viewer, 1, (group, 0, Flags::NONE), now_us, now_us);
-            run(&mut viewer, now_us, now_us + 900 * MS);
+            let half_us = now_us + 500 * MS;
+            send_part(&mut viewer, 1, (group, 1, Flags::NONE), half_us, half_us);
+            run(&mut viewer, half_us, half_us + 400 * MS);
         }
-        // It has the rest of what the player still waits for.
-        open(&mut viewer, 2, NOW + 2_900 * MS);
-        let end = Flags::END_OF_GROUP;
-        for part in [(1, 1, end), (2, 0, Flags::NONE), (2, 1, end)] {
-            let made_us = NOW + (part.0 * 1_000 + u64::from(part.1) * 500) * MS;
-            send_part(&mut viewer, 2, part, made_us, NOW + 2_900 * MS);
+        viewer
+    }
+
+    #[test]
+    fn a_gateway_is_not_judged_for_what_the_one_before_held_back() {
+        // Before the first judgment, and between that and the second.
+        for after in [3, 12] {
+            let mut viewer = hold_back(after);
+            let id = *viewer.connections.last_key_value().expect("it asks").0;
+            open(&mut viewer, id, NOW + after * 1_000 * MS);
+            for group in after..after + 20 {
+                let now_us = NOW + group * 1_000 * MS;
+                send(&mut viewer, id, group, now_us);
+                run(&mut viewer, now_us, now_us + 900 * MS);
+            }
+            assert_eq!((viewer.serving, viewer.trouble()), (Some(id), None));
+            assert!(!viewer.pace.was_slow, "after {after} seconds");
         }
-        for group in 3..20 {
-            let now_us = NOW + group * 1_000 * MS;
-            assert!(send(&mut viewer, 2, group, now_us).is_some());
-            assert_eq!(viewer.serving, Some(2), "second {group}");
-            let asked = asked(&run(&mut viewer, now_us, now_us + 900 * MS));
-            assert_eq!(asked, [], "second {group}");
+    }
+
+    #[test]
+    fn it_does_not_ask_for_what_is_too_old_to_be_seen() {
+        let mut viewer = viewer(2);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        send(&mut viewer, 1, 4, NOW);
+        run(&mut viewer, NOW, NOW + 1_000 * MS);
+        for (after_ms, start) in [(2_900, Some((5, 0))), (3_100, None)] {
+            drain(&mut viewer);
+            viewer.open(2, NOW + after_ms * MS);
+            let start = Action::Send(2, Up::Start(start).encode());
+            assert_eq!(drain(&mut viewer), [start]);
         }
     }
 
