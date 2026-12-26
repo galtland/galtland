@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# The whole local gate: formatting, clippy, tests and the checks for the browser, each in its own target directory so that they
-# run at the same time. Exits nonzero if any of them fails.
+# The whole local gate: formatting, clippy, tests and the checks for the browser, each in its own target directory so
+# that they run at the same time. Exits nonzero if any of them fails.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 [ -n "${IN_NIX_SHELL:-}" ] || exec nix develop -c "$0"

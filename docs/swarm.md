@@ -2,6 +2,8 @@
 
 How galtland nodes pass a signed live stream to each other, what that protects against, and what was measured.
 
+How a web page takes the same stream from these nodes is in [Watching in a browser](browser.md).
+
 ## Terms
 
 - **Channel**: an Ed25519 key pair that signs media. It is unrelated to the key that identifies a node.
