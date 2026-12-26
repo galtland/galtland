@@ -213,7 +213,7 @@ outside is contacted. "In time" means within three seconds of publishing.
 | What the page loads | 3 MB compressed | 1.14 MB | yes |
 | WebKit for Linux | tried and reported | [cannot connect](#what-was-not-tested) | - |
 | Android's emulator with Chrome | no stop over 2 s | [not run](#what-was-not-tested) | open |
-| Two real networks, 10 minutes | direct, 99.9% in time | not run yet | open |
+| [Two real networks](#between-two-real-homes), 10 minutes | direct, 99.9% in time | direct, 100% of 47,107 frames | yes |
 
 ### Playing
 
@@ -257,6 +257,27 @@ last ten may be 5% above the ten before at most:
 
 Chromium stays where it is. Firefox goes up and down by about as much as it rose, so half an hour does not show whether
 it would rise further.
+
+### Between two real homes
+
+On 2026-12-26 OBS and the publisher ran in one home and a headless Chromium in another, on another network. Both were
+behind their own routers. The browser learned its address from two public STUN servers, no router was asked for a port,
+and iroh's public relays made the introduction. The stream took the direct path over the internet.
+
+| 10 minutes | |
+|---|---|
+| Frames in time | 47,107 of 47,107, 0.14 s after publishing in the median, 1.09 s at worst |
+| Pictures shown in time | 18,132 of 18,132, 1.46 s behind the publisher in the median |
+| Longest stop of the picture | 0.86 s |
+| First verified frame | 6.8 s after the page was opened, 7.9 s in two shorter runs. The simulator has 2.8 s |
+| Received per payload | 1.085 |
+
+It shows one pair of good home connections, and says nothing about other routers or crowds.
+
+**The first two attempts failed.** Both computers were also on the same VPN, so there were two paths. The gateway
+listened to a browser only on the one that the gateway had chosen, and Chromium sent by the other. Now a gateway hears a
+browser on every path from which it sent a valid check. No simulated browser had two paths. A test of the gateway has
+them now.
 
 ### On a phone's link, with little processor
 
@@ -503,7 +524,7 @@ A browser on a network with only IPv6 cannot watch now, unless its provider tran
 - **Chrome on Android.** The emulator comes only with the Android SDK, whose license somebody has to accept, and an
   image of the system with Chrome comes under Google's terms too. With both, it should be possible to try the page there
   without an account.
-- The public relays, and gateways and browsers in different real networks.
+- More than one pair of real networks, and Firefox between them.
 - Real home routers. Ports were opened only by miniupnpd, on a simulated router.
 - IPv6. The socket for browsers uses IPv4 only.
 - More than 11 browsers at once, and more than 10 at one gateway.
