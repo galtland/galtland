@@ -81,6 +81,8 @@ pub struct Watch {
     viewer: Viewer,
     player: Player,
     relays: Vec<(RelayId, RelayUrl)>,
+    /// Whether these are the relays of everybody, and not a few that were chosen for this page.
+    is_public: bool,
     /// Gateways find a page again by its key, and give it back its slot. It is as old as the page.
     key: SecretKey,
     /// Only while somebody uses it, because its connection to a relay is never quiet.
@@ -103,7 +105,8 @@ impl Watch {
         for relay in relays {
             urls.push(relay.parse::<RelayUrl>().map_err(failed)?);
         }
-        if urls.is_empty() {
+        let is_public = urls.is_empty();
+        if is_public {
             urls = RelayMode::Default.relay_map().urls();
         }
         let relays = urls.into_iter().map(|url| (RelayId::of(url.as_str()), url));
@@ -111,6 +114,7 @@ impl Watch {
             viewer: Viewer::new(link.parse().map_err(failed)?),
             player: Player::default(),
             relays: relays.collect(),
+            is_public,
             key: SecretKey::generate(),
             endpoint: Weak::new(),
             frames: 0,
@@ -154,10 +158,15 @@ impl Watch {
             .find(|(id, _)| Some(*id) == gateway.relay);
         let (_, relay) = relay.ok_or_else(|| failed("a relay that is not in the list"))?;
         let id = EndpointId::from_bytes(&gateway.peer.0).map_err(failed)?;
+        // If that relay is gone, the gateway is at another of the few that were chosen.
+        let mut to = EndpointAddr::new(id).with_relay_url(relay.clone());
+        for (_, other) in self.relays.iter().filter(|_| !self.is_public) {
+            to = to.with_relay_url(other.clone());
+        }
         let endpoint = self.endpoint.upgrade().unwrap_or_default();
         self.endpoint = Rc::downgrade(&endpoint);
         Ok(Talk {
-            to: EndpointAddr::new(id).with_relay_url(relay.clone()),
+            to,
             track: self.viewer.track(),
             relays: self.relays.iter().map(|(_, url)| url.clone()).collect(),
             key: self.key.clone(),

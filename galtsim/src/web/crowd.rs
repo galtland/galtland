@@ -70,7 +70,7 @@ pub async fn run(
     sleep(SETTLING).await;
     let taken = gateway.browsers_served();
     for newcomer in &mut newcomers {
-        newcomer.open(page, &relay, &link, View::PROBE).await?;
+        newcomer.open(page, &[&relay], &link, View::PROBE).await?;
         sleep(WATCHING).await;
     }
     gateway.stop_counting()?;

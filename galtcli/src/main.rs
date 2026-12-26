@@ -24,7 +24,7 @@ use galtcli::{channel, ingest};
 use galtcore::browser::{Gateway, WebLink};
 use galtcore::frame::Frame;
 use galtcore::id::{PeerId, Track};
-use galtcore::link::{Candidate, Link};
+use galtcore::link::{Candidate, Link, MAX_SERVERS, is_server};
 use iroh::{Endpoint, RelayUrl};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -109,15 +109,19 @@ struct Node {
     /// Give the kernel one packet at a time, so that simulated loss and interface counters see real packets.
     #[arg(long)]
     no_offload: bool,
-    /// Contact these relay servers and no others. They introduce nodes behind home routers to each other, and carry no
-    /// video. Without this, the public ones of the iroh project are used. All nodes of a broadcast need the same list.
+    /// Contact this server, which runs `galt-server`, and no others. It introduces nodes behind home routers to each
+    /// other, and carries no video. If it is given more than once, a broadcast goes on when one of them fails. The
+    /// publisher's link names them, so nobody else needs this. Without it, the public relays of the iroh project are used.
+    #[arg(long = "server", value_name = "HOST", value_parser = server)]
+    servers: Vec<String>,
+    /// Contact this relay of the iroh project's kind, too. Links do not name it, so all nodes of a broadcast need it.
     #[arg(long = "relay", value_name = "URL")]
     relays: Vec<RelayUrl>,
-    /// Trust the certificate in this DER file instead of the public authorities, for relays of your own.
-    #[arg(long, value_name = "FILE", requires = "relays")]
+    /// Trust the certificate in this DER file instead of the public authorities, for servers of your own.
+    #[arg(long, value_name = "FILE")]
     relay_ca: Vec<PathBuf>,
-    /// Contact no relay. Only nodes with public addresses, or on the same network, can then be reached.
-    #[arg(long, conflicts_with = "relays")]
+    /// Contact no server. Only nodes with public addresses, or on the same network, can then be reached.
+    #[arg(long, conflicts_with_all = ["servers", "relays"])]
     no_relay: bool,
     /// Serve web browsers too, this many at most, and print a link for them. They pass nothing on, so each takes a slot
     /// that other nodes could use to pass the stream on. Without a number, two slots are kept for those. With 0, this
@@ -134,12 +138,34 @@ struct Node {
     log: Option<PathBuf>,
 }
 
+/// Reads the name of a server.
+fn server(name: &str) -> Result<String, &'static str> {
+    if !is_server(name) {
+        return Err("only its name, such as live.example.org");
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
 impl Node {
+    /// Those servers that the link names count only if the command line says nothing else.
+    fn take_servers(&mut self, link: &Link) {
+        if self.servers.is_empty() && self.relays.is_empty() && !self.no_relay {
+            self.servers.clone_from(&link.servers);
+        }
+    }
+
     fn net(&self) -> anyhow::Result<NetConfig> {
-        let relays = match &self.relays[..] {
-            _ if self.no_relay => Relays::default(),
-            [] => Relays::public(),
-            urls => Relays::new(urls.iter().cloned()),
+        let relays = if self.no_relay {
+            Relays::default()
+        } else if self.servers.is_empty() && self.relays.is_empty() {
+            Relays::public()
+        } else {
+            let servers = self
+                .servers
+                .iter()
+                .map(|name| format!("https://{name}/").parse());
+            let servers = servers.collect::<Result<Vec<RelayUrl>, _>>()?;
+            Relays::new(servers.into_iter().chain(self.relays.iter().cloned()))
         };
         let mut authorities = self.relay_ca.iter();
         Ok(NetConfig {
@@ -179,7 +205,7 @@ async fn run_node(
     mut config: Config,
     slots: Option<u8>,
     router: Option<Router>,
-    bind: Option<SocketAddr>,
+    args: &Node,
     cache: Arc<LiveCache>,
     observe: impl FnMut(Observed<'_>),
 ) -> anyhow::Result<()> {
@@ -194,7 +220,7 @@ async fn run_node(
     let gateway = browsers::Config {
         track: config.track,
         slots,
-        bind: bind.and_then(|addr| match addr.ip() {
+        bind: args.bind.and_then(|addr| match addr.ip() {
             IpAddr::V4(ip) => Some(ip),
             IpAddr::V6(_) => None,
         }),
@@ -216,7 +242,13 @@ async fn run_node(
         broadcast: config.track.broadcast,
         gateways: [own].into_iter().chain(root).collect(),
     };
-    println!("for browsers: {link}");
+    // Each server has the page, so that people can take another one if theirs is gone.
+    for server in &args.servers {
+        println!("for browsers: https://{server}/#{link}");
+    }
+    if args.servers.is_empty() {
+        println!("for browsers: {link}");
+    }
     let mut serving = pin!(browsers::run(endpoint, gateway, cache.clone(), received));
     let mut node = pin!(node::run(endpoint, config, cache, observe));
     tokio::select! {
@@ -343,6 +375,10 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         })?),
         None => None,
     };
+    anyhow::ensure!(
+        node.servers.len() <= MAX_SERVERS,
+        "a link has room for {MAX_SERVERS} servers"
+    );
     let track = Track {
         channel: key.id(),
         broadcast,
@@ -367,6 +403,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
             relay: home_relay(&endpoint),
             addrs,
         },
+        servers: node.servers.clone(),
     };
     let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
     let router = node.router();
@@ -428,7 +465,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
             config,
             for_browsers,
             router.clone(),
-            node.bind,
+            &node,
             cache,
             |observed| {
                 log.borrow_mut().write(&observed);
@@ -446,11 +483,12 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
 async fn follow(
     link: Link,
     upload_kbit: u32,
-    node: Node,
+    mut node: Node,
     log: &RefCell<Log>,
     show: impl Fn(&Frame),
     until: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<(Summary, anyhow::Result<()>)> {
+    node.take_servers(&link);
     let net = node.net()?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
@@ -471,7 +509,7 @@ async fn follow(
     };
     let mut summary = Summary::default();
     let result = tokio::select! {
-        result = run_node(&endpoint, config, for_browsers, router.clone(), node.bind, Arc::default(), |observed| {
+        result = run_node(&endpoint, config, for_browsers, router.clone(), &node, Arc::default(), |observed| {
             if let Observed::Frame(frame) = observed {
                 summary.frame(frame.position(), now_us());
                 show(frame);

@@ -42,6 +42,8 @@ pub enum View<'a> {
     Page,
     /// The same for whoever steers the browser, which begins empty and may not play before somebody touches the page.
     Steered,
+    /// The real page from the first server itself, with nothing of the simulator.
+    Served,
     /// This video by itself, with `eyes.js` beside it.
     File(&'a Path),
 }
@@ -204,7 +206,7 @@ impl Browser {
     pub async fn open(
         &mut self,
         page: &Path,
-        relay: &Relay,
+        servers: &[&Relay],
         link: &str,
         view: View<'_>,
     ) -> anyhow::Result<()> {
@@ -215,12 +217,13 @@ impl Browser {
         let (path, stun, only, file) = match view {
             View::Probe { only, stun } => ("probe.html#link=", stun, only, None),
             View::Page => ("#", &[][..], false, None),
-            View::Steered => ("", &[][..], false, None),
+            View::Steered | View::Served => ("", &[][..], false, None),
             View::File(file) => ("file.html", &[][..], false, Some(file.to_owned())),
         };
+        let urls: Vec<&String> = servers.iter().map(|server| &server.url).collect();
         let site = Arc::new(Site {
             page: page.to_owned(),
-            settings: serde_json::json!({"relays": [&relay.url], "stun": stun}).to_string(),
+            settings: serde_json::json!({"relays": urls, "stun": stun}).to_string(),
             log: self.profile.with_extension(if file.is_some() {
                 "file.jsonl"
             } else {
@@ -243,6 +246,8 @@ impl Browser {
             self.sound = Some(self.start_sound()?);
         }
         let profile = self.profile.to_str().context("paths are plain text")?;
+        let names = servers.iter();
+        let names: Vec<String> = names.map(|s| format!(", EXCLUDE {}", s.ip)).collect();
         let mut args = match self.kind {
             Kind::Chromium => vec![
                 "chromium".to_owned(),
@@ -261,16 +266,15 @@ impl Browser {
                 },
                 // Nothing outside the simulation is even asked for by name.
                 format!(
-                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE {}",
-                    relay.ip
+                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost{}",
+                    names.concat()
                 ),
                 format!("--user-data-dir={profile}"),
             ],
             Kind::Firefox => {
-                fs::write(
-                    self.profile.join("cert_override.txt"),
-                    relay.override_line()?,
-                )?;
+                let lines = servers.iter().map(|server| server.override_line());
+                let lines = lines.collect::<anyhow::Result<Vec<_>>>()?;
+                fs::write(self.profile.join("cert_override.txt"), lines.concat())?;
                 fs::write(self.profile.join("user.js"), FIREFOX_PREFS)?;
                 let args = ["firefox", "--headless", "--no-remote", "--profile", profile];
                 args.map(str::to_owned).to_vec()
@@ -279,6 +283,10 @@ impl Browser {
         let only = if only { "&only=1" } else { "" };
         args.push(match view {
             View::Steered => "about:blank".into(),
+            View::Served => {
+                let server = servers.first().context("no server")?;
+                format!("{}#{link}", server.url)
+            }
             _ => format!("http://localhost:{PORT}/{path}{link}{only}"),
         });
         let mut script = String::new();

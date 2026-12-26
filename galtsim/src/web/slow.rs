@@ -87,7 +87,7 @@ pub async fn run(
     sleep(BEFORE).await;
     for (browser, _) in &mut browsers {
         browser
-            .open(page, &relay, &broadcast.link, View::Page)
+            .open(page, &[&relay], &broadcast.link, View::Page)
             .await?;
     }
     sleep(WATCHING).await;

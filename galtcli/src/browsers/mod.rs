@@ -28,6 +28,7 @@ use galtcore::browser::{
 use galtcore::id::{PeerId, Track};
 use galtcore::link::Candidate;
 use galtcore::random::Random;
+use galtcore::stun;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, SecretKey};
 use is::stun::StunMessage;
@@ -583,7 +584,7 @@ impl Browsers {
         let is_stun = packet.first().is_some_and(|first| *first < 4);
         let id = if is_stun {
             if self.open.is_some()
-                && let Some(answer) = discovery::answer_stun(packet, source)
+                && let Some(answer) = stun::answer(packet, source)
             {
                 let _ = self.socket.try_send_to(&answer, source);
                 return;

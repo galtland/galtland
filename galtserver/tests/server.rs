@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The program as it is, on this computer, as nodes and browsers use it.
+
+use std::fs;
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::Context;
+use galtcore::stun;
+use iroh::SecretKey;
+use iroh_relay::client::{Client, ClientBuilder};
+use iroh_relay::http::ProtocolVersion;
+use iroh_relay::protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg};
+use iroh_relay::quic::QuicClient;
+use iroh_relay::tls::{CaTlsConfig, default_provider};
+use n0_future::{SinkExt, StreamExt};
+use rustls::ClientConfig;
+use serde_json::Value;
+use tokio::net::UdpSocket;
+use tokio::time::{sleep, timeout};
+
+const HERE: &str = "127.0.0.1";
+/// Fits in a packet, as whatever nodes send each other.
+const MESSAGE: usize = 1_000;
+
+struct Server {
+    process: Child,
+    folder: PathBuf,
+    ports: [u16; 4],
+    tls: ClientConfig,
+}
+
+impl Server {
+    async fn start(name: &str, more: &str) -> anyhow::Result<Self> {
+        let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(folder.join("page"))?;
+        let made = rcgen::generate_simple_self_signed([HERE.to_owned()])?;
+        fs::write(folder.join("chain.pem"), made.cert.pem())?;
+        fs::write(folder.join("key.pem"), made.signing_key.serialize_pem())?;
+        fs::write(folder.join("page/index.html"), "a page".repeat(100))?;
+        let mut ports = [0; 4];
+        for port in &mut ports {
+            *port = TcpListener::bind((HERE, 0))?.local_addr()?.port();
+        }
+        let [https, http, discovery, stun] = ports;
+        let at = folder.display();
+        let config = format!(
+            "host = '{HERE}'\npage = '{at}/page'\nother_servers = ['other.example']\n{more}\n\
+             [certificate]\nchain = '{at}/chain.pem'\nkey = '{at}/key.pem'\n\
+             [listen]\naddress = '{HERE}'\nhttps = {https}\nhttp = {http}\ndiscovery = {discovery}\nstun = {stun}\n"
+        );
+        fs::write(folder.join("server.toml"), config)?;
+        let process = Command::new(env!("CARGO_BIN_EXE_galt-server"))
+            .arg("run")
+            .arg(folder.join("server.toml"))
+            .env_remove("RUST_LOG")
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let tls = CaTlsConfig::custom_roots([made.cert.der().clone()]);
+        let server = Self {
+            process,
+            folder,
+            ports,
+            tls: tls.client_config(default_provider())?,
+        };
+        let begun = Instant::now();
+        while server.health().await.is_err() {
+            anyhow::ensure!(
+                begun.elapsed() < Duration::from_secs(10),
+                "it does not start"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok(server)
+    }
+
+    async fn get(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        let url = format!("https://{HERE}:{}{path}", self.ports[0]);
+        self.fetch(url).await
+    }
+
+    async fn health(&self) -> anyhow::Result<Value> {
+        let url = format!("http://{HERE}:{}/healthz", self.ports[1]);
+        let answer = self.fetch(url).await?.error_for_status()?;
+        Ok(serde_json::from_str(&answer.text().await?)?)
+    }
+
+    async fn fetch(&self, url: String) -> anyhow::Result<reqwest::Response> {
+        let client = reqwest::Client::builder().tls_backend_preconfigured(self.tls.clone());
+        Ok(client.build()?.get(url).send().await?)
+    }
+
+    async fn connect(&self, key: &SecretKey) -> anyhow::Result<Client> {
+        let url = format!("https://{HERE}:{}/", self.ports[0]).parse::<iroh::RelayUrl>()?;
+        let client = ClientBuilder::new(url, key.clone(), iroh::dns::DnsResolver::new())
+            .tls_client_config(self.tls.clone())
+            .min_protocol_version(ProtocolVersion::V3);
+        Ok(client.connect().await?)
+    }
+
+    /// Ends it, and returns all that it wrote.
+    fn end(mut self) -> anyhow::Result<String> {
+        let id = self.process.id().to_string();
+        Command::new("kill").args(["-TERM", &id]).status()?;
+        let mut log = String::new();
+        let mut stderr = self.process.stderr.take().context("it is piped")?;
+        stderr.read_to_string(&mut log)?;
+        anyhow::ensure!(self.process.wait()?.success(), "it failed: {log}");
+        Ok(log)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Sends so many messages from one client to another as fast as it goes. Returns how many arrived within `during`.
+async fn send(server: &Server, count: usize, during: Duration) -> anyhow::Result<usize> {
+    let (from, to) = (SecretKey::generate(), SecretKey::generate());
+    let (mut sender, mut receiver) = (server.connect(&from).await?, server.connect(&to).await?);
+    let sending = async {
+        for _ in 0..count {
+            let message = ClientToRelayMsg::Datagrams {
+                dst_endpoint_id: to.public(),
+                datagrams: Datagrams::from([7; MESSAGE]),
+            };
+            sender.send(message).await?;
+        }
+        std::future::pending::<anyhow::Result<()>>().await
+    };
+    let mut arrived = 0;
+    let receiving = async {
+        while arrived < count {
+            match receiver.next().await.context("closed")?? {
+                RelayToClientMsg::Datagrams {
+                    remote_endpoint_id,
+                    datagrams,
+                } => {
+                    anyhow::ensure!(remote_endpoint_id == from.public());
+                    anyhow::ensure!(datagrams.contents[..] == [7; MESSAGE]);
+                    arrived += 1;
+                }
+                _ => continue,
+            }
+        }
+        anyhow::Ok(())
+    };
+    let both = async {
+        tokio::select! {
+            result = sending => result,
+            result = receiving => result,
+        }
+    };
+    if let Ok(result) = timeout(during, both).await {
+        result?;
+    }
+    Ok(arrived)
+}
+
+/// Uses every part once.
+async fn visit(server: &Server) -> anyhow::Result<()> {
+    let page = server.get("/").await?;
+    assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+    let policy = page.headers()["content-security-policy"].to_str()?;
+    assert!(policy.contains("wss://other.example"), "{policy}");
+    assert_eq!(page.text().await?, "a page".repeat(100));
+    let settings: Value = serde_json::from_str(&server.get("/settings.json").await?.text().await?)?;
+    let [https, _, discovery, stun] = server.ports;
+    let own = format!("https://{HERE}:{https}/");
+    assert_eq!(
+        settings["relays"],
+        serde_json::json!([own, "https://other.example/"])
+    );
+    assert_eq!(settings["stun"][0], format!("{HERE}:{stun}"));
+    assert_eq!(server.get("/../server.toml").await?.status(), 404);
+
+    assert_eq!(send(server, 3, Duration::from_secs(5)).await?, 3);
+
+    let endpoint = noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into())?;
+    let own = endpoint.local_addr()?;
+    let client = QuicClient::new(endpoint, server.tls.clone());
+    let at = SocketAddr::from((Ipv4Addr::LOCALHOST, discovery));
+    let connection = client.create_conn(at, HERE).await?;
+    let mut observed = connection.observed_external_addr();
+    let seen = timeout(Duration::from_secs(5), observed.next()).await?;
+    assert_eq!(seen, Some(own));
+    Ok(())
+}
+
+/// Asks so often for this socket's address. Returns how often it was told.
+async fn ask(server: &Server, count: u8) -> anyhow::Result<usize> {
+    let socket = UdpSocket::bind((HERE, 0)).await?;
+    socket.connect((HERE, server.ports[3])).await?;
+    let mut answers = 0;
+    for id in 0..count {
+        let mut request = [id; 20];
+        request[..8].copy_from_slice(&[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+        socket.send(&request).await?;
+        let mut answer = [0; 100];
+        if let Ok(len) = timeout(Duration::from_millis(100), socket.recv(&mut answer)).await {
+            let right = stun::answer(&request, socket.local_addr()?);
+            assert_eq!(Some(&answer[..len?]), right.as_deref());
+            answers += 1;
+        }
+    }
+    Ok(answers)
+}
+
+#[tokio::test]
+async fn it_does_its_work_and_writes_down_nobody_unless_asked_to() -> anyhow::Result<()> {
+    let until = humantime::format_rfc3339_seconds(SystemTime::now() + Duration::from_secs(3600));
+    let asked = format!("log_addresses_until = {until}");
+    for (name, more, is_asked) in [("quiet", "", false), ("loud", &asked[..], true)] {
+        let server = Server::start(name, more).await?;
+        visit(&server).await?;
+        assert_eq!(ask(&server, 1).await?, 1);
+        let numbers = &server.health().await?["numbers"];
+        assert_eq!(numbers["relayed_bytes"], 3 * MESSAGE);
+        assert_eq!(numbers["stun_answers"], 1);
+        let log = server.end()?;
+        assert!(log.contains(&format!("serves {HERE}")), "{log}");
+        for what in ["connection", "address discovery", "STUN"] {
+            assert_eq!(log.contains(&format!("{what}: {HERE}")), is_asked, "{log}");
+        }
+        // Its own name is the only one.
+        assert_eq!(log.matches(HERE).count() > 1, is_asked, "{log}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_address_gets_no_more_than_its_share() -> anyhow::Result<()> {
+    let limits = "limits = { relayed_each = [50000, 20000], stun_each = [5, 0.1], open_each = 3 }";
+    let server = Server::start("limits", limits).await?;
+    let key = SecretKey::generate;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(server.connect(&key()).await.context("one of the first")?);
+    }
+    assert!(server.connect(&key()).await.is_err());
+    held.pop();
+    sleep(Duration::from_millis(200)).await;
+    server
+        .connect(&key())
+        .await
+        .context("a seat that is free again")?;
+    drop(held);
+    sleep(Duration::from_millis(200)).await;
+
+    // 50 kB at once and 60 more in three seconds, of the 200 that it wants to send.
+    let arrived = send(&server, 200, Duration::from_secs(3)).await?;
+    assert!((60..=110).contains(&arrived), "{arrived}");
+    assert_eq!(ask(&server, 8).await?, 5);
+    Ok(())
+}

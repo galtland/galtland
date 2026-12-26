@@ -12,6 +12,8 @@ use crate::wire::{Reader, encode_candidate};
 
 /// Most addresses given for one node.
 pub const MAX_ADDRS: usize = 16;
+/// Most servers that a link names.
+pub const MAX_SERVERS: usize = 3;
 
 /// A node and where to reach it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,27 +34,55 @@ pub struct Link {
     /// Payload bits per second, from which each node works out how many copies it can send.
     pub bitrate: u32,
     pub root: Candidate,
+    /// Names of the servers that introduce nodes to each other, if they are not the usual ones.
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Error)]
 #[error("not a galtland link")]
 pub struct InvalidLink;
 
+/// Whether this can be the name of a server: a domain or an IPv4 address, and no port, path or anything else.
+pub fn is_server(name: &str) -> bool {
+    const LONGEST: usize = 253;
+
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
+    (1..=LONGEST).contains(&name.len()) && name.chars().all(is_plain)
+}
+
 impl Link {
     const PREFIX: &str = "galt:";
+    /// Without servers, and with them after the rest.
     const VERSION: u8 = 3;
+    const VERSION_WITH_SERVERS: u8 = 4;
 
     fn decode(body: &[u8]) -> Option<Self> {
         let mut reader = Reader::new(body);
-        if reader.u8()? != Self::VERSION {
-            return None;
-        }
-        let link = Self {
+        let version = reader.u8()?;
+        let mut link = Self {
             channel: ChannelId(reader.array()?),
             broadcast: BroadcastId(reader.u64()?),
             bitrate: reader.u32()?,
             root: reader.candidate()?,
+            servers: Vec::new(),
         };
+        match version {
+            Self::VERSION => {}
+            Self::VERSION_WITH_SERVERS => {
+                let count = usize::from(reader.u8()?);
+                if !(1..=MAX_SERVERS).contains(&count) {
+                    return None;
+                }
+                for _ in 0..count {
+                    let name = str::from_utf8(reader.u16_prefixed()?).ok()?;
+                    if !is_server(name) {
+                        return None;
+                    }
+                    link.servers.push(name.to_owned());
+                }
+            }
+            _ => return None,
+        }
         reader.finish(link)
     }
 
@@ -68,11 +98,23 @@ impl Link {
 
 impl fmt::Display for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut body = vec![Self::VERSION];
+        let servers = &self.servers[..self.servers.len().min(MAX_SERVERS)];
+        let mut body = vec![if servers.is_empty() {
+            Self::VERSION
+        } else {
+            Self::VERSION_WITH_SERVERS
+        }];
         body.extend_from_slice(&self.channel.0);
         body.extend_from_slice(&self.broadcast.0.to_be_bytes());
         body.extend_from_slice(&self.bitrate.to_be_bytes());
         encode_candidate(&mut body, &self.root);
+        if !servers.is_empty() {
+            body.push(servers.len() as u8);
+        }
+        for name in servers {
+            body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            body.extend_from_slice(name.as_bytes());
+        }
         write!(f, "{}{}", Self::PREFIX, BASE64URL_NOPAD.encode(&body))
     }
 }
@@ -105,6 +147,7 @@ mod tests {
                     ([0, 0, 0, 0, 0, 0, 0, 1u16], 5).into(),
                 ],
             },
+            servers: Vec::new(),
         }
     }
 
@@ -114,6 +157,22 @@ mod tests {
         assert_eq!(text.parse(), Ok(link()));
         assert!((0..text.len()).all(|len| text[..len].parse::<Link>().is_err()));
         assert!(format!("{text}AAAA").parse::<Link>().is_err());
+    }
+
+    #[test]
+    fn links_name_servers_and_nothing_else_in_their_place() {
+        let with = |servers: &[&str]| Link {
+            servers: servers.iter().map(|name| (*name).to_owned()).collect(),
+            ..link()
+        };
+        let two = with(&["live.example.org", "192.0.2.1"]);
+        let text = two.to_string();
+        assert_eq!(text.parse(), Ok(two));
+        // One that is cut after the first server would say less than its publisher meant.
+        assert!((0..text.len()).all(|len| text[..len].parse::<Link>().is_err()));
+        for name in ["", "a/b", "me@a", "a:1", "a b", &"a".repeat(254)] {
+            assert_eq!(with(&[name]).to_string().parse::<Link>(), Err(InvalidLink));
+        }
     }
 
     #[test]

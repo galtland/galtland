@@ -174,7 +174,7 @@ pub async fn run(
     // OBS takes a while to begin. Meanwhile the browsers play the clip from a file.
     for viewer in viewers.iter_mut().filter(|viewer| viewer.remote.is_none()) {
         let file = View::File(&broadcast.clip);
-        viewer.browser.open(page, &relay, "", file).await?;
+        viewer.browser.open(page, &[&relay], "", file).await?;
     }
     sleep(Duration::from_secs(18)).await;
     let mut from_file = Vec::new();
@@ -243,9 +243,11 @@ impl Viewer {
 
     async fn watch(&mut self, page: &Path, relay: &Relay, link: &str) -> anyhow::Result<()> {
         let Some(remote) = &mut self.remote else {
-            return self.browser.open(page, relay, link, View::Page).await;
+            return self.browser.open(page, &[relay], link, View::Page).await;
         };
-        self.browser.open(page, relay, link, View::Steered).await?;
+        self.browser
+            .open(page, &[relay], link, View::Steered)
+            .await?;
         remote.attach().await?;
         remote.hold(UPRIGHT.0, UPRIGHT.1).await?;
         let slowly = serde_json::json!({"rate": 4});

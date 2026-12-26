@@ -13,6 +13,7 @@ mod pairs;
 mod ports;
 mod relay;
 mod report;
+mod server;
 mod swarm;
 mod web;
 
@@ -96,6 +97,12 @@ enum Name {
     WebHostile,
     /// One computer that is fifty browsers, at a gateway with four slots, and people who come later.
     WebCrowd,
+    /// Two servers with the page. One is killed in mid-stream while people watch, and later the other one.
+    WebServer,
+    /// 200 viewers at home come within a minute, and each loads the page.
+    ServerCrowd,
+    /// Somebody sends media through the server, and then floods a node with introductions, while others come to watch.
+    ServerAbuse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -183,6 +190,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::WebPairs => web::pairs(seed, &galt, &page, &dir).await?,
         Name::Web => web::run(web::Scenario::Vanish, seed, &galt, &page, &dir).await?,
         Name::WebCrowd => web::crowd(seed, &galt, &page, &dir).await?,
+        Name::WebServer => web::server(seed, &galt, &page, &dir).await?,
+        Name::ServerCrowd => server::crowd(seed, &galt, &page, &dir).await?,
+        Name::ServerAbuse => server::abuse(seed, &galt, &dir).await?,
         Name::WebHostile => web::run(web::Scenario::Hostile, seed, &galt, &page, &dir).await?,
     };
     let result = serde_json::json!({

@@ -5,6 +5,7 @@
 
 mod browsers;
 mod gateway;
+mod relay;
 
 use std::fs::File;
 use std::io::{LineWriter, Write};
@@ -45,6 +46,17 @@ struct Cli {
     /// Be so many browsers that watch there and take all the room, instead of trying different attacks.
     #[arg(long)]
     crowd: Option<usize>,
+    /// Send media through the first relay over so many connections.
+    #[arg(long)]
+    push: Option<u8>,
+    /// Receive that, and write to `--taken` how many bytes came each second.
+    #[arg(long, requires = "taken")]
+    take: Option<u8>,
+    #[arg(long)]
+    taken: Option<PathBuf>,
+    /// Flood the node of the link with introductions through the first relay.
+    #[arg(long)]
+    knock: bool,
     #[arg(long = "relay")]
     relays: Vec<RelayUrl>,
     #[arg(long)]
@@ -84,12 +96,17 @@ async fn main() -> anyhow::Result<()> {
         gateway,
         attack: target,
         crowd,
+        push,
+        take,
+        taken,
+        knock,
         relays,
         relay_ca,
         log,
         attacks,
         no_offload,
     } = Cli::parse();
+    let first = relays.first().cloned();
     let mut authorities = relay_ca.iter();
     let relays = authorities.try_fold(Relays::new(relays), |relays, file| relays.with_ca(file))?;
     if let Some(target) = target {
@@ -97,6 +114,16 @@ async fn main() -> anyhow::Result<()> {
             Some(count) => browsers::crowd(target, relays, count).await,
             None => browsers::attack(target, relays).await,
         };
+    }
+    let first = || first.context("no relay");
+    if let Some(count) = push {
+        return relay::push(relays, first()?, count).await;
+    }
+    if let (Some(count), Some(taken)) = (take, taken) {
+        return relay::take(relays, first()?, count, &taken).await;
+    }
+    if knock {
+        return relay::knock(relays, first()?, link.root.peer).await;
     }
     let endpoint = bind(NetConfig {
         no_offload,

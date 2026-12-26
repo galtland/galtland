@@ -12,5 +12,6 @@ pub mod peers;
 pub mod playout;
 pub mod random;
 pub mod receive;
+pub mod stun;
 pub mod swarm;
 pub mod wire;

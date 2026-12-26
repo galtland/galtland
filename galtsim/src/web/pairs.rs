@@ -2,16 +2,12 @@
 
 //! Which routers let a browser reach a gateway, and how long that takes.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
-use galtcli::browsers::discovery;
 use galtcore::random::Random;
 use serde::Serialize;
-use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
@@ -160,9 +156,9 @@ async fn measure(
     }
     // Until the publisher knows of it, as in a broadcast that has gone on for a while.
     sleep(Duration::from_secs(10)).await;
-    let before = relay.relayed_bytes();
+    let before = relay.relayed_bytes()?;
     let stun = if help == Help::Settings {
-        vec![answer_stun(&network).await?]
+        vec![(relay.ip, 3478).into()]
     } else {
         Vec::new()
     };
@@ -171,7 +167,9 @@ async fn measure(
         stun: &stun,
     };
     for browser in &mut browsers {
-        browser.open(page, &relay, &link_for_browsers, view).await?;
+        browser
+            .open(page, &[&relay], &link_for_browsers, view)
+            .await?;
     }
     let until = Instant::now() + PATIENCE;
     while Instant::now() < until && !browsers.iter().all(Browser::has_frames) {
@@ -194,30 +192,9 @@ async fn measure(
         });
         browser.stop().await?;
     }
-    let relayed = relay.relayed_bytes() - before;
+    let relayed = relay.relayed_bytes()? - before;
     for node in [&mut publisher, &mut helper] {
         node.stop().await?;
     }
     Ok((pairs, relayed))
-}
-
-/// Starts a STUN server and returns its address.
-async fn answer_stun(network: &Network) -> anyhow::Result<SocketAddr> {
-    const PORT: u16 = 3478;
-
-    let server = network.add("stun", home(20_000, 10)).await?;
-    let ip = server.ip().context("it has an address")?;
-    server.spawn(async move |_| {
-        let socket = UdpSocket::bind((ip, PORT)).await?;
-        let mut packet = [0; 1_500];
-        loop {
-            let (len, from) = socket.recv_from(&mut packet).await?;
-            if let Some(answer) = discovery::answer_stun(&packet[..len], from) {
-                socket.send_to(&answer, from).await?;
-            }
-        }
-        #[allow(unreachable_code)]
-        anyhow::Ok(())
-    })?;
-    Ok((ip, PORT).into())
 }

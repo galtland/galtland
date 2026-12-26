@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -152,6 +153,8 @@ pub async fn run(
     let mut ticks = interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last: Option<(u64, Instant)> = None;
+    let relays = node.relays.clone();
+    let mut home = pin!(relays.keep_home(endpoint));
     loop {
         node.locate();
         needs_relay &= home_relay(endpoint).is_none();
@@ -202,6 +205,7 @@ pub async fn run(
             Some(_) = node.tasks.join_next() => {}
             Ok(_) = addrs.updated() => {}
             Ok(_) = reports.updated() => {}
+            () = &mut home => {}
             _ = ticks.tick() => {}
             () = updates.finished(), if is_publisher => break,
             () = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {

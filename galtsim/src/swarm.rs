@@ -321,7 +321,12 @@ impl Node {
                     .split_inclusive('\n')
                     .filter(|line| line.ends_with('\n'));
                 if let Some(link) = lines.find_map(|line| line.strip_prefix("for browsers: ")) {
-                    return link.trim().to_owned();
+                    // What comes before is the address of a page.
+                    let link = link.trim();
+                    return link
+                        .rsplit_once('#')
+                        .map_or(link, |(_, link)| link)
+                        .to_owned();
                 }
                 sleep(Duration::from_millis(10)).await;
             }
@@ -625,8 +630,13 @@ pub async fn run(
     for viewer in &mut viewers {
         viewer.start_counting()?;
     }
-    let relayed = || relays.iter().map(Relay::relayed_bytes).sum::<u64>();
-    let mut relayed_so_far = vec![relayed()];
+    let relayed = || {
+        relays
+            .iter()
+            .map(Relay::relayed_bytes)
+            .sum::<anyhow::Result<u64>>()
+    };
+    let mut relayed_so_far = vec![relayed()?];
     let measuring = Instant::now();
     let mut silenced: Vec<Silenced> = Vec::new();
     let mut plans = scenario.silence.iter();
@@ -640,7 +650,7 @@ pub async fn run(
         if second <= scenario.measure_s {
             upload.push((now_us(), traffic(&publisher.device)?.sent));
         }
-        relayed_so_far.push(relayed());
+        relayed_so_far.push(relayed()?);
         if second == scenario.measure_s {
             for viewer in &mut viewers {
                 viewer.stop_counting()?;
@@ -704,7 +714,7 @@ pub async fn run(
                     .map(|pair| pair[1] - pair[0])
                     .max()
                     .unwrap_or(0),
-                total_bytes: relayed(),
+                total_bytes: relayed()?,
                 introductions,
             }),
         },

@@ -107,7 +107,7 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     let mut broadcast = Broadcast::start(&network, &relay, None, galt, dir).await?;
     let mut remote = browser.steer().await?;
     browser
-        .open(page, &relay, &broadcast.link, View::Steered)
+        .open(page, &[&relay], &broadcast.link, View::Steered)
         .await?;
     remote.attach().await?;
     remote.hold(UPRIGHT.0, UPRIGHT.1).await?;

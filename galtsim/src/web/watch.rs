@@ -190,12 +190,12 @@ pub async fn run(
     // Until all know of each other, as in a broadcast that has gone on for a while.
     sleep(Duration::from_secs(10)).await;
 
-    let mut relayed_until = vec![relay.relayed_bytes()];
+    let mut relayed_until = vec![relay.relayed_bytes()?];
     for (index, (browser, _)) in browsers.iter_mut().take(LATECOMER).enumerate() {
         // The same number each start at one that will fail them.
         let first = index / 2 % hostile_count.max(2);
         browser
-            .open(page, &relay, &links[first], View::PROBE)
+            .open(page, &[&relay], &links[first], View::PROBE)
             .await?;
         sleep(Duration::from_millis(500)).await;
     }
@@ -220,13 +220,13 @@ pub async fn run(
         reports.map(|report| report.total.bytes).sum()
     };
     let received_before = received(&browsers);
-    relayed_until.push(relay.relayed_bytes());
+    relayed_until.push(relay.relayed_bytes()?);
     let (usage, steady_ms) = (use_of(&browsers)?, now_ms());
     sleep(STEADY).await;
     let (used, steady_ms) = (use_of(&browsers)?, steady_ms..now_ms());
 
     let received = received(&browsers) - received_before;
-    relayed_until.push(relay.relayed_bytes());
+    relayed_until.push(relay.relayed_bytes()?);
     let mut troubles = Vec::new();
     if is_hostile {
         let mut args = vec![
@@ -243,7 +243,7 @@ pub async fn run(
         // It knows only the gateway under attack.
         browsers[LATECOMER]
             .0
-            .open(page, &relay, &links[gateway_count], View::PROBE)
+            .open(page, &[&relay], &links[gateway_count], View::PROBE)
             .await?;
         sleep(TROUBLE).await;
         troubles.push((begun..now_ms(), None));
@@ -336,7 +336,7 @@ pub async fn run(
                 .collect(),
         });
     }
-    relayed_until.push(relay.relayed_bytes());
+    relayed_until.push(relay.relayed_bytes()?);
     // Introductions, and an attacker, go through it before and after.
     let relayed = relayed_until[2] - relayed_until[1];
     let measured = (STEADY + 2 * TROUBLE).as_secs_f64();
@@ -460,12 +460,15 @@ pub async fn run(
     Ok((verdict, report))
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     now_us() / 1_000
 }
 
 /// The gateway that serves most browsers, by name and index.
-fn busiest(browsers: &[(Browser, bool)], gateways: &[Node]) -> anyhow::Result<(String, usize)> {
+pub(super) fn busiest(
+    browsers: &[(Browser, bool)],
+    gateways: &[Node],
+) -> anyhow::Result<(String, usize)> {
     let mut count = BTreeMap::new();
     for (browser, _) in browsers {
         if let Some(peer) = browser.last().and_then(|report| report.serving) {
@@ -491,7 +494,7 @@ fn arrivals(reports: &[Report]) -> impl Iterator<Item = &(u64, String)> {
 }
 
 /// Who sent the last new frame before that time.
-fn serving_at(reports: &[Report], at_ms: u64) -> Option<String> {
+pub(super) fn serving_at(reports: &[Report], at_ms: u64) -> Option<String> {
     let before = arrivals(reports).filter(|(at, _)| *at <= at_ms).last();
     before.map(|(_, peer)| peer.clone())
 }
@@ -512,7 +515,7 @@ fn longest_stay_ms(reports: &[Report], gateways: &BTreeSet<String>) -> u64 {
 }
 
 /// The longest time within `span` without a new frame.
-fn longest_gap_ms(reports: &[Report], span: &Range<u64>) -> u64 {
+pub(super) fn longest_gap_ms(reports: &[Report], span: &Range<u64>) -> u64 {
     // The last second may not have been reported yet.
     let end = span.end - 1_500;
     let mut last = span.start;
