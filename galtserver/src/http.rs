@@ -129,7 +129,8 @@ impl Server {
     }
 
     fn answer(&self, request: Request<Incoming>, ip: IpAddr, seat: &Arc<Seat>) -> Response<Body> {
-        if request.method() != Method::GET && request.method() != Method::HEAD {
+        // HEAD would take as much from the limits of the page as GET, and cost whoever asks nothing.
+        if request.method() != Method::GET {
             return text(StatusCode::METHOD_NOT_ALLOWED, "there is only GET here");
         }
         let mut answer = match request.uri().path() {

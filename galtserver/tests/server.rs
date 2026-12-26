@@ -7,11 +7,14 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use galtcore::stun;
+use http::Method;
 use iroh::SecretKey;
+use iroh_relay::MAX_PACKET_SIZE;
 use iroh_relay::client::{Client, ClientBuilder};
 use iroh_relay::http::ProtocolVersion;
 use iroh_relay::protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg};
@@ -19,9 +22,12 @@ use iroh_relay::quic::QuicClient;
 use iroh_relay::tls::{CaTlsConfig, default_provider};
 use n0_future::{SinkExt, StreamExt};
 use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
 use serde_json::Value;
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsConnector;
 
 const HERE: &str = "127.0.0.1";
 /// Fits in a packet, as whatever nodes send each other.
@@ -80,18 +86,18 @@ impl Server {
 
     async fn get(&self, path: &str) -> anyhow::Result<reqwest::Response> {
         let url = format!("https://{HERE}:{}{path}", self.ports[0]);
-        self.fetch(url).await
+        self.request(Method::GET, url).await
     }
 
     async fn health(&self) -> anyhow::Result<Value> {
         let url = format!("http://{HERE}:{}/healthz", self.ports[1]);
-        let answer = self.fetch(url).await?.error_for_status()?;
+        let answer = self.request(Method::GET, url).await?.error_for_status()?;
         Ok(serde_json::from_str(&answer.text().await?)?)
     }
 
-    async fn fetch(&self, url: String) -> anyhow::Result<reqwest::Response> {
+    async fn request(&self, method: Method, url: String) -> anyhow::Result<reqwest::Response> {
         let client = reqwest::Client::builder().tls_backend_preconfigured(self.tls.clone());
-        Ok(client.build()?.get(url).send().await?)
+        Ok(client.build()?.request(method, url).send().await?)
     }
 
     async fn connect(&self, key: &SecretKey) -> anyhow::Result<Client> {
@@ -165,6 +171,27 @@ async fn send(server: &Server, count: usize, during: Duration) -> anyhow::Result
     Ok(arrived)
 }
 
+/// Whether the server ends a connection to the relay as soon as it hears how long the next message is.
+async fn refuses_message(server: &Server, len: usize) -> anyhow::Result<bool> {
+    let tls = TlsConnector::from(Arc::new(server.tls.clone()));
+    let stream = TcpStream::connect((HERE, server.ports[0])).await?;
+    let mut stream = tls.connect(ServerName::try_from(HERE)?, stream).await?;
+    let request = "GET /relay HTTP/1.1\r\nhost: here\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+                   sec-websocket-version: 13\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
+                   sec-websocket-protocol: iroh-relay-v3\r\n\r\n";
+    stream.write_all(request.as_bytes()).await?;
+    let mut answer = [0; 1_000];
+    let read = stream.read(&mut answer).await?;
+    anyhow::ensure!(answer[..read].starts_with(b"HTTP/1.1 101"));
+    // One binary message, of which only the beginning comes.
+    let mut begin = vec![0x82, 0xff];
+    begin.extend_from_slice(&(len as u64).to_be_bytes());
+    begin.extend_from_slice(&[0; 100]);
+    stream.write_all(&begin).await?;
+    let end = async { while stream.read(&mut answer).await.is_ok_and(|read| read > 0) {} };
+    Ok(timeout(Duration::from_secs(2), end).await.is_ok())
+}
+
 /// Uses every part once.
 async fn visit(server: &Server) -> anyhow::Result<()> {
     let page = server.get("/").await?;
@@ -181,6 +208,8 @@ async fn visit(server: &Server) -> anyhow::Result<()> {
     );
     assert_eq!(settings["stun"][0], format!("{HERE}:{stun}"));
     assert_eq!(server.get("/../server.toml").await?.status(), 404);
+    let head = server.request(Method::HEAD, own).await?;
+    assert_eq!(head.status(), 405);
 
     assert_eq!(send(server, 3, Duration::from_secs(5)).await?, 3);
 
@@ -280,6 +309,10 @@ async fn an_address_gets_no_more_than_its_share() -> anyhow::Result<()> {
     let arrived = send(&server, 200, Duration::from_secs(3)).await?;
     assert!((60..=110).contains(&arrived), "{arrived}");
     assert_eq!(ask(&server, 8).await?, 5);
+
+    // Whatever waits for its turn is in memory, so it has to be short.
+    assert!(!refuses_message(&server, MAX_PACKET_SIZE).await?);
+    assert!(refuses_message(&server, 100_000).await?);
 
     // To one receiver it gets 20 kB across, and to the next one as much again.
     let server = Server::start("to-one", "limits = { relayed_to_one = [20000, 1] }").await?;

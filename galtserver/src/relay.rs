@@ -138,8 +138,9 @@ impl Relay {
         ip: IpAddr,
         seat: Arc<Seat>,
     ) -> anyhow::Result<()> {
-        /// What iroh's relay takes at most.
-        const LONGEST: usize = 1 << 20;
+        /// The longest that iroh's relay passes on, and its kind. A message is in memory before any limit counts it, and
+        /// stays there while it waits.
+        const LONGEST: usize = iroh_relay::MAX_PACKET_SIZE + 8;
 
         let parts = upgraded.downcast::<TokioIo<TlsStream<TcpStream>>>();
         let parts = parts.ok().context("not a stream of this server")?;
