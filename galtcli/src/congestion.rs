@@ -28,6 +28,12 @@ const INITIAL_WINDOW: u64 = 128 * 1024;
 /// How much longer than the shortest round trip one may take. More is time in a queue, which this sender does not have
 /// to fill to use the link.
 const LONGEST_QUEUE: Duration = Duration::from_millis(60);
+/// What a queue never slows the sender down below, in bytes for each second of the round trip: a stream of 4 Mbit/s with
+/// its overhead. A route can also get longer for good, which looks like a queue that nobody can shorten. Two children at
+/// this rate still leave room on a link that has just enough for them, so that a real queue does get shorter.
+const STREAM_RATE: f64 = 600_000.0;
+/// What CUBIC keeps of its window when there is congestion.
+const KEPT: f64 = 0.7;
 
 impl Default for LossTolerantConfig {
     fn default() -> Self {
@@ -89,13 +95,23 @@ impl RecentLoss {
     }
 }
 
-impl LossTolerant {
-    /// Lets a long queue get shorter, once for all that was sent before this did so the last time.
-    fn give_way(&mut self, now: Instant, sent: Instant) {
-        // Others may have filled it, and would take the whole link if this one always gave way.
-        if self.window() > INITIAL_WINDOW {
-            (self.cubic).on_congestion_event(now, sent, false, false, 0, 0);
-        }
+#[derive(Debug, PartialEq, Eq)]
+enum Pace {
+    Faster,
+    Same,
+    Slower,
+}
+
+/// What to do about a window, given the shortest round trip and the one of now.
+fn pace(window: u64, shortest: Duration, trip: Duration) -> Pace {
+    // Others may have filled the queue, and would take the whole link if this one always gave way.
+    let least = (KEPT * INITIAL_WINDOW as f64).max(STREAM_RATE * trip.as_secs_f64());
+    if trip.saturating_sub(shortest) <= LONGEST_QUEUE || (window as f64) < least {
+        Pace::Faster
+    } else if KEPT * window as f64 > least {
+        Pace::Slower
+    } else {
+        Pace::Same
     }
 }
 
@@ -110,10 +126,11 @@ impl Controller for LossTolerant {
         rtt: &RttEstimator,
     ) {
         self.recent.on_ack(bytes);
-        if rtt.get().saturating_sub(rtt.min()) > LONGEST_QUEUE {
-            self.give_way(now, sent);
-        } else {
-            self.cubic.on_ack(now, sent, bytes, pn, app_limited, rtt);
+        match pace(self.window(), rtt.min(), rtt.get()) {
+            Pace::Faster => (self.cubic).on_ack(now, sent, bytes, pn, app_limited, rtt),
+            Pace::Same => {}
+            // Once for all that was sent before the last time.
+            Pace::Slower => (self.cubic).on_congestion_event(now, sent, false, false, 0, 0),
         }
     }
 
@@ -193,29 +210,45 @@ mod tests {
         assert_eq!(congestion_events(&mut recent, 200, 20_000), 0);
     }
 
-    #[test]
-    fn a_long_queue_slows_the_sender_down_but_not_below_a_stream() {
-        const TRIP: Duration = Duration::from_millis(100);
-
+    /// Where the window of a sender ends up that begins with a large one.
+    fn settled(shortest: Duration, trip: Duration) -> u64 {
         let begun = Instant::now();
         let mut cubic = CubicConfig::default();
         cubic.initial_window(8 * INITIAL_WINDOW);
-        let mut sender = LossTolerant {
-            cubic: Arc::new(cubic).build(begun, PACKET as u16),
-            recent: RecentLoss::default(),
-        };
-        let mut windows = Vec::new();
-        for trip in 1..=20 {
-            let sent = begun + TRIP * trip;
-            for packet in 1..=sender.window() / PACKET {
+        let mut cubic = Arc::new(cubic).build(begun, PACKET as u16);
+        for round in 1..=20 {
+            let sent = begun + trip * round;
+            for packet in 1..=cubic.window() / PACKET {
                 let sent = sent + Duration::from_micros(packet);
-                sender.give_way(sent + TRIP, sent);
+                if pace(cubic.window(), shortest, trip) == Pace::Slower {
+                    cubic.on_congestion_event(sent + trip, sent, false, false, 0, 0);
+                }
             }
-            windows.push(sender.window());
         }
-        assert!(windows[0] > 4 * INITIAL_WINDOW, "{windows:?}");
-        assert!(windows[19] <= INITIAL_WINDOW, "{windows:?}");
-        assert!(windows[19] > INITIAL_WINDOW / 2, "{windows:?}");
+        cubic.window()
+    }
+
+    #[test]
+    fn a_long_queue_slows_the_sender_down_but_not_below_a_stream() {
+        let ms = Duration::from_millis;
+        assert_eq!(settled(ms(100), ms(150)), 8 * INITIAL_WINDOW);
+        let window = settled(ms(40), ms(120));
+        assert!(
+            (INITIAL_WINDOW / 2..=INITIAL_WINDOW).contains(&window),
+            "{window}"
+        );
+        // Or the route got longer for good.
+        for trip in [200, 300, 500] {
+            let rate = settled(ms(40), ms(trip)) * 1000 / trip;
+            assert!((600_000..=860_000).contains(&rate), "{rate} at {trip} ms");
+        }
+    }
+
+    #[test]
+    fn a_window_too_small_for_a_stream_grows_in_spite_of_a_queue() {
+        let (shortest, trip) = (Duration::from_millis(40), Duration::from_millis(300));
+        assert_eq!(pace(100_000, shortest, trip), Pace::Faster);
+        assert_eq!(pace(200_000, shortest, trip), Pace::Same);
     }
 
     #[test]
