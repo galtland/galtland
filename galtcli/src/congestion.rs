@@ -4,10 +4,14 @@
 //!
 //! CUBIC takes every loss for congestion: at 0.5% random loss and 90 ms round trip it cannot sustain 4 Mbit/s however
 //! fast the link is. A full queue loses far more than that, so loss below a threshold is not passed on to it.
+//!
+//! What is under that threshold can still fill the queue of a home router all the time. Then each part of the stream
+//! waits there, and often for a repeat as well, at every hop: a tree that has to catch up falls further behind. So
+//! a queue that gets long counts as congestion too.
 
 use std::any::Any;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Controller, ControllerFactory, ControllerMetrics, RttEstimator};
 use noq_proto::congestion::CubicConfig;
@@ -17,13 +21,16 @@ pub struct LossTolerantConfig {
     cubic: Arc<CubicConfig>,
 }
 
+/// A tenth of a second at 10 Mbit/s, or two large first frames. A node takes a child only if its upload has room for one
+/// more copy, so there is no rate to find out from next to nothing. Starting there put every new child about a second
+/// behind, and its own children further.
+const INITIAL_WINDOW: u64 = 128 * 1024;
+/// How much longer than the shortest round trip one may take. More is time in a queue, which this sender does not have
+/// to fill to use the link.
+const LONGEST_QUEUE: Duration = Duration::from_millis(60);
+
 impl Default for LossTolerantConfig {
     fn default() -> Self {
-        /// A tenth of a second at 10 Mbit/s, or two large first frames. A node takes a child only if its upload has
-        /// room for one more copy, so there is no rate to find out from next to nothing. Starting there put every new
-        /// child about a second behind, and its own children further.
-        const INITIAL_WINDOW: u64 = 128 * 1024;
-
         let mut cubic = CubicConfig::default();
         cubic.initial_window(INITIAL_WINDOW);
         Self {
@@ -82,6 +89,16 @@ impl RecentLoss {
     }
 }
 
+impl LossTolerant {
+    /// Lets a long queue get shorter, once for all that was sent before this did so the last time.
+    fn give_way(&mut self, now: Instant, sent: Instant) {
+        // Others may have filled it, and would take the whole link if this one always gave way.
+        if self.window() > INITIAL_WINDOW {
+            (self.cubic).on_congestion_event(now, sent, false, false, 0, 0);
+        }
+    }
+}
+
 impl Controller for LossTolerant {
     fn on_ack(
         &mut self,
@@ -93,7 +110,11 @@ impl Controller for LossTolerant {
         rtt: &RttEstimator,
     ) {
         self.recent.on_ack(bytes);
-        self.cubic.on_ack(now, sent, bytes, pn, app_limited, rtt);
+        if rtt.get().saturating_sub(rtt.min()) > LONGEST_QUEUE {
+            self.give_way(now, sent);
+        } else {
+            self.cubic.on_ack(now, sent, bytes, pn, app_limited, rtt);
+        }
     }
 
     fn on_congestion_event(
@@ -170,6 +191,31 @@ mod tests {
         assert!(congestion_events(&mut recent, 20, 20_000) > 50);
         // A link that recovers is trusted again at once.
         assert_eq!(congestion_events(&mut recent, 200, 20_000), 0);
+    }
+
+    #[test]
+    fn a_long_queue_slows_the_sender_down_but_not_below_a_stream() {
+        const TRIP: Duration = Duration::from_millis(100);
+
+        let begun = Instant::now();
+        let mut cubic = CubicConfig::default();
+        cubic.initial_window(8 * INITIAL_WINDOW);
+        let mut sender = LossTolerant {
+            cubic: Arc::new(cubic).build(begun, PACKET as u16),
+            recent: RecentLoss::default(),
+        };
+        let mut windows = Vec::new();
+        for trip in 1..=20 {
+            let sent = begun + TRIP * trip;
+            for packet in 1..=sender.window() / PACKET {
+                let sent = sent + Duration::from_micros(packet);
+                sender.give_way(sent + TRIP, sent);
+            }
+            windows.push(sender.window());
+        }
+        assert!(windows[0] > 4 * INITIAL_WINDOW, "{windows:?}");
+        assert!(windows[19] <= INITIAL_WINDOW, "{windows:?}");
+        assert!(windows[19] > INITIAL_WINDOW / 2, "{windows:?}");
     }
 
     #[test]
