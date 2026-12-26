@@ -375,12 +375,16 @@ impl Talk {
         Ok(())
     }
 
-    /// Call it in any case, and nothing after it.
+    /// Call it in any case, and then only [`Talk::release`].
     pub fn close(&self) {
-        self.endpoint.take();
         if let Some(conn) = self.conn.take() {
             conn.close(0u8.into(), b"");
         }
+    }
+
+    /// Lets go of the connection to the relay, which ends with the last that uses it.
+    pub fn release(&self) {
+        self.endpoint.take();
     }
 
     async fn bind(&self) -> Result<Endpoint, JsError> {

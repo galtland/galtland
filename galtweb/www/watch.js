@@ -4,6 +4,8 @@
 
 import init, { Watch } from "./galtweb.js";
 
+const LINGER_MS = 2_000;
+
 // Watches the broadcast of a link. Calls `changed` with the state, and true for a new frame or false for anything else.
 // Returns the state, and functions that stop it, or let it rest and wake it. The settings name relays, and STUN servers
 // to ask beside the gateways.
@@ -17,6 +19,12 @@ export async function watch(link, { relays, stun }, changed) {
   const connections = new Map();
   let timer;
   let dueAt = Infinity;
+
+  // Whoever has just left a gateway, or was failed by it at once, asks another one. The way to the relay stays that long.
+  const hangUp = (talk) => {
+    talk.close();
+    setTimeout(() => talk.release(), LINGER_MS);
+  };
 
   // Handles everything that is to do now. Every event ends here.
   const run = () => {
@@ -38,7 +46,7 @@ export async function watch(link, { relays, stun }, changed) {
       } else {
         const connection = connections.get(id);
         connections.delete(id);
-        connection?.talk?.close();
+        if (connection?.talk) hangUp(connection.talk);
         connection?.pc.close();
       }
     }
@@ -71,7 +79,7 @@ export async function watch(link, { relays, stun }, changed) {
     channel.binaryType = "arraybuffer";
     channel.onopen = () => {
       connection.channel = channel;
-      talk.close();
+      hangUp(talk);
       state.open(id, Date.now());
       run();
     };
