@@ -10,8 +10,7 @@ use galtcore::id::{PeerId, RelayId};
 use galtcore::receive::Violation;
 use galtcore::wire::{ALPN, MAX_CONTROL_LEN, Reach};
 use iroh::endpoint::{
-    AckFrequencyConfig, Connection, Path, QuicTransportConfig, ReadExactError, RecvStream,
-    SendStream, VarInt, presets,
+    Connection, Path, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
 };
 use iroh::unstable_net_report::NetReport;
 use iroh::{Endpoint, TransportAddr, Watcher};
@@ -71,13 +70,10 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     /// more after nine times. By default the first repeat takes a second. iroh uses this value towards relays.
     const EXPECTED_ROUND_TRIP: Duration = Duration::from_millis(111);
 
-    // By default every second packet is acknowledged, which is nearly all that a viewer without children sends. A gap in
-    // the packets is still reported at once.
-    let mut acks = AckFrequencyConfig::default();
-    acks.ack_eliciting_threshold(9u8.into());
+    // Every second packet is acknowledged, which is nearly all that a viewer without children sends. Asking for fewer
+    // (`ack_frequency_config`) can end the connection with a panic after losses: https://github.com/n0-computer/noq/issues/957
     let transport = QuicTransportConfig::builder()
         .initial_rtt(EXPECTED_ROUND_TRIP)
-        .ack_frequency_config(Some(acks))
         .max_idle_timeout(Some(IDLE.try_into()?))
         .default_path_max_idle_timeout(IDLE)
         .keep_alive_interval(KEEP_ALIVE)
