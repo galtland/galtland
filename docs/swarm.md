@@ -469,11 +469,26 @@ for 10 minutes of the test signal. All 18,160 frames arrived, over a direct path
 ### Real video
 
 OBS 33 with generated video and sound at 720p, 30 pictures and about 47 audio frames a second and 3.9 Mbit/s, to `galt
-publish --rtmp`, to `galt play` in a window on a virtual display. The final run between two networks is still to come.
+publish --rtmp`, to `galt play` in a window on a virtual display.
 
 **On one machine**: the picture and the sound arrive. When OBS is killed and started again, the same link and the same
 window go on. OBS with its default key frame setting is refused within about 3.5 seconds of connecting, with the setting
 to change. In what the player gets, the sound is 20 to 37 ms ahead of the picture, as OBS sends it.
+
+**Between two real home networks**, 30 minutes over the public relays. OBS, the publisher and the player were on one
+network, and the viewer that serves the player on the other. So each frame of the player crossed the internet twice,
+until that viewer was killed half way. A minute later a viewer started there again and got the stream from the player:
+
+| | Required | Measured |
+|---|---|---|
+| Frames within 5 s, at the player | 99.9% | 140,047 of 140,047 |
+| Frames within 5 s, at the other viewer, before and after | 99.9% | 70,120 of 70,120 and 64,828 of 64,828 |
+| From the RTMP input to the player, 95% | 3 s | 0.60 s, 0.54 in the median |
+| Longest gap, which was when the serving viewer was killed | 2 s | 0.90 s |
+| Sound against picture in the stream, by their times | 100 ms | 2 ms at most |
+
+The paths were direct. The second viewer took 434 MB directly and 0.8 MB through relays. A public relay told two of the
+nodes at their start that it was slowing them down for sending too much. Both had the stream 1 to 3 seconds later.
 
 **A rehearsal of the final run**, 30 minutes with all nodes on one machine and the public relays. The publisher has room
 for one viewer, so the one with the window hangs below another one. That one is killed half way and comes back:
