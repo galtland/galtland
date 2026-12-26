@@ -89,6 +89,7 @@ async fn gateway(slots: u8) -> anyhow::Result<Gateway> {
         bind: None,
         relays: relays.clone(),
         root: None,
+        router: None,
         spoil: None,
     };
     let name = browser::Gateway {
@@ -271,6 +272,8 @@ async fn a_browser_hears_only_of_gateways_that_have_a_slot() -> anyhow::Result<(
                 helper: Some(helper),
             };
             other.ask(announce).await?;
+            // The publisher notes it when it has seen where it comes from, or gives up on that.
+            timeout(Duration::from_secs(5), other.conn.closed()).await?;
             free.extend(has_slot.then(|| PeerId(*other.endpoint.id().as_bytes())));
         }
         let mut talk = gateway.talk().await?;

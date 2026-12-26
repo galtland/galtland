@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Has the router in front of this computer let browsers in, over UPnP, NAT-PMP or PCP.
+
+use std::num::NonZeroU16;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use portmapper::{Client, Config};
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use super::discovery::Located;
+
+/// The router's door for one port. It closes by itself some time after nobody renews it, two hours at most.
+#[derive(Clone, Default)]
+pub struct Router {
+    /// Whoever holds it open.
+    client: Arc<Mutex<Option<Client>>>,
+}
+
+impl Router {
+    /// Keeps `port` open, and says where that is outside, for as long as somebody polls this.
+    pub(super) async fn keep_open(&self, port: NonZeroU16, located: watch::Sender<Located>) {
+        /// When to ask again a router that did not answer, or refused.
+        const RETRY: Duration = Duration::from_secs(30);
+
+        loop {
+            // PCP comes last, by itself. This client renews with another nonce, for which a router opens another port
+            // and leaves the one before until its time is over.
+            for enable_pcp in [false, true] {
+                let config = Config {
+                    enable_pcp,
+                    enable_upnp: !enable_pcp,
+                    enable_nat_pmp: !enable_pcp,
+                    ..Config::default()
+                };
+                while self.hold(config.clone(), port, &located).await {}
+            }
+            let mut way = located.subscribe();
+            // Also when the way out is there again.
+            let renewals = way.borrow_and_update().renewals;
+            let renewed = way.wait_for(|located| located.renewals != renewals);
+            let _ = timeout(RETRY, renewed).await;
+        }
+    }
+
+    /// Opens the port, and returns when it is not open any more. Returns false if it never was.
+    async fn hold(
+        &self,
+        config: Config,
+        port: NonZeroU16,
+        located: &watch::Sender<Located>,
+    ) -> bool {
+        /// For everything the client tries.
+        const PATIENCE: Duration = Duration::from_secs(10);
+
+        // A client remembers for minutes that nobody answered it, so each attempt gets its own.
+        let client = Client::new(config);
+        self.replace(Some(client.clone()));
+        let mut outside = client.watch_external_address();
+        let mut way = located.subscribe();
+        let renewals = way.borrow_and_update().renewals;
+        // Without knowing what the router speaks, the client would try only UPnP.
+        let _ = client.probe().await;
+        client.update_local_port(port);
+        let opened = timeout(PATIENCE, outside.wait_for(Option::is_some));
+        let is_open = opened.await.is_ok_and(|opened| opened.is_ok());
+        let follow = async {
+            loop {
+                let Some(addr) = *outside.borrow_and_update() else {
+                    return;
+                };
+                located.send_modify(|located| located.forwarded = Some(addr.into()));
+                if outside.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = follow => {}
+            // Perhaps the router started anew and forgot, or this computer is behind another one.
+            _ = way.wait_for(|located| located.renewals != renewals) => {}
+        }
+        located.send_modify(|located| located.forwarded = None);
+        self.clone().close().await;
+        is_open
+    }
+
+    /// Closes the port if it is open. A program that is killed cannot do this.
+    pub async fn close(self) {
+        const PATIENCE: Duration = Duration::from_secs(2);
+        /// For the answer to a request that is on its way.
+        const ANSWER: Duration = Duration::from_millis(500);
+
+        let Some(client) = self.replace(None) else {
+            return;
+        };
+        let mut outside = client.watch_external_address();
+        let opened = timeout(ANSWER, outside.wait_for(Option::is_some));
+        let is_open = opened.await.is_ok_and(|opened| opened.is_ok());
+        if is_open {
+            client.deactivate();
+            // The client does one thing after the other, so this answer comes after the port is closed.
+            let _ = timeout(PATIENCE, client.probe()).await;
+        }
+    }
+
+    fn replace(&self, client: Option<Client>) -> Option<Client> {
+        let mut current = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut current, client)
+    }
+}

@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use data_encoding::HEXLOWER;
-use galtcli::browsers::{self, MAX_BROWSERS};
+use galtcli::browsers::{self, MAX_BROWSERS, Router};
 use galtcli::cache::LiveCache;
 use galtcli::log::Log;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
@@ -27,6 +27,7 @@ use galtcore::id::{PeerId, Track};
 use galtcore::link::{Candidate, Link};
 use iroh::{Endpoint, RelayUrl};
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
@@ -124,6 +125,10 @@ struct Node {
     #[arg(long, value_name = "SLOTS", num_args = 0..=1, require_equals = true, conflicts_with = "no_relay")]
     #[arg(value_parser = clap::value_parser!(u8).range(..=i64::from(MAX_BROWSERS)))]
     browsers: Option<Option<u8>>,
+    /// Do not ask the router of this network to let browsers in. Without this, --browsers opens one UDP port there while
+    /// `galt` runs, over UPnP, NAT-PMP or PCP.
+    #[arg(long)]
+    no_port_mapping: bool,
     /// Write a CSV line for each frame, parent and barred peer.
     #[arg(long)]
     log: Option<PathBuf>,
@@ -143,6 +148,11 @@ impl Node {
             relays: authorities.try_fold(relays, |relays, file| relays.with_ca(file))?,
             browsers: self.browsers.is_some(),
         })
+    }
+
+    /// What to ask for a way in for browsers. Close it in the end.
+    fn router(&self) -> Option<Router> {
+        (self.browsers.is_some() && !self.no_port_mapping).then(Router::default)
     }
 
     /// Divides the slots into those for nodes and those for browsers.
@@ -168,6 +178,7 @@ async fn run_node(
     endpoint: &Endpoint,
     mut config: Config,
     slots: Option<u8>,
+    router: Option<Router>,
     bind: Option<SocketAddr>,
     cache: Arc<LiveCache>,
     observe: impl FnMut(Observed<'_>),
@@ -189,6 +200,7 @@ async fn run_node(
         }),
         relays: config.relays.clone(),
         root: config.root.clone(),
+        router,
         spoil: None,
     };
     let own = Gateway {
@@ -257,8 +269,20 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Waits until the user or the system asks this program to stop.
 async fn interrupted() -> anyhow::Result<()> {
-    Ok(tokio::signal::ctrl_c().await?)
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = terminate.recv() => {}
+    }
+    Ok(())
+}
+
+async fn close(router: Option<Router>) {
+    if let Some(router) = router {
+        router.close().await;
+    }
 }
 
 async fn run_play(args: Watch) -> anyhow::Result<()> {
@@ -345,6 +369,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         },
     };
     let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
+    let router = node.router();
     println!("{link}");
     let source = match listener {
         None => None,
@@ -370,7 +395,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = interrupted() => {}
             () = async { match seconds {
                 Some(seconds) => sleep(Duration::from_secs(seconds)).await,
                 None => std::future::pending().await,
@@ -402,6 +427,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
             &endpoint,
             config,
             for_browsers,
+            router.clone(),
             node.bind,
             cache,
             |observed| {
@@ -410,6 +436,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         ),
         publishing,
     );
+    close(router).await;
     endpoint.close().await;
     serving
 }
@@ -428,6 +455,7 @@ async fn follow(
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
     let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
+    let router = node.router();
     if for_browsers.is_some() {
         // Browsers can only ask for this node at a relay.
         let _ = timeout(LOCATE, is_located(&endpoint)).await;
@@ -443,7 +471,7 @@ async fn follow(
     };
     let mut summary = Summary::default();
     let result = tokio::select! {
-        result = run_node(&endpoint, config, for_browsers, node.bind, Arc::default(), |observed| {
+        result = run_node(&endpoint, config, for_browsers, router.clone(), node.bind, Arc::default(), |observed| {
             if let Observed::Frame(frame) = observed {
                 summary.frame(frame.position(), now_us());
                 show(frame);
@@ -453,6 +481,7 @@ async fn follow(
         result = until => result,
     };
     summary.finish(&endpoint, now_us());
+    close(router).await;
     endpoint.close().await;
     Ok((summary, result))
 }

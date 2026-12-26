@@ -27,6 +27,8 @@ galtcore.workspace = true
 iroh.workspace = true
 iroh-relay = { version = "1.7.0", default-features = false }
 n0-future = "0.3.2"
+# Also what iroh asks routers with.
+portmapper = { version = "0.20.2", default-features = false }
 noq = { version = "1.7.0", default-features = false }
 # Only for its congestion controllers. Must be the version iroh uses.
 noq-proto = { version = "1.7.0", default-features = false }

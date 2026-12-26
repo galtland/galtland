@@ -6,20 +6,23 @@
 //! read, and so is what all of them together can take.
 
 pub mod client;
-mod discovery;
+mod directory;
+pub mod discovery;
 mod introduction;
+mod router;
 pub mod rtc;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use bytes::Bytes;
 use galtcore::browser::{
-    Ask, CONFIRM_EVERY, Chunks, Description, Down, Gateway, MAX_CANDIDATES, MAX_CHUNK,
-    MAX_GATEWAYS, MAX_HELPERS, Reply, Up, WINDOW,
+    Ask, CONFIRM_EVERY, Chunks, Description, Down, Gateway, MAX_CANDIDATES, MAX_CHUNK, MAX_HELPERS,
+    Reply, Up, WINDOW,
 };
 use galtcore::id::{PeerId, Track};
 use galtcore::link::Candidate;
@@ -33,7 +36,10 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
+use self::directory::{Directory, Known, Source};
+use self::discovery::Located;
 use self::introduction::{Asked, Event, MAX_INTRODUCTIONS};
+pub use self::router::Router;
 use self::rtc::{BATCH, End, Identity, Rtc};
 use crate::cache::LiveCache;
 use crate::net::{is_own, now_us};
@@ -66,6 +72,8 @@ pub struct Config {
     pub relays: Relays,
     /// Who knows other gateways. `None` for the publisher, to whom they announce themselves.
     pub root: Option<Candidate>,
+    /// Asked to let browsers in, or `None` to leave it alone. Whoever made it closes it.
+    pub router: Option<Router>,
     /// Changes what is sent, to simulate a hostile gateway.
     pub spoil: Option<fn(Bytes) -> Bytes>,
 }
@@ -80,14 +88,22 @@ pub async fn run(
     let socket =
         Arc::new(UdpSocket::bind((config.bind.unwrap_or(Ipv4Addr::UNSPECIFIED), 0)).await?);
     let (for_quic, quic) = mpsc::channel(16);
-    let (found, mut public) = watch::channel(None);
+    let (found, mut located) = watch::channel(Located::default());
     let mut tasks = JoinSet::new();
-    let discovery = discovery::run(socket.clone(), quic, config.relays.clone(), found);
+    let discovery = discovery::run(socket.clone(), quic, config.relays.clone(), found.clone());
     tasks.spawn(async move {
         if let Err(error) = discovery.await {
             warn!("browsers may not find a path to this gateway: {error:#}");
         }
     });
+    // A socket that listens only to this computer has nothing to gain.
+    let is_outside = config.bind.is_none_or(|ip| !ip.is_loopback());
+    if let Some(router) = config.router.clone().filter(|_| is_outside) {
+        let port = socket.local_addr()?.port();
+        let port = NonZeroU16::new(port).context("a socket without a port")?;
+        tasks.spawn(discovery::watch_way_out(endpoint.clone(), found.clone()));
+        tasks.spawn(async move { router.keep_open(port, found).await });
+    }
     let (events, mut asked) = mpsc::channel(MAX_INTRODUCTIONS);
     let (has_slot, is_free) = watch::channel(config.slots > 0);
     if let Some(root) = config.root.clone() {
@@ -96,7 +112,7 @@ pub async fn run(
             config.relays.clone(),
             root,
             config.track,
-            public.clone(),
+            located.clone(),
             is_free,
             events.clone(),
         );
@@ -147,7 +163,7 @@ pub async fn run(
                 }
             }
             Ok(()) = arrivals.changed(), if gateway.is_serving() => gateway.wake_all(),
-            Ok(()) = public.changed() => gateway.locate(*public.borrow_and_update()),
+            Ok(()) = located.changed() => gateway.locate(*located.borrow_and_update()),
             () = finished.finished(), if !is_finished => {
                 is_finished = true;
                 gateway.wake_all();
@@ -200,29 +216,19 @@ struct Browsers {
     socket: Arc<UdpSocket>,
     port: u16,
     for_quic: mpsc::Sender<(Vec<u8>, SocketAddr)>,
-    /// How others see the socket.
-    public: Option<SocketAddr>,
-    /// Whether anybody can send packets there.
-    is_open: bool,
+    located: Located,
+    /// Where anybody can send packets.
+    open: Option<SocketAddr>,
     browsers: BTreeMap<u64, Browser>,
     next: u64,
     sources: Sources,
     /// Which browser a check of ICE is for.
     users: HashMap<String, u64>,
-    /// Gateways that announced themselves here, or that the publisher told of.
-    known: Vec<Known>,
+    directory: Directory,
     /// Of whom the publisher told.
     helpers: Vec<SocketAddr>,
     offers: Meter,
     random: Random,
-}
-
-struct Known {
-    gateway: Gateway,
-    /// By its own account, when it was last heard of.
-    has_slot: bool,
-    helper: Option<SocketAddr>,
-    until: Instant,
 }
 
 /// Which browser sends from an address.
@@ -390,13 +396,13 @@ impl Browsers {
             port: socket.local_addr()?.port(),
             socket,
             for_quic,
-            public: None,
-            is_open: false,
+            located: Located::default(),
+            open: None,
             browsers: BTreeMap::new(),
             next: 0,
             sources: Sources::default(),
             users: HashMap::new(),
-            known: Vec::new(),
+            directory: Directory::default(),
             helpers: Vec::new(),
             offers: Meter::new(MAX_OFFERS, Duration::from_secs(1)),
             random: Random(now_us()),
@@ -445,7 +451,7 @@ impl Browsers {
         };
         let others = (browser.serving.as_ref())
             .is_some_and(|serving| now >= serving.tell_at)
-            .then(|| Down::others(&self.others(browser.peer)));
+            .then(|| Down::others(&self.directory.free(&mut self.random, browser.peer)));
         let Some(browser) = self.browsers.get_mut(&id) else {
             return Ok(());
         };
@@ -517,7 +523,7 @@ impl Browsers {
 
         let is_stun = packet.first().is_some_and(|first| *first < 4);
         let id = if is_stun {
-            if self.is_open
+            if self.open.is_some()
                 && let Some(answer) = discovery::answer_stun(packet, source)
             {
                 let _ = self.socket.try_send_to(&answer, source);
@@ -556,9 +562,15 @@ impl Browsers {
             .map(|(id, _)| *id)
     }
 
-    fn locate(&mut self, public: Option<SocketAddr>) {
-        self.public = public;
-        self.is_open = public.is_some_and(|addr| addr.port() == self.port && is_own(addr.ip()));
+    fn locate(&mut self, located: Located) {
+        let open = located.open();
+        if open != self.open {
+            match open {
+                Some(addr) => info!("browsers can reach this gateway at {addr} from anywhere"),
+                None => info!("only some browsers can reach this gateway now"),
+            }
+        }
+        (self.located, self.open) = (located, open);
     }
 
     fn handle(&mut self, event: Event, now: Instant) {
@@ -566,9 +578,23 @@ impl Browsers {
             Event::Asked(asked) => asked,
             Event::Told { others, helpers } => {
                 for gateway in others {
-                    self.know(gateway, true, None, now);
+                    self.learn(gateway, Source::Publisher, true, None, now);
                 }
                 self.helpers = helpers;
+                return;
+            }
+            Event::Announced { ask, peer, source } => {
+                let source = source.map_or(Source::Relayed, Source::Address);
+                if let Ask::Announce {
+                    track,
+                    has_slot,
+                    relay,
+                    helper,
+                } = ask
+                    && track == self.config.track
+                {
+                    self.learn(Gateway { peer, relay }, source, has_slot, helper, now);
+                }
                 return;
             }
         };
@@ -577,15 +603,7 @@ impl Browsers {
                 Some(Reply::UnknownTrack)
             }
             Ask::Hello(_) => Some(self.welcome(peer, None)),
-            Ask::Announce {
-                has_slot,
-                relay,
-                helper,
-                ..
-            } => {
-                self.know(Gateway { peer, relay }, has_slot, helper, now);
-                Some(self.welcome(peer, self.public.filter(|_| self.is_open)))
-            }
+            Ask::Announce { .. } => Some(self.welcome(peer, self.open)),
             Ask::Offer(offer) => Some(match self.open(peer, offer, now) {
                 Ok(answer) => Reply::Answer(answer),
                 Err(why) => {
@@ -608,50 +626,38 @@ impl Browsers {
         let _ = reply.send(answer);
     }
 
-    fn know(&mut self, gateway: Gateway, has_slot: bool, helper: Option<SocketAddr>, now: Instant) {
-        /// Longer than two announcements.
-        const VALID: Duration = Duration::from_secs(75);
-        const MAX_KNOWN: usize = 64;
-
-        self.known
-            .retain(|known| known.gateway.peer != gateway.peer && now < known.until);
+    fn learn(
+        &mut self,
+        gateway: Gateway,
+        source: Source,
+        has_slot: bool,
+        helper: Option<SocketAddr>,
+        now: Instant,
+    ) {
         if gateway.peer != self.me {
-            self.known.push(Known {
+            let known = Known {
                 gateway,
+                source,
                 has_slot,
                 helper,
-                until: now + VALID,
-            });
+            };
+            self.directory.learn(known, now);
         }
-        let excess = self.known.len().saturating_sub(MAX_KNOWN);
-        self.known.drain(..excess);
-    }
-
-    /// Some of the other gateways that have a slot, chosen anew each time.
-    fn others(&self, but: PeerId) -> Vec<Gateway> {
-        let free = self.known.iter().filter(|known| known.has_slot);
-        let known = free.map(|known| known.gateway);
-        let mut others: Vec<Gateway> = known.filter(|gateway| gateway.peer != but).collect();
-        Random(now_us()).shuffle(&mut others);
-        others.truncate(MAX_GATEWAYS);
-        others
     }
 
     /// Names this gateway as a helper only to other gateways. A browser that asks an address for its own takes nothing
     /// else from there: Chromium drops the rest.
     fn welcome(&mut self, to: PeerId, own: Option<SocketAddr>) -> Reply {
-        let known = self.known.iter().filter(|known| known.gateway.peer != to);
-        let known = known.filter_map(|known| known.helper);
-        let mut helpers: Vec<SocketAddr> = known.chain(self.helpers.iter().copied()).collect();
-        self.random.shuffle(&mut helpers);
-        helpers.retain(|helper| Some(*helper) != self.public);
+        let mut helpers = self.directory.helpers(&mut self.random, to);
+        helpers.extend_from_slice(&self.helpers);
+        helpers.retain(|helper| Some(*helper) != self.open);
         helpers.splice(..0, own);
         helpers.truncate(MAX_HELPERS);
         Reply::Welcome {
             has_slot: self.has_slot(),
             clock_us: now_us(),
             helpers,
-            others: self.others(to),
+            others: self.directory.free(&mut self.random, to),
         }
     }
 
@@ -707,13 +713,14 @@ impl Browsers {
         Ok(description)
     }
 
-    /// Where browsers can reach this gateway: its public address, and those in its own network.
+    /// Where browsers can reach this gateway: what its router opened, its public address, and those in its own network.
     fn addrs(&self) -> Vec<SocketAddr> {
         let addr = self.endpoint.addr();
         let own = addr.ip_addrs().map(|addr| addr.ip().to_canonical());
         let own = own.filter(|ip| ip.is_ipv4() && !ip.is_loopback() && is_own(*ip));
         let own = own.map(|ip| SocketAddr::new(ip, self.port));
-        let mut addrs: Vec<SocketAddr> = self.public.into_iter().chain(own).collect();
+        let outside = [self.located.forwarded, self.located.public];
+        let mut addrs: Vec<SocketAddr> = outside.into_iter().flatten().chain(own).collect();
         addrs.dedup();
         addrs.truncate(MAX_CANDIDATES);
         addrs

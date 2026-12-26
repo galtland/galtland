@@ -29,6 +29,8 @@ pub enum Spoil {
     Alter,
     /// Sign a frame with another key.
     Forge,
+    /// Send only the start of some groups and nothing of others. Every frame that it does send is right.
+    Withhold,
 }
 
 pub async fn run(
@@ -41,6 +43,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     /// One frame in this many, so that the browser has something to play first.
     const FORGED: u32 = 45;
+    /// Frames that a group begins with.
+    const START: u32 = 12;
 
     let _ = timeout(Duration::from_secs(10), is_located(endpoint)).await;
     let own = Gateway {
@@ -65,6 +69,7 @@ pub async fn run(
         bind: None,
         relays,
         root: Some(root),
+        router: None,
         spoil: (spoil == Spoil::Alter).then_some(alter),
     };
     let spoiled = Arc::new(LiveCache::default());
@@ -73,6 +78,10 @@ pub async fn run(
     let key = ChannelKey::from_bytes(&[42; 32]);
     let node = node::run(endpoint, node, Arc::default(), |observed| {
         if let Observed::Frame(frame) = observed {
+            let position = frame.position();
+            if spoil == Spoil::Withhold && (position.group % 4 == 0 || position.frame >= START) {
+                return;
+            }
             count += 1;
             let is_forged = spoil == Spoil::Forge && count % FORGED == 0;
             spoiled.push(if is_forged {

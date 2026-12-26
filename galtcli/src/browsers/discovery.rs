@@ -15,6 +15,8 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use iroh::endpoint::RelayStatus;
+use iroh::{Endpoint, Watcher};
 use iroh_relay::defaults::DEFAULT_RELAY_QUIC_PORT;
 use iroh_relay::quic::QuicClient;
 use n0_future::StreamExt;
@@ -25,7 +27,31 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
 use tracing::debug;
 
+use crate::net::is_own;
 use crate::relays::Relays;
+
+/// What is known about the way to a gateway's socket from outside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Located {
+    /// How others see the socket.
+    pub public: Option<SocketAddr>,
+    /// Where the router lets packets for it in, by its own account.
+    pub forwarded: Option<SocketAddr>,
+    /// How often the way out came back, or changed. A router that forgot it this way forgot the rest as well.
+    pub renewals: u32,
+}
+
+impl Located {
+    /// Where anybody can send packets. What the router says counts only if a relay sees the same address: with another
+    /// router in front of that one, as many providers have, nothing gets in there.
+    pub fn open(&self) -> Option<SocketAddr> {
+        let public = self.public?;
+        if is_own(public.ip()) {
+            return Some(public);
+        }
+        self.forwarded.filter(|addr| addr.ip() == public.ip())
+    }
+}
 
 /// Tells this socket's public address, and keeps it valid, until the receiver is gone. `packets` are those on the socket
 /// that are for nobody else.
@@ -33,7 +59,7 @@ pub async fn run(
     socket: Arc<UdpSocket>,
     packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     relays: Relays,
-    found: watch::Sender<Option<SocketAddr>>,
+    found: watch::Sender<Located>,
 ) -> anyhow::Result<()> {
     const RETRY: Duration = Duration::from_secs(5);
 
@@ -60,7 +86,7 @@ pub async fn run(
 async fn watch_address(
     client: &QuicClient,
     host: &str,
-    found: &watch::Sender<Option<SocketAddr>>,
+    found: &watch::Sender<Located>,
 ) -> anyhow::Result<()> {
     const PATIENCE: Duration = Duration::from_secs(3);
 
@@ -70,9 +96,31 @@ async fn watch_address(
     let mut observed = conn.observed_external_addr();
     while let Some(addr) = observed.next().await {
         let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-        found.send_if_modified(|known| known.replace(addr) != Some(addr));
+        found.send_if_modified(|located| {
+            let before = located.public.replace(addr);
+            located.renewals += u32::from(before.is_some_and(|before| before != addr));
+            before != Some(addr)
+        });
     }
     anyhow::bail!("the connection ended")
+}
+
+/// Counts how often the relay is there again after it was gone, which takes half a minute to show.
+pub async fn watch_way_out(endpoint: Endpoint, found: watch::Sender<Located>) {
+    let mut status = endpoint.home_relay_status();
+    let mut was_lost = false;
+    let mut has_begun = false;
+    loop {
+        let is_there = status.get().iter().any(RelayStatus::is_connected);
+        if is_there && was_lost {
+            found.send_modify(|located| located.renewals += 1);
+        }
+        has_begun |= is_there;
+        was_lost = has_begun && !is_there;
+        if status.updated().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// The part of the socket's traffic that is QUIC.
@@ -170,6 +218,25 @@ pub fn answer_stun(packet: &[u8], source: SocketAddr) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_router_behind_another_one_opens_nothing() {
+        let at = |ip: [u8; 4], port| Some(SocketAddr::from((ip, port)));
+        let (public, elsewhere) = (at([192, 0, 2, 1], 5), at([100, 64, 0, 1], 9));
+        let open = |public, forwarded| {
+            let located = Located {
+                public,
+                forwarded,
+                renewals: 0,
+            };
+            located.open()
+        };
+        assert_eq!(open(public, at([192, 0, 2, 1], 9)), at([192, 0, 2, 1], 9));
+        assert_eq!(open(public, elsewhere), None);
+        assert_eq!(open(public, None), None);
+        assert_eq!(open(None, elsewhere), None);
+        assert_eq!(open(at([127, 0, 0, 1], 5), None), at([127, 0, 0, 1], 5));
+    }
 
     #[test]
     fn stun_tells_the_source_and_leaves_checks_of_ice_alone() {

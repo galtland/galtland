@@ -27,6 +27,14 @@
         hash = "sha256-Yd6yWYGO9K0GapVloCYjBDmGPNhjQ4GjwfguNRld5pI=";
         cargoHash = "sha256-p1FiSuTIKR9VM4y8DRXk+/VA1xxSqhmVSR43yu5FGhM=";
       };
+      # The daemon of many home routers, for simulated ones. It has to take the addresses of the simulation for public ones,
+      # and lets a port close sooner, so that its renewal can be seen.
+      miniupnpd = (pkgs.miniupnpd.override { firewall = "nftables"; }).overrideAttrs {
+        postPatch = ''
+          sed -i '/IP(198,  18,/d' getifaddr.c
+          sed -i 's/min_lifetime < 120/min_lifetime < 1/' miniupnpd.c
+        '';
+      };
       web = pkgs.mkShell {
         packages = [ rust wasmBindgen pkgs.binaryen ];
         # One dependency has C code.
@@ -41,14 +49,14 @@
       devShells.${system} = {
         default = pkgs.mkShell {
           # iproute2 (tc) and nftables shape the simulated links. mpv is what `galt play` runs, and ffmpeg is a source.
-          packages = [ rust pkgs.iproute2 pkgs.nftables pkgs.mpv-unwrapped pkgs.ffmpeg-headless ];
+          packages = [ rust pkgs.iproute2 pkgs.nftables pkgs.mpv-unwrapped pkgs.ffmpeg-headless miniupnpd pkgs.conntrack-tools ];
           RUSTFMT = "${nightlyRustfmt}/bin/rustfmt";
         };
         # Builds the web page.
         inherit web;
         # The same with the browsers to test it, which are large.
         browsers = web.overrideAttrs (shell: {
-          nativeBuildInputs = shell.nativeBuildInputs ++ [ pkgs.iproute2 pkgs.nftables pkgs.chromium pkgs.firefox pkgs.nss.tools ];
+          nativeBuildInputs = shell.nativeBuildInputs ++ [ pkgs.iproute2 pkgs.nftables pkgs.chromium pkgs.firefox pkgs.nss.tools pkgs.pulseaudio miniupnpd pkgs.conntrack-tools ];
         });
         # Builds for 64-bit ARM Linux. A shell of its own, since the cross compiler is large.
         arm64 = pkgs.mkShell {
