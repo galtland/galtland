@@ -89,6 +89,9 @@ async fn talk(conn: &Connection, events: &mpsc::Sender<Event>) -> Result<(), Ses
             write_control(&mut answers, &answer.encode()).await?;
         }
         if let Some(ask) = announced {
+            // Closing the connection would overtake the answer.
+            let _ = answers.finish();
+            let _ = timeout(LOCATE, answers.stopped()).await;
             let source = timeout(LOCATE, becomes_direct(conn)).await.ok();
             let source = source.and_then(|()| direct_addr(conn));
             let source = source.map(|addr| addr.ip().to_canonical());
@@ -134,9 +137,8 @@ pub async fn announce(
                 // The publisher wants to see where this gateway is.
                 let _ = timeout(2 * LOCATE, conn.closed()).await;
             }
-            failed => {
-                debug!("the publisher knows no other gateways: {:?}", failed.err());
-            }
+            Ok(Err(error)) => debug!("the publisher knows no other gateways: {error:#}"),
+            Err(_) => debug!("the publisher does not answer about other gateways"),
         }
         // Browsers should learn at once that this one can tell them their address.
         let _ = timeout(pause, located.wait_for(|l| l.open() != helper)).await;

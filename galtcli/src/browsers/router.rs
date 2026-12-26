@@ -9,6 +9,7 @@ use std::time::Duration;
 use portmapper::{Client, Config};
 use tokio::sync::watch;
 use tokio::time::timeout;
+use tracing::info;
 
 use super::discovery::Located;
 
@@ -25,6 +26,7 @@ impl Router {
         /// When to ask again a router that did not answer, or refused.
         const RETRY: Duration = Duration::from_secs(30);
 
+        let mut is_told = false;
         loop {
             // PCP comes last, by itself. This client renews with another nonce, for which a router opens another port
             // and leaves the one before until its time is over.
@@ -36,6 +38,13 @@ impl Router {
                     ..Config::default()
                 };
                 while self.hold(config.clone(), port, &located).await {}
+            }
+            // One with a public address needs none.
+            if !is_told && located.borrow().open().is_none() {
+                info!(
+                    "no router here opened a port, so most browsers need another gateway with --browsers that anybody can reach"
+                );
+                is_told = true;
             }
             let mut way = located.subscribe();
             // Also when the way out is there again.
@@ -52,19 +61,24 @@ impl Router {
         port: NonZeroU16,
         located: &watch::Sender<Located>,
     ) -> bool {
-        /// For everything the client tries.
+        /// For everything the client tries, if a router said that it opens ports, and if none did.
         const PATIENCE: Duration = Duration::from_secs(10);
+        const LITTLE_PATIENCE: Duration = Duration::from_secs(3);
 
         // A client remembers for minutes that nobody answered it, so each attempt gets its own.
         let client = Client::new(config);
-        self.replace(Some(client.clone()));
+        self.set(Some(client.clone()));
         let mut outside = client.watch_external_address();
         let mut way = located.subscribe();
         let renewals = way.borrow_and_update().renewals;
         // Without knowing what the router speaks, the client would try only UPnP.
-        let _ = client.probe().await;
+        let found = client
+            .probe()
+            .await
+            .is_ok_and(|found| found.is_ok_and(|found| found.upnp || found.nat_pmp || found.pcp));
         client.update_local_port(port);
-        let opened = timeout(PATIENCE, outside.wait_for(Option::is_some));
+        let patience = if found { PATIENCE } else { LITTLE_PATIENCE };
+        let opened = timeout(patience, outside.wait_for(Option::is_some));
         let is_open = opened.await.is_ok_and(|opened| opened.is_ok());
         let follow = async {
             loop {
@@ -93,7 +107,13 @@ impl Router {
         /// For the answer to a request that is on its way.
         const ANSWER: Duration = Duration::from_millis(500);
 
-        let Some(client) = self.replace(None) else {
+        // It stays there until this is done, in case that this is given up for the last close.
+        let client = self
+            .client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(client) = client else {
             return;
         };
         let mut outside = client.watch_external_address();
@@ -104,10 +124,10 @@ impl Router {
             // The client does one thing after the other, so this answer comes after the port is closed.
             let _ = timeout(PATIENCE, client.probe()).await;
         }
+        self.set(None);
     }
 
-    fn replace(&self, client: Option<Client>) -> Option<Client> {
-        let mut current = self.client.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut current, client)
+    fn set(&self, client: Option<Client>) {
+        *self.client.lock().unwrap_or_else(PoisonError::into_inner) = client;
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The gateways that a gateway knows. Anybody can announce any number of them, since keys are free, and addresses are
-//! not. So nobody gets more than a few places for each address.
+//! not. So when it gets crowded, whichever address has the most places loses one.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -36,8 +36,6 @@ pub struct Directory {
 }
 
 impl Directory {
-    /// From one source.
-    const MAX_EACH: usize = MAX_GATEWAYS;
     const MAX_KNOWN: usize = 64;
 
     pub fn learn(&mut self, new: Known, now: Instant) {
@@ -47,17 +45,11 @@ impl Directory {
         let peer = new.gateway.peer;
         self.known
             .retain(|(known, until)| known.gateway.peer != peer && now < *until);
-        let crowded = if self.count(new.source) >= Self::MAX_EACH {
-            Some(new.source)
-        } else if self.known.len() >= Self::MAX_KNOWN {
+        if self.known.len() >= Self::MAX_KNOWN {
             let sources = self.known.iter().map(|(known, _)| known.source);
-            sources.max_by_key(|source| self.count(*source))
-        } else {
-            None
-        };
-        if let Some(crowded) = crowded {
+            let crowded = sources.max_by_key(|source| self.count(*source));
             let mut known = self.known.iter();
-            let oldest = known.position(|(known, _)| known.source == crowded);
+            let oldest = known.position(|(known, _)| Some(known.source) == crowded);
             self.known.remove(oldest.unwrap_or(0));
         }
         self.known.push((new, now + VALID));
