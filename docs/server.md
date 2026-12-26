@@ -179,7 +179,8 @@ together. An IPv6 address counts with all others that have the same first 56 bit
 |---|---|---|---|
 | Connections that are open | 512 | 10,000 | `open_each`, `open_all` |
 | New ones | 400, then 10/s | 4,000, then 400/s | `new_each`, `new_all` |
-| Bytes passed on | 2 MB, then 32 kB/s | 64 MB, then 4 MB/s | `relayed_each`, `relayed_all` |
+| Bytes passed on | 6 MB, then 20 kB/s | 64 MB, then 4 MB/s | `relayed_each`, `relayed_all` |
+| The same to one receiver | 600 kB, then 4 kB/s | | `relayed_to_one` |
 | Bytes of the page | 100 MB, then 1 MB/s | 1 GB, then 10 MB/s | `page_each`, `page_all` |
 | Open questions for the own address (QUIC) | 512 | 10,000 | `discovery_open_each`, `discovery_open_all` |
 | New ones | 400, then 10/s | 4,000, then 400/s | `discovery_new_each`, `discovery_new_all` |
@@ -187,10 +188,15 @@ together. An IPv6 address counts with all others that have the same first 56 bit
 
 When few connections are left, one address gets an eighth of those, and four in any case. So it takes many addresses to
 keep others out. Whoever has sent too much is not cut off: the server reads no more from them until they may send again.
+What is too much for one receiver gets lost instead. So somebody who floods a gateway with introductions cannot make the
+gateway's answers to everybody else wait.
 
-The limits for one address leave room for a school or a carrier where many share one. EACH_VIEWER
+A viewer needs about 130 kB of introductions, both ways, in its first minutes, and in a browser 1.1 MB for the page. The
+limits for one address leave room for many who share one: 20 viewers who came from one home within six seconds needed
+between 1.4 and 6.2 MB. More than that at once from one address have to wait. If somebody there abuses the server,
+all who share the address feel it.
 
-**Media does not fit through.** The server cannot tell media from an introduction, since both are encrypted. What keeps
+**Media does not fit through** at a useful rate: after 6 MB, an address gets 160 kbit/s. The server cannot tell media from an introduction, since both are encrypted. What keeps
 it out is that nodes and gateways refuse to carry any on a relayed path, and for programs that do not, the limit of bytes.
 A node that finds no direct path says so, as before.
 

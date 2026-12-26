@@ -103,6 +103,7 @@ pub async fn crowd(
     dir: &Path,
 ) -> anyhow::Result<(Verdict, Value)> {
     const VIEWERS: usize = 200;
+    const AT_HOME: usize = 20;
     const WITHIN_S: u64 = 60;
     const WATCHING: Duration = Duration::from_secs(30);
 
@@ -112,9 +113,18 @@ pub async fn crowd(
     let link = home(&mut random);
     let mut publisher = Node::new(&network, "publisher".into(), link, Access::Home, dir).await?;
     let mut viewers = Vec::new();
+    // The kernel has one table of neighbours for the whole machine, and it is too small for a router each. So many behind
+    // one address are also harder for the server, whose limits are by address.
     for index in 0..VIEWERS {
         let (name, link) = (format!("viewer{index:03}"), home(&mut random));
-        viewers.push(Node::new(&network, name, link, Access::Home, dir).await?);
+        let first = index - index % AT_HOME;
+        viewers.push(if index == first {
+            Node::new(&network, name, link, Access::Home, dir).await?
+        } else {
+            let first = format!("viewer{first:03}");
+            let device = network.add_at_home_of(&first, &name, link).await?;
+            Node::on(device, name, link, Access::Home, dir)
+        });
     }
     let page = page.canonicalize().context("no page there")?;
     server.run(&format!("page = '{}'", page.display())).await?;
@@ -126,7 +136,7 @@ pub async fn crowd(
     let host = HostProbe::start();
     let (ip, ca) = (server.ip.to_string(), server.ca.display().to_string());
     // A small stream, since the server has nothing to do with its size.
-    let mut args = vec!["publish", "--bitrate", "300000", "--upload-kbit", "10000"];
+    let mut args = vec!["publish", "--bitrate", "300000", "--upload-kbit", "5000"];
     args.extend(["--server", &ip, "--relay-ca", &ca]);
     publisher.start(galt, &args)?;
     let link = publisher.link().await?;
@@ -231,9 +241,10 @@ pub async fn crowd(
 /// meanwhile, and more come.
 pub async fn abuse(seed: u64, galt: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     const PAIRS: &str = "20";
-    const EACH: Duration = Duration::from_secs(30);
-    /// Between newcomers.
-    const PAUSE: Duration = Duration::from_secs(4);
+    /// How long media is sent, and then how long the flood lasts. That one has to outlast what the publisher may answer
+    /// at once.
+    const PUSH: Duration = Duration::from_secs(40);
+    const FLOOD: Duration = Duration::from_secs(80);
     /// The lowest rate at which people still call something video.
     const USEFUL_KBIT: f64 = 300.0;
 
@@ -295,17 +306,17 @@ pub async fn abuse(seed: u64, galt: &Path, dir: &Path) -> anyhow::Result<(Verdic
     sleep(Duration::from_secs(1)).await;
     let mut newcomers = viewers[4..].iter_mut();
     let mut relayed = vec![server.relayed_bytes()?];
-    for (attacker, how, count) in [
-        (&mut pusher, "--push", Some(PAIRS)),
-        (&mut flooder, "--knock", None),
+    for (attacker, how, count, lasts) in [
+        (&mut pusher, "--push", Some(PAIRS), PUSH),
+        (&mut flooder, "--knock", None, FLOOD),
     ] {
         let begun = Instant::now();
         start(attacker, how, count)?;
         for newcomer in newcomers.by_ref().take(5) {
-            sleep(PAUSE).await;
+            sleep(lasts / 7).await;
             watch(newcomer, galt, &link, &server)?;
         }
-        sleep_until(begun + EACH).await;
+        sleep_until(begun + lasts).await;
         attacker.stop().await?;
         relayed.push(server.relayed_bytes()?);
     }
@@ -329,10 +340,10 @@ pub async fn abuse(seed: u64, galt: &Path, dir: &Path) -> anyhow::Result<(Verdic
         .lines()
         .filter_map(|bytes| bytes.parse().ok())
         .collect();
-    // What it can keep up, and not what it gets at first.
-    let push = &taken[1..EACH.as_secs() as usize];
+    let push = &taken[1..PUSH.as_secs() as usize];
     let kbit = |bytes: &[u64]| bytes.iter().sum::<u64>() as f64 / 125.0 / bytes.len() as f64;
-    let kept = kbit(&push[push.len() - 10..]);
+    // The best that it can keep up for ten seconds, and not what it gets at first.
+    let kept = push[10..].windows(10).map(kbit).fold(0.0, f64::max);
     let host = host.finish()?;
     let in_time = |firsts: &[Option<u64>]| {
         firsts
@@ -358,7 +369,7 @@ pub async fn abuse(seed: u64, galt: &Path, dir: &Path) -> anyhow::Result<(Verdic
     let report = json!({
         "checks": checks,
         "host": host,
-        "taken_kbit": { "first_20_s": kbit(&push[..19]), "last_10_s": kept, "by_second": push },
+        "taken": { "kbit_per_s_after_10_s": kept, "bytes_by_second": push },
         "relayed_bytes": { "push": relayed[1] - relayed[0], "flood": relayed[2] - relayed[1] },
         "first_frame_ms": { "before": firsts[..4], "push": firsts[4..9], "flood": firsts[9..] },
         "numbers": numbers,

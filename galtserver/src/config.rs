@@ -87,6 +87,8 @@ pub struct Limits {
     /// Bytes that nodes and browsers send to each other through the relay.
     pub relayed_each: Rate,
     pub relayed_all: Rate,
+    /// The same bytes from one address to one receiver. What is more gets lost.
+    pub relayed_to_one: Rate,
     /// Bytes of the page.
     pub page_each: Rate,
     pub page_all: Rate,
@@ -110,8 +112,9 @@ impl Default for Limits {
             open_all: 10_000,
             new_each: rate(400.0, 10.0),
             new_all: rate(4_000.0, 400.0),
-            relayed_each: rate(2.0 * MB, 32.0 * KB),
+            relayed_each: rate(6.0 * MB, 20.0 * KB),
             relayed_all: rate(64.0 * MB, 4.0 * MB),
+            relayed_to_one: rate(600.0 * KB, 4.0 * KB),
             page_each: rate(100.0 * MB, MB),
             page_all: rate(1_000.0 * MB, 10.0 * MB),
             discovery_open_each: 512,

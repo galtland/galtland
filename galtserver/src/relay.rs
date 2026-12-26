@@ -50,10 +50,11 @@ pub struct Relay {
     urls: RelayUrls,
     keys: KeyCache,
     pub limit: Arc<Limit>,
+    pub to_one: Arc<Limit>,
 }
 
 impl Relay {
-    pub fn new(url: RelayUrl, limit: Limit) -> anyhow::Result<Self> {
+    pub fn new(url: RelayUrl, limit: Limit, to_one: Limit) -> anyhow::Result<Self> {
         const KEYS: usize = 16_384;
 
         Ok(Self {
@@ -62,6 +63,7 @@ impl Relay {
             urls: RelayUrls::new([url]).map_err(anyhow::Error::from)?,
             keys: KeyCache::new(KEYS),
             limit: Arc::new(limit),
+            to_one: Arc::new(to_one),
         })
     }
 
@@ -149,6 +151,7 @@ impl Relay {
                 .serve(parts.io.into_inner()),
             ip,
             limit: self.limit.clone(),
+            to_one: self.to_one.clone(),
             waiting: None,
             _seat: seat,
         };
@@ -166,8 +169,20 @@ struct Socket {
     inner: WebSocketStream<TlsStream<TcpStream>>,
     ip: IpAddr,
     limit: Arc<Limit>,
+    to_one: Arc<Limit>,
     waiting: Option<(Bytes, Pin<Box<Sleep>>)>,
     _seat: Arc<Seat>,
+}
+
+impl Socket {
+    fn is_too_much_for_one(&self, message: &[u8]) -> bool {
+        const KEY: usize = 32;
+
+        // The kind comes first, whose first two bits say how long it is, and then the receiver.
+        let kind = message.first().map_or(1, |first| 1 << (first >> 6));
+        let receiver = message.get(kind..kind + KEY);
+        receiver.is_some_and(|key| self.to_one.take_for(self.ip, key, message.len()).is_err())
+    }
 }
 
 impl Stream for Socket {
@@ -191,6 +206,8 @@ impl Stream for Socket {
                 }
             };
             match self.limit.take(self.ip, message.len()) {
+                // Whoever is flooded sends answers there. If those had to wait, so would its answers to others.
+                Ok(()) if self.is_too_much_for_one(&message) => {}
                 Ok(()) => return Poll::Ready(Some(Ok(message))),
                 Err(wait) => self.waiting = Some((message, Box::pin(sleep(wait)))),
             }

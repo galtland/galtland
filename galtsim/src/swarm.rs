@@ -247,8 +247,13 @@ impl Node {
         dir: &Path,
     ) -> anyhow::Result<Self> {
         let device = network.add_behind(&name, link, access).await?;
+        Ok(Self::on(device, name, link, access, dir))
+    }
+
+    /// The same on a device that is there already.
+    pub fn on(device: Device, name: String, link: Link, access: Access, dir: &Path) -> Self {
         let path = dir.join(&name);
-        Ok(Self {
+        Self {
             name,
             link,
             access,
@@ -266,7 +271,7 @@ impl Node {
             stdout: Output::default(),
             stderr: Output::default(),
             process: None,
-        })
+        }
     }
 
     pub fn start(&mut self, program: &Path, args: &[&str]) -> anyhow::Result<()> {

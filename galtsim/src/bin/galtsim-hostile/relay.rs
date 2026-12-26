@@ -76,8 +76,15 @@ pub async fn take(relays: Relays, url: RelayUrl, count: u8, log: &Path) -> anyho
         let received = received.clone();
         taking.spawn(async move {
             while let Some(Ok(message)) = client.next().await {
-                if let RelayToClientMsg::Datagrams { datagrams, .. } = message {
-                    received.fetch_add(datagrams.contents.len() as u64, Ordering::Relaxed);
+                match message {
+                    RelayToClientMsg::Datagrams { datagrams, .. } => {
+                        received.fetch_add(datagrams.contents.len() as u64, Ordering::Relaxed);
+                    }
+                    // Whoever does not answer this is thrown out.
+                    RelayToClientMsg::Ping(question) => {
+                        let _ = client.send(ClientToRelayMsg::Pong(question)).await;
+                    }
+                    _ => {}
                 }
             }
         });

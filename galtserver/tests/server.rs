@@ -259,5 +259,12 @@ async fn an_address_gets_no_more_than_its_share() -> anyhow::Result<()> {
     let arrived = send(&server, 200, Duration::from_secs(3)).await?;
     assert!((60..=110).contains(&arrived), "{arrived}");
     assert_eq!(ask(&server, 8).await?, 5);
+
+    // To one receiver it gets 20 kB across, and to the next one as much again.
+    let server = Server::start("to-one", "limits = { relayed_to_one = [20000, 1] }").await?;
+    for _ in 0..2 {
+        let arrived = send(&server, 200, Duration::from_secs(1)).await?;
+        assert!((15..20).contains(&arrived), "{arrived}");
+    }
     Ok(())
 }

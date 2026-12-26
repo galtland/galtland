@@ -39,17 +39,18 @@ impl Taken {
     }
 }
 
-/// Which place an address has. Whoever has one IPv6 address has billions, so all of a customer's count as one.
+/// Which place an address has, or what it does for one purpose. Whoever has one IPv6 address has billions, so all of a
+/// customer's count as one.
 struct Places(RandomState);
 
 impl Places {
-    fn of(&self, ip: IpAddr) -> usize {
+    fn of(&self, ip: IpAddr, purpose: &[u8]) -> usize {
         let network = match ip.to_canonical() {
             IpAddr::V4(ip) => u64::from(ip.to_bits()),
             // The first 56 bits, which providers give to one customer.
             IpAddr::V6(ip) => ((ip.to_bits() >> 72) as u64) | 1 << 63,
         };
-        self.0.hash_one(network) as usize % PLACES
+        self.0.hash_one((network, purpose)) as usize % PLACES
     }
 }
 
@@ -77,12 +78,18 @@ impl Limit {
     /// Takes `amount` for this address. If there is not enough, takes nothing and says how long to wait. More than a
     /// whole burst can be had only when nothing was taken before.
     pub fn take(&self, ip: IpAddr, amount: usize) -> Result<(), Duration> {
-        self.take_at(ip, amount as f64, Instant::now())
+        self.take_for(ip, &[], amount)
     }
 
-    fn take_at(&self, ip: IpAddr, amount: f64, now: Instant) -> Result<(), Duration> {
+    /// The same where an address has a limit for each purpose.
+    pub fn take_for(&self, ip: IpAddr, purpose: &[u8], amount: usize) -> Result<(), Duration> {
+        let place = self.places.of(ip, purpose);
+        self.take_at(place, amount as f64, Instant::now())
+    }
+
+    fn take_at(&self, place: usize, amount: f64, now: Instant) -> Result<(), Duration> {
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        let both = [(self.places.of(ip), self.each), (PLACES, self.all)];
+        let both = [(place, self.each), (PLACES, self.all)];
         let mut wait: f64 = 0.0;
         for (place, rate) in both {
             let over = taken[place].at(rate, now) + amount.min(rate.burst) - rate.burst;
@@ -134,7 +141,7 @@ impl Seats {
         /// An address may have as many as this part of those that are left.
         const PART: u32 = 8;
 
-        let place = self.places.of(ip);
+        let place = self.places.of(ip, &[]);
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         let left = self.all.saturating_sub(taken[PLACES]);
         let most = self.each.min((left / PART).max(ALWAYS));
@@ -178,27 +185,28 @@ mod tests {
     fn an_address_gets_its_burst_and_then_its_rate_and_others_still_theirs() {
         let rate = |burst, per_second| Rate { burst, per_second };
         let limit = Limit::new(rate(100.0, 10.0), rate(250.0, 20.0));
+        let place = |last| limit.places.of(ip(last), &[]);
         let start = Instant::now();
         let after = |seconds| start + Duration::from_secs(seconds);
-        assert!(limit.take_at(ip(1), 100.0, start).is_ok());
-        let wait = limit.take_at(ip(1), 30.0, start).unwrap_err();
+        assert!(limit.take_at(place(1), 100.0, start).is_ok());
+        let wait = limit.take_at(place(1), 30.0, start).unwrap_err();
         assert!((wait.as_secs_f64() - 3.0).abs() < 1e-3, "{wait:?}");
         // Asking in vain costs nothing, and waiting as long as told is enough.
-        assert!(limit.take_at(ip(1), 30.0, after(3)).is_ok());
-        assert!(limit.take_at(ip(1), 1.0, after(3)).is_err());
-        assert!(limit.take_at(ip(2), 100.0, after(3)).is_ok());
+        assert!(limit.take_at(place(1), 30.0, after(3)).is_ok());
+        assert!(limit.take_at(place(1), 1.0, after(3)).is_err());
+        assert!(limit.take_at(place(2), 100.0, after(3)).is_ok());
         // 230 were taken by all, and 60 grew back.
-        assert!(limit.take_at(ip(3), 81.0, after(3)).is_err());
-        assert!(limit.take_at(ip(3), 79.0, after(3)).is_ok());
+        assert!(limit.take_at(place(3), 81.0, after(3)).is_err());
+        assert!(limit.take_at(place(3), 79.0, after(3)).is_ok());
         // Larger than any burst, so that it would never fit.
-        assert!(limit.take_at(ip(4), 1_000.0, after(3_000)).is_ok());
-        assert!(limit.take_at(ip(4), 1.0, after(3_001)).is_err());
+        assert!(limit.take_at(place(4), 1_000.0, after(3_000)).is_ok());
+        assert!(limit.take_at(place(4), 1.0, after(3_001)).is_err());
     }
 
     #[test]
     fn addresses_of_one_ipv6_customer_count_as_one() {
         let places = Places(RandomState::new());
-        let of = |ip: &str| places.of(ip.parse().expect("an address"));
+        let of = |ip: &str| places.of(ip.parse().expect("an address"), &[]);
         assert_eq!(of("2001:db8:1:200::1"), of("2001:db8:1:2ff:5::9"));
         assert_ne!(of("2001:db8:1:200::1"), of("2001:db8:1:300::1"));
         assert_eq!(of("::ffff:198.51.100.7"), of("198.51.100.7"));

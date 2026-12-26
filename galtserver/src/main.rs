@@ -115,6 +115,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         new_all,
         relayed_each,
         relayed_all,
+        relayed_to_one,
         page_each,
         page_all,
         discovery_open_each,
@@ -166,6 +167,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         relay: Arc::new(Relay::new(
             config.relay()?,
             Limit::new(relayed_each, relayed_all),
+            Limit::new(relayed_to_one, relayed_all),
         )?),
         discovery: Arc::new(Discovery::new(
             Seats::new(discovery_open_each, discovery_open_all),

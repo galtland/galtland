@@ -20,7 +20,8 @@ cargo run --release --bin galt -- publish --rtmp --browsers=2
 cargo run --release --bin galt -- relay 'galt:...' --upload-kbit 60000 --browsers
 ```
 
-Each prints a line `for browsers: ...` with a link. Build the page and serve the folder with any web server:
+Each prints a line `for browsers: ...` with a link. With `--server`, that is the whole address of the page on [a server
+of your own](server.md). Otherwise build the page and serve the folder with any web server:
 
 ```sh
 scripts/build-page.sh             # writes target/page
@@ -37,15 +38,17 @@ On any host but `localhost` the page needs HTTPS.
 
 ### Settings of the page
 
-Whoever serves the page can change `settings.json` in that folder:
+Whoever serves the page can change `settings.json` in that folder. `galt-server` makes this file itself, with the servers
+of its configuration.
 
 ```json
 { "relays": ["https://relay.example/"], "stun": ["stun.example:3478"] }
 ```
 
-Both lists are empty at first. `relays` has to be the list that the nodes use. Empty means the public relays of the iroh
-project. `stun` names servers that tell browsers their own address, for broadcasts without any open gateway. **Each of
-them learns the address of everybody who opens the page to watch**, and when. The page then says so.
+Both lists are empty at first. `relays` has to be the list that the nodes use. If one of those is gone, the page finds
+gateways through the others. Empty means the public relays of the iroh project. `stun` names servers that tell browsers
+their own address, for broadcasts without any open gateway. **Each of them learns the address of everybody who opens the
+page to watch**, and when. The page then says so.
 
 ## Getting to a broadcast from a home
 
@@ -197,7 +200,8 @@ gateway never bars anybody for what a browser did. It can:
 - hide a gateway. One without a free slot is not named to other browsers, even if it would make room for them. Those
   with a link to it still get in;
 - make others try again to find a path, if it makes far more than 100 offers or introductions a second. A relay does not
-  say from where these come, so only the relay could limit them for each address;
+  say from where these come. [A server of our own](server.md#limits) limits them for each address, but the public relays
+  may not;
 - make the gateway send a few connection checks to addresses that it names;
 - cost the relay traffic with introductions, 5 to 11 MB in 24 seconds in the runs below.
 

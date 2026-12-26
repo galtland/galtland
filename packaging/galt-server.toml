@@ -23,4 +23,4 @@ host = "live.example.org"
 # Limits are for one address ("each") and for everybody together ("all"). A rate is what can be had at once, and then
 # per second. docs/server.md lists all of them.
 # [limits]
-# relayed_each = [2_000_000, 32_000]
+# relayed_each = [6_000_000, 20_000]

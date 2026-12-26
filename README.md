@@ -56,7 +56,7 @@ Nodes find each other through relay servers, by default the public ones of the i
 nodes: they see addresses, and video never goes through them. Many networks then allow a direct
 connection. If yours allows none, `galt` says so and exits.
 
-`--relay URL` names relays of your own. A node contacts no others, so all nodes of a broadcast need the same list.
+`--server HOST` uses [a server of your own](#a-server-of-your-own) instead, and the link says so to everybody else.
 `--no-relay` contacts none, for nodes with public addresses or on one network. The clocks of all computers must be
 right to about 2 seconds.
 
@@ -75,18 +75,32 @@ them, and no other servers.
 public address, and closes it when it stops. `--no-port-mapping` turns that off. Whoever passes the stream to a browser
 sees its IP address. Trust the page only as far as whoever serves it: see [docs/browser.md](docs/browser.md).
 
+### A server of your own
+
+```sh
+nix build .#server-archive      # a program for any Linux with systemd, the page, and what installs both
+```
+
+`galt-server` introduces nodes and browsers to each other and serves the page, so that a broadcast needs nobody else's
+servers. It never has media, limits what each address may take, and writes no address down. A small virtual server and a
+domain name are enough. A broadcast can name up to three, and goes on when one of them fails. Updating it is one step,
+and so is going back. [docs/server.md](docs/server.md) says how to set it up, what its owner could learn, and what was
+measured. **No such server runs in public yet.**
+
 ## Layout
 
 - `galtcore`: identifiers, signing, wire and media formats, and per-peer checks. No I/O, and it builds for
   `wasm32-unknown-unknown`.
 - `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
 - `galtweb`: the web page and its player, with `galtcore` and iroh compiled to WebAssembly.
+- `galtserver`: the `galt-server` program. `packaging` has its service, and tests of it on virtual machines.
 - `galtsim`: runs real `galt` processes and browsers on a simulated network and judges what they measured. It needs
   unprivileged user namespaces, not root.
 - [docs/media.md](docs/media.md): what is taken from OBS, the media format, the player, and what a hostile publisher can
   do.
 - [docs/browser.md](docs/browser.md): watching in a browser: how it works, what a hostile gateway, browser or page can
   do, and measured results.
+- [docs/server.md](docs/server.md): a server of your own.
 - [docs/swarm.md](docs/swarm.md): the protocol, what it protects against, what it does not, and measured results.
 
 ## Development
@@ -118,6 +132,10 @@ scripts/sim.sh web-phone   # the same on a phone's link with a quarter of the sp
 scripts/sim.sh web-touch   # a phone's screen: touch, turning, another tab, a locked phone, a line that breaks
 scripts/sim.sh web-slow    # a line slower than the stream, and what else is on it
 scripts/sim.sh ports       # does a router open its port, and close it in the end?
+scripts/sim.sh web-server  # two servers of our own, killed in turn while people watch
+scripts/sim.sh server-crowd # 200 viewers come to a server within a minute
+scripts/sim.sh server-abuse # somebody sends media through a server, and floods a node with introductions
+nix flake check            # sets the server up on virtual machines, updates it and goes back
 scripts/check-arm64.sh     # builds galt for 64-bit ARM Linux
 ```
 

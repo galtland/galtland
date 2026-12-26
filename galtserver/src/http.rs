@@ -211,6 +211,7 @@ impl Server {
                     "open_connections": self.seats.refused(),
                     "new_connections": self.new.refused(),
                     "relayed": self.relay.limit.refused(),
+                    "relayed_to_one": self.relay.to_one.refused(),
                     "page": self.page.limit.refused(),
                     "discovery": self.discovery.refused(),
                     "stun": self.stun.refused(),

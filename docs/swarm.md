@@ -24,8 +24,9 @@ How a web page takes the same stream from these nodes is in [Watching in a brows
 Nodes talk over [iroh](https://github.com/n0-computer/iroh) QUIC connections with ALPN `galtland/swarm/4`. They use
 only the addresses they are given and the relays in their own list. There is no address lookup.
 
-A **link** names the channel, the broadcast, its bitrate, the publisher's node, that node's relay and its addresses.
-Links and nodes of earlier versions are not supported.
+A **link** names the channel, the broadcast, its bitrate, the publisher's node, that node's relay and its addresses. If
+the publisher chose [servers](server.md), the link ends with the names of up to three of them. Links and nodes of earlier
+versions are not supported.
 
 1. The child opens a bidirectional stream and sends a **request**: which channel, broadcast and track it wants,
    whether it wants the stream now or a standby, how many children it can serve, and which peers were of no use to it.
@@ -59,9 +60,13 @@ A home router lets a packet in only if it answers one that went out. Two nodes b
 each other at the same time, and to do so they must first learn each other's public address. A relay server passes those
 messages on. Then both send, and the connection moves to the direct path. The iroh library does this part.
 
-- **A node's own list.** A node contacts only the relays in its list: those given with `--relay`, or the public ones of
-  the iroh project. Links and referrals name a relay by the first 8 bytes of the BLAKE3 hash of its URL. A node looks
-  that up in its list and ignores what it does not find. So nobody can make it connect to a server of their choice.
+- **A node's own list.** A node contacts only the relays in its list: those given with `--server` and `--relay`, or else
+  those of the servers that its link names, or else the public ones of the iroh project. Peers name a relay by the first 8
+  bytes of the BLAKE3 hash of its URL. A node looks that up in its list and ignores what it does not find. So no peer
+  can make it connect to a server of its choice. Whoever made the link can, over HTTPS and only by name.
+- **A relay that is gone.** With a list of its own, a node asks for another one at all relays in that list, since the
+  other may have moved. When its own relay is gone for a second, it has iroh measure all of them again and moves to the
+  best. By itself iroh does that only every half minute.
 - **No media through relays.** Over a relayed connection a node only asks whether there is a slot, which reserves
   nothing. It asks for the stream once the path is direct. The parent waits for the direct path as well before it
   sends, and either side ends the session when it no longer is. A standby counts once its path is direct.

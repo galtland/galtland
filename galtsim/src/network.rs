@@ -150,6 +150,18 @@ impl Network {
         Ok(())
     }
 
+    /// Adds a node to the home of another one, so that both share its router and its address.
+    pub async fn add_at_home_of(
+        &self,
+        other: &str,
+        name: &str,
+        link: Link,
+    ) -> anyhow::Result<Device> {
+        let router = self.lab.router_by_name(&format!("{other}-router"));
+        let router = router.context("that one has no router")?.id();
+        self.connect(name, link, router).await
+    }
+
     async fn connect(&self, name: &str, link: Link, router: NodeId) -> anyhow::Result<Device> {
         let iface = IfaceConfig::routed(router)
             .condition(link.condition(link.up_kbit), LinkDirection::Egress)
