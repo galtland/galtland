@@ -70,6 +70,7 @@ pub enum Ask {
     /// The sender is a gateway for this broadcast. If it has a public address, browsers can learn theirs from it.
     Announce {
         track: Track,
+        has_slot: bool,
         relay: Option<RelayId>,
         helper: Option<SocketAddr>,
     },
@@ -220,11 +221,13 @@ impl Ask {
             }
             Self::Announce {
                 track,
+                has_slot,
                 relay,
                 helper,
             } => {
                 out.push(4);
                 encode_track(&mut out, track);
+                out.push((*has_slot).into());
                 encode_relay(&mut out, *relay);
                 encode_addrs(&mut out, helper.as_slice(), 1);
             }
@@ -240,6 +243,7 @@ impl Ask {
             3 => Self::Addr(*reader.usable_addrs(1)?.first()?),
             4 => Self::Announce {
                 track: reader.track()?,
+                has_slot: reader.bool()?,
                 relay: reader.relay()?,
                 helper: reader.usable_addrs(1)?.first().copied(),
             },
@@ -667,6 +671,7 @@ mod tests {
             Ask::Addr(([192, 0, 2, 1], 9).into()),
             Ask::Announce {
                 track: track(),
+                has_slot: true,
                 relay: None,
                 helper,
             },

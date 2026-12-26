@@ -86,6 +86,7 @@ pub async fn announce(
     root: Candidate,
     track: Track,
     public: watch::Receiver<Option<SocketAddr>>,
+    has_slot: watch::Receiver<bool>,
     events: mpsc::Sender<Event>,
 ) {
     /// How long to wait at first. It doubles each time, since others that begin at the same time are soon known.
@@ -103,6 +104,7 @@ pub async fn announce(
         let helper = helper.filter(|addr| is_own(addr.ip()));
         let ask = Ask::Announce {
             track,
+            has_slot: *has_slot.borrow(),
             relay: home_relay(&endpoint),
             helper,
         };

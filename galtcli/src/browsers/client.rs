@@ -22,7 +22,7 @@ use crate::relays::Relays;
 pub struct Talk {
     pub conn: Connection,
     /// The connection ends with it.
-    _endpoint: Endpoint,
+    pub endpoint: Endpoint,
     asks: SendStream,
     answers: RecvStream,
 }
@@ -44,7 +44,7 @@ impl Talk {
         let (asks, answers) = conn.open_bi().await?;
         Ok(Self {
             conn,
-            _endpoint: endpoint,
+            endpoint,
             asks,
             answers,
         })

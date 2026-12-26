@@ -92,6 +92,7 @@ pub async fn run(
         }
     });
     let (events, mut asked) = mpsc::channel(MAX_INTRODUCTIONS);
+    let (has_slot, is_free) = watch::channel(config.slots > 0);
     if let Some(root) = config.root.clone() {
         let announcing = introduction::announce(
             endpoint.clone(),
@@ -99,6 +100,7 @@ pub async fn run(
             root,
             config.track,
             public.clone(),
+            is_free,
             events.clone(),
         );
         tasks.spawn(announcing);
@@ -114,6 +116,7 @@ pub async fn run(
         let now = Instant::now();
 
         gateway.serve(now).await;
+        has_slot.send_replace(gateway.has_slot());
         if is_finished && gateway.is_done() {
             return Ok(());
         }
@@ -219,6 +222,8 @@ struct Browsers {
 
 struct Known {
     gateway: Gateway,
+    /// By its own account, when it was last heard of.
+    has_slot: bool,
     helper: Option<SocketAddr>,
     until: Instant,
 }
@@ -482,6 +487,11 @@ impl Browsers {
         browsers.filter(|browser| browser.serving.is_some()).count()
     }
 
+    /// Whether to come here. Somebody else is better while this node looks for the stream itself.
+    fn has_slot(&self) -> bool {
+        self.taken() < usize::from(self.config.slots) && !self.cache.is_stalled()
+    }
+
     /// Takes a packet to the browser it is from.
     fn receive(&mut self, packet: &[u8], source: SocketAddr, now: Instant) {
         const QUIC: u8 = 0x40;
@@ -537,7 +547,7 @@ impl Browsers {
             Event::Asked(asked) => asked,
             Event::Told { others, helpers } => {
                 for gateway in others {
-                    self.know(gateway, None, now);
+                    self.know(gateway, true, None, now);
                 }
                 self.helpers = helpers;
                 return;
@@ -548,8 +558,13 @@ impl Browsers {
                 Some(Reply::UnknownTrack)
             }
             Ask::Hello(_) => Some(self.welcome(peer, None)),
-            Ask::Announce { relay, helper, .. } => {
-                self.know(Gateway { peer, relay }, helper, now);
+            Ask::Announce {
+                has_slot,
+                relay,
+                helper,
+                ..
+            } => {
+                self.know(Gateway { peer, relay }, has_slot, helper, now);
                 Some(self.welcome(peer, self.public.filter(|_| self.is_open)))
             }
             Ask::Offer(offer) => Some(match self.open(peer, offer, now) {
@@ -574,7 +589,7 @@ impl Browsers {
         let _ = reply.send(answer);
     }
 
-    fn know(&mut self, gateway: Gateway, helper: Option<SocketAddr>, now: Instant) {
+    fn know(&mut self, gateway: Gateway, has_slot: bool, helper: Option<SocketAddr>, now: Instant) {
         /// Longer than two announcements.
         const VALID: Duration = Duration::from_secs(75);
         const MAX_KNOWN: usize = 64;
@@ -584,6 +599,7 @@ impl Browsers {
         if gateway.peer != self.me {
             self.known.push(Known {
                 gateway,
+                has_slot,
                 helper,
                 until: now + VALID,
             });
@@ -592,9 +608,10 @@ impl Browsers {
         self.known.drain(..excess);
     }
 
-    /// Some of the other gateways, chosen anew each time.
+    /// Some of the other gateways that have a slot, chosen anew each time.
     fn others(&self, but: PeerId) -> Vec<Gateway> {
-        let known = self.known.iter().map(|known| known.gateway);
+        let free = self.known.iter().filter(|known| known.has_slot);
+        let known = free.map(|known| known.gateway);
         let mut others: Vec<Gateway> = known.filter(|gateway| gateway.peer != but).collect();
         Random(now_us()).shuffle(&mut others);
         others.truncate(MAX_GATEWAYS);
@@ -612,8 +629,7 @@ impl Browsers {
         helpers.splice(..0, own);
         helpers.truncate(MAX_HELPERS);
         Reply::Welcome {
-            // Somebody else is better while this node looks for the stream itself.
-            has_slot: self.taken() < usize::from(self.config.slots) && !self.cache.is_stalled(),
+            has_slot: self.has_slot(),
             clock_us: now_us(),
             helpers,
             others: self.others(to),
