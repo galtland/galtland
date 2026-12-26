@@ -72,7 +72,7 @@ fails /opt/galt-server/current/install.sh back
 is_version next
 
 : nor one whose program does not even start
-chmod -x galt-server/galt-server
+chmod a-x galt-server/galt-server
 fails sh ./galt-server/install.sh $host
 [ -x $galt ]
 is_version next

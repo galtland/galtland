@@ -19,7 +19,7 @@ fail() { echo "$*" >&2; exit 1; }
 # The service, which has a user of its own, has to read what this writes.
 umask 022
 # Whoever stops this in the middle, or loses the connection, would leave a version that nobody knows to work.
-trap '' HUP INT TERM
+trap '' HUP INT QUIT TERM
 
 version_of() { basename "$(readlink "$top/$1")"; }
 
