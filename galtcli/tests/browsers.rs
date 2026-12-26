@@ -246,6 +246,8 @@ async fn a_browser_may_send_many_packets_at_once() -> anyhow::Result<()> {
             browser.say(Up::Confirm(0))?;
             browser.work().await?;
         }
+        // It has read them all before there is anything to send.
+        browser.count(Duration::from_millis(500)).await?;
         gateway.cache.push(frame(0, 0, Flags::END_OF_GROUP, 1000));
         let bytes = browser.count(Duration::from_secs(1)).await?;
         assert!(bytes > 1000, "{bytes}");
