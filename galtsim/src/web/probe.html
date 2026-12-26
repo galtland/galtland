@@ -1,0 +1,92 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<title>probe</title>
+<script type="module">
+  // Runs the page's own scripts and reports once a second what they did. The page itself knows nothing of this.
+  import { Talk, Watch } from "./galtweb.js";
+  import { watch } from "./watch.js";
+
+  const { link, only } = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
+  const report = (report) => fetch("/report", { method: "POST", body: JSON.stringify(report) });
+  addEventListener("unhandledrejection", (event) => report({ error: String(event.reason) }));
+  addEventListener("error", (event) => report({ error: event.message }));
+
+  const total = { frames: 0, checking_ms: 0, messages: 0, timers: 0, bytes: 0 };
+  const gateways = new Map();
+  const frames = [];
+  const pcs = new Set();
+  let first_ms = null;
+  let serving = null;
+
+  const steps = {};
+  const done = (step) => (steps[step] ??= Math.round(performance.now()));
+  const { hello, offer } = Talk.prototype;
+  Talk.prototype.hello = async function (now) {
+    done("loaded");
+    const helpers = await hello.call(this, now);
+    done("greeted");
+    return helpers;
+  };
+  Talk.prototype.offer = async function (sdp) {
+    done("described");
+    const answer = await offer.call(this, sdp);
+    done("answered");
+    return answer;
+  };
+  const { talk, receive, open } = Watch.prototype;
+  Watch.prototype.open = function (id, now) {
+    done("open");
+    open.call(this, id, now);
+  };
+  Watch.prototype.talk = function (step) {
+    gateways.set(step.id, step.gateway);
+    if (only && step.gateway !== gateways.values().next().value) throw new Error("not in this test");
+    return talk.call(this, step);
+  };
+  Watch.prototype.receive = function (id, message, now) {
+    const begun = performance.now();
+    const isNew = receive.call(this, id, message, now);
+    total.checking_ms += performance.now() - begun;
+    total.messages += 1;
+    total.bytes += message.length;
+    if (isNew) {
+      first_ms ??= Math.round(performance.now());
+      serving = gateways.get(id);
+      total.frames += 1;
+      frames.push([now, serving]);
+    }
+    return isNew;
+  };
+  const { setTimeout, RTCPeerConnection } = window;
+  window.setTimeout = (run, delay) => setTimeout(() => ((total.timers += 1), run()), delay);
+  window.RTCPeerConnection = class extends RTCPeerConnection {
+    constructor(...options) {
+      super(...options);
+      pcs.add(this);
+    }
+  };
+
+  const paths = async () => {
+    const paths = [];
+    for (const pc of pcs) {
+      if (pc.connectionState === "closed") pcs.delete(pc);
+      if (pc.connectionState !== "connected") continue;
+      const stats = await pc.getStats();
+      for (const pair of stats.values()) {
+        if (pair.type !== "candidate-pair" || !pair.nominated || pair.state !== "succeeded") continue;
+        const [local, remote] = [stats.get(pair.localCandidateId), stats.get(pair.remoteCandidateId)];
+        paths.push({ local: local?.candidateType, remote: remote?.address, bytes: pair.bytesReceived });
+      }
+    }
+    return paths;
+  };
+
+  let state;
+  setInterval(async () => {
+    const seen = frames.splice(0);
+    const barred = state?.barred ?? [];
+    report({ now: Date.now(), first_ms, steps, serving, seen, barred, total, paths: await paths(), ended: state?.hasEnded });
+  }, 1000);
+  const relays = await (await fetch("./relays.json")).json();
+  await watch(link, relays, (now) => (state = now));
+</script>

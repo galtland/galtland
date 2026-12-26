@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use iroh_relay::server::{CertConfig, QuicConfig, RelayConfig, Server, ServerConfig, TlsConfig};
 use rustls::pki_types::PrivatePkcs8KeyDer;
+use sha2::{Digest, Sha256};
 
 use crate::network::{Link, Network};
 
@@ -16,6 +17,7 @@ pub struct Relay {
     pub url: String,
     /// Certificate that nodes have to trust.
     pub ca: PathBuf,
+    pub ip: Ipv4Addr,
 }
 
 impl Relay {
@@ -61,7 +63,24 @@ impl Relay {
             server: server.await??,
             url: format!("https://{ip}/"),
             ca,
+            ip,
         })
+    }
+
+    /// What to tell `galt` about it.
+    pub fn args(&self) -> anyhow::Result<[String; 4]> {
+        let ca = self.ca.to_str().context("paths are plain text")?;
+        Ok(["--relay", &self.url, "--relay-ca", ca].map(str::to_owned))
+    }
+
+    /// The line that makes Firefox trust its certificate.
+    pub fn override_line(&self) -> anyhow::Result<String> {
+        const SHA256: &str = "OID.2.16.840.1.101.3.4.2.1";
+
+        let digest = Sha256::digest(std::fs::read(&self.ca)?);
+        let digest: Vec<String> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+        let (ip, digest) = (self.ip, digest.join(":"));
+        Ok(format!("{ip}:443:\t{SHA256}\t{digest}\t\n"))
     }
 
     /// Bytes that nodes sent to each other through this relay so far, by its own count.

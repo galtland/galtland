@@ -13,6 +13,7 @@ mod pairs;
 mod relay;
 mod report;
 mod swarm;
+mod web;
 
 use std::fs;
 use std::path::PathBuf;
@@ -34,6 +35,9 @@ struct Cli {
     /// The `galt` program to run.
     #[arg(long)]
     galt: PathBuf,
+    /// The built web page, for scenarios with browsers. They run `chromium` and `firefox` from the path.
+    #[arg(long, default_value = "target/page")]
+    page: PathBuf,
     /// Results go to a new folder in here.
     #[arg(long, default_value = "results")]
     out: PathBuf,
@@ -65,6 +69,12 @@ enum Name {
     Hostile,
     /// The same, with two of the 5 in the publisher's slots.
     HostileTop,
+    /// Which routers let a browser reach a gateway, with and without another that has a public address.
+    WebPairs,
+    /// Browsers behind home and carrier routers watch through gateways behind home routers, two of which vanish.
+    Web,
+    /// The same, with gateways that forge and alter, and hostile browsers at the others.
+    WebHostile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -96,6 +106,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         scenario,
         seed,
         galt,
+        page,
         out,
     } = cli;
     let name = scenario
@@ -133,6 +144,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::Leeches => swarm::run(&Scenario::leeches(), seed, &galt, &dir).await?,
         Name::Hostile => swarm::run(&Scenario::hostile(), seed, &galt, &dir).await?,
         Name::HostileTop => swarm::run(&Scenario::hostile_top(), seed, &galt, &dir).await?,
+        Name::WebPairs => web::pairs(seed, &galt, &page, &dir).await?,
+        Name::Web => web::run(web::Scenario::Vanish, seed, &galt, &page, &dir).await?,
+        Name::WebHostile => web::run(web::Scenario::Hostile, seed, &galt, &page, &dir).await?,
     };
     let result = serde_json::json!({
         "scenario": name.get_name(),

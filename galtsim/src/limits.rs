@@ -111,6 +111,21 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// What all processes of a cgroup used so far. Threads that ended no longer count as woken.
+    pub fn of_cgroup(cgroup: &Path) -> anyhow::Result<Self> {
+        let read = |name| fs::read_to_string(cgroup.join(name));
+        let mut wakeups = 0;
+        for process in read("cgroup.procs")?.lines() {
+            // It may end meanwhile.
+            wakeups += Self::read(process.parse()?).map_or(0, |usage| usage.wakeups);
+        }
+        Ok(Self {
+            cpu_ms: field(&read("cpu.stat")?, "usage_usec").context("no usage")? / 1_000,
+            wakeups,
+            peak_memory_kb: read("memory.peak")?.trim().parse::<u64>()? >> 10,
+        })
+    }
+
     pub fn read(process: u32) -> anyhow::Result<Self> {
         /// The unit of time in this file on Linux.
         const TICK_MS: u64 = 10;

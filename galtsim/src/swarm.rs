@@ -33,13 +33,13 @@ const VIEWER_UP_KBIT: u32 = 10_000;
 /// Enough to acknowledge what a leech receives, and nothing else.
 const LEECH_UP_KBIT: u32 = 1_000;
 /// A phone on a mobile network, which shares nothing.
-const PHONE: Link = Link {
+pub const PHONE: Link = Link {
     up_kbit: 5_000,
     down_kbit: 20_000,
     delay_ms: 60,
     loss_pct: 1.0,
 };
-const PHONE_CPU_PERCENT: u32 = 25;
+pub const PHONE_CPU_PERCENT: u32 = 25;
 const PHONE_MEMORY_MB: u64 = 128;
 const JOIN_WITHIN: Duration = Duration::from_secs(10);
 const BEHAVIOURS: [&str; 5] = ["alter", "reorder", "replay", "forge", "stall"];
@@ -214,7 +214,7 @@ pub struct Node {
     /// Whether its program ended by itself.
     pub has_ended: bool,
     cgroup: Option<PathBuf>,
-    device: Device,
+    pub device: Device,
     /// Where its files go, without an extension.
     path: PathBuf,
     stdout: Output,
@@ -224,7 +224,7 @@ pub struct Node {
 }
 
 impl Node {
-    async fn new(
+    pub async fn new(
         network: &Network,
         name: String,
         link: Link,
@@ -254,7 +254,7 @@ impl Node {
         })
     }
 
-    fn start(&mut self, program: &Path, args: &[&str]) -> anyhow::Result<()> {
+    pub fn start(&mut self, program: &Path, args: &[&str]) -> anyhow::Result<()> {
         let mut command = match &self.cgroup {
             None => Command::new(program),
             Some(cgroup) => {
@@ -285,7 +285,7 @@ impl Node {
     }
 
     /// The first line the publisher prints. Its log follows.
-    async fn link(&self) -> anyhow::Result<String> {
+    pub async fn link(&self) -> anyhow::Result<String> {
         let printed = timeout(Duration::from_secs(15), async {
             loop {
                 if let Some((link, _)) = self.stdout.text().split_once('\n') {
@@ -295,6 +295,31 @@ impl Node {
             }
         });
         printed.await.context("the publisher printed no link")
+    }
+
+    /// The line for browsers, once there is one.
+    pub async fn web_link(&self) -> anyhow::Result<String> {
+        let printed = timeout(Duration::from_secs(15), async {
+            loop {
+                let text = self.stdout.text();
+                let mut lines = text
+                    .split_inclusive('\n')
+                    .filter(|line| line.ends_with('\n'));
+                if let Some(link) = lines.find_map(|line| line.strip_prefix("for browsers: ")) {
+                    return link.trim().to_owned();
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+        printed.await.context("a gateway printed no link")
+    }
+
+    /// Ends the program and keeps what it wrote.
+    pub async fn stop(&mut self) -> anyhow::Result<()> {
+        if let Some(mut process) = self.process.take() {
+            process.kill().await?;
+        }
+        self.save()
     }
 
     pub fn log(&self) -> anyhow::Result<NodeLog> {
@@ -316,13 +341,13 @@ impl Node {
     }
 
     /// Begins to count what it uses.
-    fn start_counting(&mut self) -> anyhow::Result<()> {
+    pub fn start_counting(&mut self) -> anyhow::Result<()> {
         self.traffic = traffic(&self.device)?;
         self.usage = self.used()?;
         Ok(())
     }
 
-    fn stop_counting(&mut self) -> anyhow::Result<()> {
+    pub fn stop_counting(&mut self) -> anyhow::Result<()> {
         let (before, now) = (self.traffic, traffic(&self.device)?);
         self.traffic = Traffic {
             received: now.received - before.received,
@@ -349,7 +374,9 @@ impl Node {
         if let Some(process) = &mut self.process
             && let Some(status) = process.try_wait()?
         {
-            println!("{} ended by itself: {status}", self.name);
+            let text = self.stderr.text();
+            let why = text.lines().last().unwrap_or_default();
+            println!("{} ended by itself: {status}: {why}", self.name);
             self.has_ended = true;
             self.process = None;
         }
@@ -387,6 +414,17 @@ impl Node {
         Ok(attacks
             .map(|(child, how)| (child.to_owned(), how.to_owned()))
             .collect())
+    }
+}
+
+impl Drop for Node {
+    /// Keeps what it wrote even if the scenario itself fails.
+    fn drop(&mut self) {
+        if self.process.is_some()
+            && let Err(error) = self.save()
+        {
+            eprintln!("the logs of {} are lost: {error:#}", self.name);
+        }
     }
 }
 

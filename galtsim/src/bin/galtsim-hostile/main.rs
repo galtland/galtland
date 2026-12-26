@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A node that joins like any other and serves its children well, until it is told to turn on them.
+//! A node that joins like any other and serves its children well, until it is told to turn on them. Or a gateway that
+//! spoils what it sends to browsers, or browsers that attack a gateway.
+
+mod browsers;
+mod gateway;
 
 use std::fs::File;
 use std::io::{LineWriter, Write};
@@ -8,15 +12,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use galtcli::child::{GroupJob, send_group};
 use galtcli::log::Log;
 use galtcli::net::{CLOSE_VIOLATION, NetConfig, bind, now_us, peer_id};
 use galtcli::node::{self, Config, MEDIA_TRACK};
+use galtcli::relays::Relays;
+use galtcore::browser::WebLink;
 use galtcore::frame::{Frame, PART_FRAMES, Position};
 use galtcore::id::{ChannelKey, Track};
 use galtcore::link::Link;
 use galtcore::wire::encode_group_header;
+use iroh::RelayUrl;
 use iroh::endpoint::{Connection, ConnectionError, SendStream};
 use tokio::time::sleep;
 
@@ -27,13 +35,23 @@ struct Cli {
     upload_kbit: u32,
     /// Behave until this file names a behaviour.
     #[arg(long)]
-    turn: PathBuf,
+    turn: Option<PathBuf>,
+    /// Serve browsers as well, and spoil some of their frames.
+    #[arg(long)]
+    gateway: Option<gateway::Spoil>,
+    /// Attack this gateway as many browsers, instead of being a node.
+    #[arg(long)]
+    attack: Option<WebLink>,
+    #[arg(long = "relay")]
+    relays: Vec<RelayUrl>,
+    #[arg(long)]
+    relay_ca: Vec<PathBuf>,
     /// The same log as any node's.
     #[arg(long)]
     log: PathBuf,
     /// One line per attack: the child, and whether it barred this node, left for another reason or kept it.
     #[arg(long)]
-    attacks: PathBuf,
+    attacks: Option<PathBuf>,
     #[arg(long)]
     no_offload: bool,
 }
@@ -60,12 +78,23 @@ async fn main() -> anyhow::Result<()> {
         link,
         upload_kbit,
         turn,
+        gateway,
+        attack: target,
+        relays,
+        relay_ca,
         log,
         attacks,
         no_offload,
     } = Cli::parse();
+    let mut authorities = relay_ca.iter();
+    let relays = authorities.try_fold(Relays::new(relays), |relays, file| relays.with_ca(file))?;
+    if let Some(target) = target {
+        return browsers::attack(target, relays).await;
+    }
     let endpoint = bind(NetConfig {
         no_offload,
+        relays: relays.clone(),
+        browsers: gateway.is_some(),
         ..NetConfig::default()
     })
     .await?;
@@ -74,7 +103,13 @@ async fn main() -> anyhow::Result<()> {
         broadcast: link.broadcast,
         track: MEDIA_TRACK,
     };
+    if let Some(spoil) = gateway {
+        return gateway::run(&endpoint, spoil, track, link.root, relays, &log).await;
+    }
     let slots = link.slots(upload_kbit);
+    let (turn, attacks) = turn
+        .zip(attacks)
+        .context("--turn and --attacks are missing")?;
     let attacks: Attacks = Arc::new(Mutex::new(LineWriter::new(File::create(attacks)?)));
     let config = Config {
         send_group: Arc::new(move |job| {

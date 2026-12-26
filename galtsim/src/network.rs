@@ -97,6 +97,7 @@ impl Network {
         })
     }
 
+    /// Add all nodes before starting anything on them. A new one can cut others off that already have connections.
     pub async fn add_behind(
         &self,
         name: &str,
