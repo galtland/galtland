@@ -44,6 +44,7 @@ is_well() {
 if [ "$1" = back ]; then
     [ -L "$top/previous" ] || fail "There is no version before this one."
     before=$(version_of previous)
+    [ -d "$top/versions/$before" ] || fail "Version $before is not here any more."
     point previous "$(version_of current)"
     point current "$before"
     restart && is_well || fail "Version $(version_of current) runs again, but it is not well: sudo journalctl -u galt-server"
@@ -83,6 +84,8 @@ if restart && is_well; then
 elif [ "$before" ]; then
     point current "$before"
     restart || true
+    # It can be the one from before too, if somebody went back from it and now tries again.
+    [ ! -L "$top/previous" ] || [ "$(version_of previous)" != "$version" ] || rm -- "$top/previous"
     rm -r -- "$top/versions/$version"
     fail "Version $version does not work here, so $before runs again. The log says more: sudo journalctl -u galt-server"
 else

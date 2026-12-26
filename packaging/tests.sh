@@ -56,6 +56,13 @@ fails ls /opt/galt-server/versions/broken
 /opt/galt-server/current/install.sh back
 is_version next
 
+: nor does it when it is the version from before, and then there is none to go back to
+printf '#!/bin/sh\nexit 1\n' >"/opt/galt-server/versions/$first/galt-server"
+fails ./galt-server/install.sh $host
+is_version next
+fails /opt/galt-server/current/install.sh back
+is_version next
+
 : another name has to be meant
 fails /copied/next/install.sh other.example.org
 
