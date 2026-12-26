@@ -17,8 +17,9 @@ use tokio::sync::{Mutex, OnceCell};
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsError, UnwrapThrowExt};
 
+use crate::player::{Output, Player};
 use crate::sdp;
-use crate::viewer::{Action, Greeting, Viewer};
+use crate::viewer::{Action, Greeting, Trouble, Viewer};
 
 fn failed(error: impl Display) -> JsError {
     JsError::new(&format!("{error:#}"))
@@ -51,10 +52,34 @@ impl Step {
     }
 }
 
+/// Something for the player to do: begin with source buffers of these types, append to one of them, or end.
+#[wasm_bindgen]
+pub struct Piece {
+    mimes: Option<Vec<String>>,
+    pub lane: usize,
+    bytes: Vec<u8>,
+    #[wasm_bindgen(js_name = isEnd)]
+    pub is_end: bool,
+}
+
+#[wasm_bindgen]
+impl Piece {
+    #[wasm_bindgen(getter)]
+    pub fn mimes(&mut self) -> Option<Vec<String>> {
+        self.mimes.take()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
 /// One broadcast, as this page sees it.
 #[wasm_bindgen]
 pub struct Watch {
     viewer: Viewer,
+    player: Player,
     relays: Vec<(RelayId, RelayUrl)>,
     /// Gateways find a page again by its key, and give it back its slot. It is as old as the page.
     key: SecretKey,
@@ -62,8 +87,11 @@ pub struct Watch {
     endpoint: Weak<OnceCell<Endpoint>>,
     frames: u32,
     payload_bytes: f64,
+    /// Of the last frame that passed.
+    published_ms: f64,
     age_ms: f64,
     group: f64,
+    frame: u32,
 }
 
 #[wasm_bindgen]
@@ -81,13 +109,16 @@ impl Watch {
         let relays = urls.into_iter().map(|url| (RelayId::of(url.as_str()), url));
         Ok(Self {
             viewer: Viewer::new(link.parse().map_err(failed)?),
+            player: Player::default(),
             relays: relays.collect(),
             key: SecretKey::generate(),
             endpoint: Weak::new(),
             frames: 0,
             payload_bytes: 0.0,
+            published_ms: 0.0,
             age_ms: 0.0,
             group: 0.0,
+            frame: 0,
         })
     }
 
@@ -158,11 +189,52 @@ impl Watch {
             return false;
         };
         let position = frame.position();
+        let payload = frame.payload().clone();
+        self.player.push(position, payload, us(now_ms));
         self.frames += 1;
         self.payload_bytes += frame.payload().len() as f64;
-        self.age_ms = now_ms - position.timestamp_us as f64 / 1e3;
+        self.published_ms = position.timestamp_us as f64 / 1e3;
+        self.age_ms = now_ms - self.published_ms;
         self.group = position.group as f64;
+        self.frame = position.frame;
         true
+    }
+
+    /// What the player has to do next, if anything. Fails if this broadcast is nothing that a browser can play.
+    pub fn media(&mut self, now_ms: f64) -> Result<Option<Piece>, JsError> {
+        let output = self.player.next_output(us(now_ms)).map_err(failed)?;
+        let (mut mimes, mut lane, mut bytes) = (None, 0, Vec::new());
+        let is_end = matches!(output, Some(Output::End));
+        match output {
+            None => return Ok(None),
+            Some(Output::Begin(types)) => mimes = Some(types),
+            Some(Output::Append(index, data)) => (lane, bytes) = (index, data),
+            Some(Output::End) => {}
+        }
+        Ok(Some(Piece {
+            mimes,
+            lane,
+            bytes,
+            is_end,
+        }))
+    }
+
+    /// When the picture at this time of the player was published, by the publisher's clock.
+    #[wasm_bindgen(js_name = publishedMs)]
+    pub fn published_ms(&self, shown_ms: f64) -> Option<f64> {
+        let published_us = self.player.published_us(shown_ms as u32)?;
+        Some(published_us as f64 / 1e3)
+    }
+
+    /// Leaves all gateways, because nobody is watching.
+    pub fn rest(&mut self) {
+        self.viewer.rest();
+    }
+
+    /// Begins anew with what is live now.
+    pub fn wake(&mut self) {
+        self.viewer.wake();
+        self.player = Player::default();
     }
 
     /// Frames that passed every check, once each.
@@ -182,9 +254,19 @@ impl Watch {
         self.age_ms
     }
 
+    #[wasm_bindgen(getter, js_name = publishedAt)]
+    pub fn published_at(&self) -> f64 {
+        self.published_ms
+    }
+
     #[wasm_bindgen(getter)]
     pub fn group(&self) -> f64 {
         self.group
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn frame(&self) -> u32 {
+        self.frame
     }
 
     #[wasm_bindgen(getter, js_name = hasEnded)]
@@ -192,9 +274,17 @@ impl Watch {
         self.viewer.has_ended()
     }
 
-    #[wasm_bindgen(getter, js_name = hasWrongClock)]
-    pub fn has_wrong_clock(&self) -> bool {
-        self.viewer.has_wrong_clock()
+    /// Why there is nothing to see, if a gateway said or showed why.
+    #[wasm_bindgen(getter)]
+    pub fn trouble(&self) -> Option<String> {
+        let trouble = match self.viewer.trouble()? {
+            Trouble::NoAnswer => "noAnswer",
+            Trouble::Full => "full",
+            Trouble::NoPath => "noPath",
+            Trouble::WrongClock => "wrongClock",
+            Trouble::TooSlow => "tooSlow",
+        };
+        Some(trouble.to_owned())
     }
 
     /// Gateways that broke the protocol, and how.

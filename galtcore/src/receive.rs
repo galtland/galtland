@@ -236,6 +236,11 @@ impl Timeline {
             Some((group, _)) => group.saturating_add(1),
             None => *self.groups.first_key_value()?.0,
         };
+        self.missing_from(first)
+    }
+
+    /// The same, but gives up on every group before `first`, and only on those.
+    pub fn missing_from(&self, first: u64) -> Option<(u64, u32)> {
         let missing = |group| match self.groups.get(&group) {
             None => Some((group, 0)),
             Some(progress) => (!progress.ended).then_some((group, progress.next_frame)),

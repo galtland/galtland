@@ -1,0 +1,24 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+:root { color-scheme: light dark; font: 1rem/1.4 system-ui; }
+body { margin: 0 auto; max-width: 80rem; padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+[hidden] { display: none !important; }
+main { position: relative; display: grid; background: #000; color: #fff; }
+video { grid-area: 1 / 1; width: 100%; aspect-ratio: 16 / 9; max-height: calc(100dvh - 4rem); object-fit: contain; }
+#message, #begin, #again { grid-area: 1 / 1; place-self: center; z-index: 1; }
+#message { margin: 0 1rem 4rem; padding: 0.5rem 1rem; border-radius: 0.5rem; background: #000b; text-align: center; }
+#message:empty { display: none; }
+#begin { font-size: 1.5rem; padding: 1rem 2rem; }
+#again { margin-top: 5rem; }
+nav { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; padding: 0.5rem; }
+#live { margin-left: auto; font-variant-numeric: tabular-nums; }
+/* A finger needs this much. */
+button, input { min-height: 3rem; font: inherit; padding: 0 1rem; box-sizing: border-box; touch-action: manipulation; }
+form { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; padding: 1rem; }
+label { flex: 1 1 15rem; }
+input { display: block; width: 100%; }
+footer { padding: 0 1rem; font-size: 0.875rem; }
+/* A phone on its side: nothing but the picture and what one needs to press. */
+@media (orientation: landscape) and (max-height: 30rem) {
+  video { max-height: 100dvh; height: 100dvh; }
+  nav { position: absolute; inset: auto 0 0; z-index: 2; background: #0008; }
+}

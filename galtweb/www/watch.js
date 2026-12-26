@@ -5,8 +5,11 @@
 import init, { Watch } from "./galtweb.js";
 
 // Watches the broadcast of a link. Calls `changed` with the state, and true for a new frame or false for anything else.
-// Returns a function that stops it.
-export async function watch(link, relays, changed) {
+// Returns the state, and functions that stop it, or let it rest and wake it. The settings name relays, and STUN servers
+// to ask beside the gateways.
+export async function watch(link, { relays, stun }, changed) {
+  // Only to learn this browser's own address. No TURN: no media goes through a relay.
+  const ask = (servers) => ({ iceServers: servers.length ? [{ urls: servers.map((server) => `stun:${server}`) }] : [] });
   // Looks up the relays and checks their certificates while the WebAssembly loads.
   for (const href of relays) document.head.append(Object.assign(document.createElement("link"), { rel: "preconnect", href }));
   await init();
@@ -22,7 +25,7 @@ export async function watch(link, relays, changed) {
       const { id, message } = step;
       hasChanged ||= !message;
       if (step.gateway) {
-        const connection = { pc: new RTCPeerConnection() };
+        const connection = { pc: new RTCPeerConnection(ask(stun)) };
         connections.set(id, connection);
         connect(id, connection, step).catch((error) => {
           console.debug("gateway", id, error);
@@ -64,8 +67,7 @@ export async function watch(link, relays, changed) {
     const description = pc.createOffer();
     const helpers = await talk.hello(Date.now());
     if (!state.greet(id, talk, Date.now())) return run();
-    // Only gateways, and only to learn this browser's own address. No TURN: no media goes through a relay.
-    if (helpers.length) pc.setConfiguration({ iceServers: [{ urls: helpers.map((helper) => `stun:${helper}`) }] });
+    if (helpers.length) pc.setConfiguration(ask([...helpers, ...stun]));
     channel.binaryType = "arraybuffer";
     channel.onopen = () => {
       connection.channel = channel;
@@ -96,12 +98,20 @@ export async function watch(link, relays, changed) {
   };
 
   tick();
-  return () => {
-    clearTimeout(timer);
-    for (const { pc, talk } of connections.values()) {
-      talk?.close();
-      pc.close();
-    }
-    connections.clear();
+  return {
+    state,
+    stop() {
+      state.rest();
+      run();
+      clearTimeout(timer);
+    },
+    rest() {
+      state.rest();
+      run();
+    },
+    wake() {
+      state.wake();
+      tick();
+    },
   };
 }

@@ -2,58 +2,31 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <html lang="en">
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width" />
+  <meta name="viewport" content="width=device-width, viewport-fit=cover" />
   <title>galtland</title>
-  <style>
-    body { font: 1rem system-ui; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; color-scheme: light dark; }
-    input { width: 100%; box-sizing: border-box; font: inherit; }
-  </style>
-  <h1>galtland</h1>
-  <p>This page receives a broadcast and checks every frame. It cannot play it yet.</p>
-  <form><label>Link for browsers <input name="link" required autocomplete="off" /></label></form>
-  <p id="status" role="status"></p>
-  <script type="module">
-    import { watch } from "./watch.js";
-
-    const status = document.getElementById("status");
-    const form = document.querySelector("form");
-    let stop;
-    let shownAt = 0;
-
-    const show = (state, isFrame) => {
-      if (isFrame && Date.now() < shownAt + 1000) return;
-      shownAt = Date.now();
-      const megabytes = (state.payloadBytes / 1e6).toFixed(1);
-      status.textContent = state.hasEnded
-        ? `The broadcast has ended. ${state.frames} frames were good.`
-        : state.frames
-          ? `${state.frames} good frames, ${megabytes} MB, ${(state.ageMs / 1000).toFixed(1)} s behind`
-          : state.hasWrongClock
-            ? "This device's clock seems to be wrong. Set it and try again."
-            : "Looking for a gateway…";
-    };
-
-    const start = async (link) => {
-      stop?.();
-      try {
-        const relays = await (await fetch("./relays.json")).json();
-        stop = await watch(link, relays, (state, isFrame) => show(state, isFrame));
-      } catch (error) {
-        status.textContent = `This does not work: ${error}`;
-      }
-    };
-
-    // The link stays behind the #, which browsers send to nobody.
-    const open = () => {
-      const link = location.hash.slice(1);
-      form.link.value = link;
-      if (link) start(link);
-    };
-    form.onsubmit = (event) => {
-      event.preventDefault();
-      location.hash = form.link.value.trim();
-    };
-    addEventListener("hashchange", open);
-    open();
-  </script>
+  <link rel="stylesheet" href="page.css" />
+  <main hidden>
+    <video playsinline></video>
+    <button id="begin" hidden>▶ Play</button>
+    <p id="message" role="status"></p>
+    <button id="again" hidden>Try again</button>
+    <nav>
+      <button id="pause">Pause</button>
+      <button id="sound">Sound off</button>
+      <button id="full">Full screen</button>
+      <span id="live"></span>
+    </nav>
+  </main>
+  <form>
+    <label>Link for browsers <input name="link" required autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
+    <button>Watch</button>
+  </form>
+  <footer>
+    <p>
+      Whoever passes this broadcast on to you sees your internet address, as in a video call. So do the relays that
+      introduce you<span id="stun" hidden>, and the servers that tell your browser its address</span>. The publisher does
+      not learn who watches unless it passes the broadcast on itself.
+    </p>
+  </footer>
+  <script type="module" src="page.js"></script>
 </html>

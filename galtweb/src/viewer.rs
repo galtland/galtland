@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use galtcore::browser::{CONFIRM_EVERY, Gateway, MAX_GATEWAYS, Received, Receiver, Up, WebLink};
-use galtcore::frame::Frame;
+use galtcore::frame::{Frame, Position};
 use galtcore::id::{PeerId, Track};
+use galtcore::playout::Playout;
 use galtcore::receive::{Timeline, Violation, WRONG_CLOCK_US, clock_error_us};
 
 /// Without a frame in time for this long, a browser looks for another gateway, while it still listens to the first.
 const STALLED_US: u64 = 1_000_000;
-/// Frames that are older than this when they come are not in time. Soon gateways would give them up.
+/// Frames that are older than this when they come are not in time, and neither are those after a missing one, until
+/// nobody would send that any more. Soon gateways would give them up.
 const LATE_US: u64 = 4_000_000;
 /// How long to wait for one gateway before asking the next one as well.
 const STAGGER_US: u64 = 700_000;
@@ -28,6 +30,14 @@ const RETRY_US: u64 = 1_000_000;
 const LONGEST_RETRY_US: u64 = 30_000_000;
 /// Gateways to remember. Those that one gateway names are never more than [`MAX_GATEWAYS`].
 const MAX_KNOWN: usize = 5 * MAX_GATEWAYS;
+/// How long to watch before judging how much of it can be played.
+const JUDGE_US: u64 = 8_000_000;
+/// Less than this can be played only with stop after stop.
+const ENOUGH_PERCENT: u64 = 90;
+/// After a longer silence the count begins anew. That was an outage, and says nothing about how fast the way is.
+const SILENCE_US: u64 = 2_000_000;
+/// How long another gateway may try to do better.
+const TRIAL_US: u64 = 5_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -46,6 +56,21 @@ pub struct Greeting {
     pub answered_us: u64,
 }
 
+/// Why there is nothing to see. The last of those that apply says most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Trouble {
+    /// No gateway answered so far.
+    NoAnswer,
+    /// Those that answered have no slot.
+    Full,
+    /// Those with a slot could not be reached without a relay.
+    NoPath,
+    /// This device or the gateways have another idea of the time. Probably this device.
+    WrongClock,
+    /// The stream did not come as fast as it plays, even when another gateway could have a try. The viewer has stopped.
+    TooSlow,
+}
+
 pub struct Viewer {
     track: Track,
     known: Vec<Known>,
@@ -56,8 +81,34 @@ pub struct Viewer {
     timely_us: u64,
     attempted_us: u64,
     has_ended: bool,
-    has_wrong_clock: bool,
+    /// Whether nobody is watching.
+    is_resting: bool,
+    trouble: Option<Trouble>,
+    pace: Pace,
+    /// The connection that brings the stream.
+    serving: Option<u32>,
+    /// Until when another may have a try beside it.
+    trial_until_us: u64,
     actions: VecDeque<Action>,
+}
+
+/// How much of the stream comes in time to be played.
+#[derive(Default)]
+struct Pace {
+    since_us: u64,
+    /// When the last message came.
+    heard_us: u64,
+    playable_us: u64,
+    /// What would go on after the last frame that can be played, and that frame's time.
+    next: Option<((u64, u32), u64)>,
+    /// Whether it was too little the last time, too.
+    was_slow: bool,
+    /// Whether anything came too late, so that the way may be slow, and not only whoever sends.
+    is_late: bool,
+    /// The first group that still matters. The player gave up on those before.
+    first: u64,
+    /// The next group that began while something before it was missing, and when.
+    waiting: Option<(u64, u64)>,
 }
 
 struct Known {
@@ -76,6 +127,8 @@ struct Connection {
     heard_us: u64,
     /// Once it is open.
     receiver: Option<Receiver>,
+    /// Once it has greeted.
+    has_slot: Option<bool>,
     taken: u64,
     confirmed: u64,
 }
@@ -103,7 +156,11 @@ impl Viewer {
             timely_us: 0,
             attempted_us: 0,
             has_ended: false,
-            has_wrong_clock: false,
+            is_resting: false,
+            trouble: None,
+            pace: Pace::default(),
+            serving: None,
+            trial_until_us: 0,
             actions: VecDeque::new(),
         }
     }
@@ -120,9 +177,28 @@ impl Viewer {
         self.has_ended
     }
 
-    /// Whether the last gateway asked had another idea of the time. Then this device's clock is probably wrong.
-    pub fn has_wrong_clock(&self) -> bool {
-        self.has_wrong_clock
+    /// What the gateways asked last had in the way. `None` once one brings the stream, or while the first is asked.
+    pub fn trouble(&self) -> Option<Trouble> {
+        self.trouble
+    }
+
+    /// Leaves everybody, until [`Viewer::wake`].
+    pub fn rest(&mut self) {
+        self.is_resting = true;
+        for id in self.connections.keys().copied().collect::<Vec<_>>() {
+            self.leave(id);
+        }
+    }
+
+    /// Begins anew with what is live now, but remembers the gateways.
+    pub fn wake(&mut self) {
+        self.is_resting = false;
+        self.timeline = Timeline::default();
+        (self.timely_us, self.attempted_us, self.trial_until_us) = (0, 0, 0);
+        (self.trouble, self.pace) = (None, Pace::default());
+        for known in &mut self.known {
+            known.retry_us = 0;
+        }
     }
 
     /// Gateways that sent what they must not, and what that was.
@@ -136,7 +212,7 @@ impl Viewer {
         let connections = self.connections.iter();
         let slow = connections.filter(|(_, c)| now_us >= c.heard_us + PATIENCE_US);
         let slow: Vec<u32> = slow.map(|(id, _)| *id).collect();
-        if self.has_ended {
+        if self.has_ended || self.is_resting {
             return;
         }
         for id in slow {
@@ -167,6 +243,7 @@ impl Viewer {
                 peer: gateway.peer,
                 heard_us: now_us,
                 receiver: None,
+                has_slot: None,
                 taken: 0,
                 confirmed: 0,
             };
@@ -177,7 +254,7 @@ impl Viewer {
 
     /// When to call [`Viewer::tick`] next. There is nothing to do before that unless something happens.
     pub fn due_us(&self, now_us: u64) -> Option<u64> {
-        if self.has_ended {
+        if self.has_ended || self.is_resting {
             return None;
         }
         let slow = self.connections.values().map(|c| c.heard_us + PATIENCE_US);
@@ -221,8 +298,14 @@ impl Viewer {
         let peer = connection.peer;
         self.learn(peer, greeting.others);
         let error_us = clock_error_us(greeting.asked_us, greeting.answered_us, now_us);
-        self.has_wrong_clock = error_us.unsigned_abs() >= WRONG_CLOCK_US;
-        let is_usable = greeting.has_slot && !self.has_wrong_clock;
+        let has_wrong_clock = error_us.unsigned_abs() >= WRONG_CLOCK_US;
+        if has_wrong_clock {
+            self.trouble = self.trouble.max(Some(Trouble::WrongClock));
+        }
+        let is_usable = greeting.has_slot && !has_wrong_clock;
+        if let Some(connection) = self.connections.get_mut(&id) {
+            connection.has_slot = Some(greeting.has_slot);
+        }
         if !is_usable {
             self.fail(id, now_us);
         } else if id == self.next {
@@ -233,7 +316,7 @@ impl Viewer {
 
     /// The data channel is open.
     pub fn open(&mut self, id: u32, now_us: u64) {
-        let start = self.timeline.resume(now_us);
+        let start = self.missing(now_us);
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.heard_us = now_us;
             connection.receiver = Some(Receiver::new(self.track, start));
@@ -247,10 +330,14 @@ impl Viewer {
         let Some(connection) = self.leave(id) else {
             return;
         };
-        if let Some(known) = self.find(connection.peer) {
-            let wait_us = RETRY_US << known.failures.min(5);
-            known.failures += 1;
-            known.retry_us = now_us + wait_us.min(LONGEST_RETRY_US);
+        self.postpone(connection.peer, now_us);
+        if connection.receiver.is_none() {
+            let trouble = match connection.has_slot {
+                None => Trouble::NoAnswer,
+                Some(false) => Trouble::Full,
+                Some(true) => Trouble::NoPath,
+            };
+            self.trouble = self.trouble.max(Some(trouble));
         }
         if id == self.next {
             // No reason to wait for it before asking the next one.
@@ -258,8 +345,18 @@ impl Viewer {
         }
     }
 
+    /// Does not ask this one again soon.
+    fn postpone(&mut self, peer: PeerId, now_us: u64) {
+        if let Some(known) = self.find(peer) {
+            let wait_us = RETRY_US << known.failures.min(5);
+            known.failures += 1;
+            known.retry_us = now_us + wait_us.min(LONGEST_RETRY_US);
+        }
+    }
+
     /// Takes a message in. Returns a frame if it is the next one of its group.
     pub fn receive(&mut self, id: u32, message: &[u8], now_us: u64) -> Option<Frame> {
+        let missing = self.missing(now_us);
         let connection = self.connections.get_mut(&id)?;
         connection.taken += message.len() as u64;
         let received = match connection.receiver.as_mut()?.receive(message, now_us) {
@@ -278,6 +375,10 @@ impl Viewer {
                 return None;
             }
         };
+        if now_us > self.pace.heard_us + SILENCE_US {
+            self.pace.begin(now_us);
+        }
+        self.pace.heard_us = now_us;
         let mut is_end = false;
         let frame = match received {
             Received::Nothing => None,
@@ -294,12 +395,37 @@ impl Viewer {
         };
         self.has_ended |= is_end;
         self.confirm(id, is_end);
-        if let Some(frame) = &frame
-            && now_us < frame.position().timestamp_us + LATE_US
-        {
-            self.settle(id, now_us);
+        if let Some(position) = frame.as_ref().map(Frame::position) {
+            let at = (position.group, position.frame);
+            if missing.is_none_or(|missing| missing == at) {
+                if now_us < position.timestamp_us + LATE_US {
+                    self.settle(id, now_us);
+                    self.pace.count(position);
+                } else {
+                    self.pace.is_late = true;
+                }
+            } else if position.frame == 0 {
+                self.pace.waiting.get_or_insert((position.group, now_us));
+            }
+            self.judge(now_us);
         }
         frame
+    }
+
+    /// The frame that the player needs next. It gives up on frames that do not come, as the player does.
+    fn missing(&mut self, now_us: u64) -> Option<(u64, u32)> {
+        let (resumed, _) = self.timeline.resume(now_us)?;
+        loop {
+            let missing = self.timeline.missing_from(resumed.max(self.pace.first))?;
+            let Some((group, since_us)) = self.pace.waiting else {
+                return Some(missing);
+            };
+            if missing.0 < group && now_us < since_us + Playout::PATIENCE_US {
+                return Some(missing);
+            }
+            self.pace.first = self.pace.first.max(group);
+            self.pace.waiting = None;
+        }
     }
 
     fn confirm(&mut self, id: u32, is_end: bool) {
@@ -312,23 +438,50 @@ impl Viewer {
         }
     }
 
-    /// This gateway sends the stream in time, so no other is needed.
+    /// This gateway brings what is next in time, so no other is needed.
     fn settle(&mut self, id: u32, now_us: u64) {
         self.timely_us = now_us;
+        self.trouble = None;
         // Whatever time it got to begin is over.
         self.attempted_us = self.attempted_us.min(now_us);
-        if self.connections.len() > 1 {
-            let others = self
-                .connections
-                .keys()
-                .copied()
-                .filter(|other| *other != id);
-            for other in others.collect::<Vec<_>>() {
-                self.leave(other);
+        if self.serving == Some(id) && now_us < self.trial_until_us {
+            return;
+        }
+        // What another held back says nothing about this one.
+        let is_trial = std::mem::take(&mut self.trial_until_us) > now_us;
+        if self.serving != Some(id) && !is_trial && !self.pace.is_late {
+            self.pace.begin(now_us);
+        }
+        let others = self.connections.keys().copied();
+        for other in others.filter(|other| *other != id).collect::<Vec<_>>() {
+            let left = self.leave(other);
+            // It had its chance. One that just began may be as good.
+            if let Some(left) = left.filter(|_| self.serving == Some(other)) {
+                self.postpone(left.peer, now_us);
             }
         }
-        let peer = self.connections.get(&id).map(|connection| connection.peer);
-        if let Some(known) = peer.and_then(|peer| self.find(peer)) {
+        self.serving = Some(id);
+    }
+
+    /// Asks another gateway if too little can be played, and gives up if that does not help.
+    fn judge(&mut self, now_us: u64) {
+        let elapsed_us = now_us - self.pace.since_us;
+        if self.has_ended || elapsed_us < JUDGE_US {
+            return;
+        }
+        let is_slow = self.pace.playable_us * 100 < elapsed_us * ENOUGH_PERCENT;
+        let was_slow = std::mem::replace(&mut self.pace.was_slow, is_slow);
+        self.pace.begin(now_us);
+        if is_slow && was_slow {
+            self.rest();
+            self.trouble = Some(Trouble::TooSlow);
+        } else if is_slow {
+            self.trial_until_us = now_us + TRIAL_US;
+            self.connect(true, now_us);
+        } else if let Some(serving) = self.serving.and_then(|id| self.connections.get(&id))
+            && let peer = serving.peer
+            && let Some(known) = self.find(peer)
+        {
             known.failures = 0;
         }
     }
@@ -363,6 +516,27 @@ impl Viewer {
     }
 }
 
+impl Pace {
+    fn begin(&mut self, now_us: u64) {
+        (self.since_us, self.playable_us, self.is_late) = (now_us, 0, false);
+    }
+
+    fn count(&mut self, position: Position) {
+        let (group, frame, now_us) = (position.group, position.frame, position.timestamp_us);
+        if let Some((next, before_us)) = self.next
+            && next == (group, frame)
+        {
+            self.playable_us += now_us.saturating_sub(before_us);
+        }
+        let next = if position.flags.ends_group() {
+            (group.saturating_add(1), 0)
+        } else {
+            (group, frame + 1)
+        };
+        self.next = Some((next, now_us));
+    }
+}
+
 impl Known {
     fn new(gateway: Gateway, source: Option<PeerId>) -> Self {
         Self {
@@ -377,8 +551,9 @@ impl Known {
 
 #[cfg(test)]
 mod tests {
+
     use galtcore::browser::{Chunks, Down};
-    use galtcore::frame::{Flags, Position};
+    use galtcore::frame::Flags;
     use galtcore::id::{BroadcastId, ChannelKey};
 
     use super::*;
@@ -444,17 +619,28 @@ mod tests {
         viewer.open(id, now_us);
     }
 
-    /// One frame of a second-long group, sent when it was made.
-    fn send(viewer: &mut Viewer, id: u32, group: u64, now_us: u64) -> Option<Position> {
+    /// One frame, sent some time after it was made.
+    fn send_part(
+        viewer: &mut Viewer,
+        id: u32,
+        (group, frame, flags): (u64, u32, Flags),
+        timestamp_us: u64,
+        now_us: u64,
+    ) -> Option<Position> {
         let position = Position {
             group,
-            frame: 0,
-            timestamp_us: now_us,
-            flags: Flags::END_OF_GROUP,
+            frame,
+            timestamp_us,
+            flags,
         };
         let frame = Frame::sign(&key(), &viewer.track(), position, vec![7; 100].into());
         let mut messages = Chunks::new(frame).filter_map(|m| viewer.receive(id, &m, now_us));
         messages.next().map(|frame| frame.position())
+    }
+
+    /// The only frame of a second-long group, sent when it was made.
+    fn send(viewer: &mut Viewer, id: u32, group: u64, now_us: u64) -> Option<Position> {
+        send_part(viewer, id, (group, 0, Flags::END_OF_GROUP), now_us, now_us)
     }
 
     fn drain(viewer: &mut Viewer) -> Vec<Action> {
@@ -605,6 +791,121 @@ mod tests {
     }
 
     #[test]
+    fn it_leaves_a_gateway_that_sends_only_the_start_of_each_group() {
+        let mut viewer = viewer(2);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        let mut asked_at = None;
+        for second in 0..3 {
+            let now_us = NOW + second * 1_000 * MS;
+            send_part(&mut viewer, 1, (4 + second, 0, Flags::NONE), now_us, now_us);
+            let actions = run(&mut viewer, now_us, now_us + 999 * MS);
+            asked_at = asked_at.or(asked(&actions).first().copied());
+        }
+        assert_eq!(asked_at, Some((1_000, 2)));
+        let now_us = NOW + 3_000 * MS;
+        open(&mut viewer, 2, now_us);
+        drain(&mut viewer);
+        // The player has given up on the rest of the first group by now.
+        send_part(
+            &mut viewer,
+            2,
+            (5, 1, Flags::END_OF_GROUP),
+            NOW + 1_500 * MS,
+            now_us,
+        );
+        assert_eq!(drain(&mut viewer), [Action::Leave(1)]);
+        // It did nothing that proves bad faith, but the others come first from now on.
+        assert_eq!(viewer.barred().count(), 0);
+        assert!(viewer.known[0].retry_us > now_us && viewer.known[1].retry_us <= now_us);
+    }
+
+    /// Sends a group in each second that `sends` names, which holds `percent` of a second. Returns when it asked others
+    /// and when it stopped.
+    fn watch_slowly(percent: u64, sends: impl Fn(u64) -> bool) -> (Vec<u64>, Option<u64>) {
+        let mut viewer = viewer(2);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        drain(&mut viewer);
+        let mut asked_at = Vec::new();
+        for second in (0..60).filter(|second| sends(*second)) {
+            let now_us = NOW + second * 1_000 * MS;
+            let made_us = NOW + second * 10 * percent * MS;
+            send_part(
+                &mut viewer,
+                1,
+                (second, 0, Flags::END_OF_GROUP),
+                made_us,
+                now_us,
+            );
+            if viewer.trouble() == Some(Trouble::TooSlow) {
+                assert!(viewer.connections.is_empty() && viewer.due_us(now_us).is_none());
+                return (asked_at, Some(second));
+            }
+            asked_at.extend(
+                asked(&run(&mut viewer, now_us, now_us + 900 * MS))
+                    .iter()
+                    .map(|a| a.0),
+            );
+        }
+        (asked_at, None)
+    }
+
+    #[test]
+    fn it_tells_when_the_way_is_slower_than_the_stream() {
+        let (asked_at, stopped) = watch_slowly(75, |_| true);
+        assert_eq!((asked_at.first(), stopped), (Some(&8_000), Some(16)));
+        assert_eq!(watch_slowly(100, |_| true), (Vec::new(), None));
+        // An outage is something else, however long.
+        assert_eq!(watch_slowly(100, |s| !(20..45).contains(&s)).1, None);
+        // Nobody can watch what has hole after hole, however fast that comes.
+        assert_eq!(watch_slowly(100, |s| s % 6 != 2).1, Some(17));
+    }
+
+    #[test]
+    fn a_gateway_is_not_judged_for_what_the_one_before_held_back() {
+        let mut viewer = viewer(3);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        for group in 0..3 {
+            let now_us = NOW + group * 1_000 * MS;
+            send_part(&mut viewer, 1, (group, 0, Flags::NONE), now_us, now_us);
+            run(&mut viewer, now_us, now_us + 900 * MS);
+        }
+        // It has the rest of what the player still waits for.
+        open(&mut viewer, 2, NOW + 2_900 * MS);
+        let end = Flags::END_OF_GROUP;
+        for part in [(1, 1, end), (2, 0, Flags::NONE), (2, 1, end)] {
+            let made_us = NOW + (part.0 * 1_000 + u64::from(part.1) * 500) * MS;
+            send_part(&mut viewer, 2, part, made_us, NOW + 2_900 * MS);
+        }
+        for group in 3..20 {
+            let now_us = NOW + group * 1_000 * MS;
+            assert!(send(&mut viewer, 2, group, now_us).is_some());
+            assert_eq!(viewer.serving, Some(2), "second {group}");
+            let asked = asked(&run(&mut viewer, now_us, now_us + 900 * MS));
+            assert_eq!(asked, [], "second {group}");
+        }
+    }
+
+    #[test]
+    fn it_leaves_everybody_while_nobody_watches() {
+        let mut viewer = viewer(1);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        assert!(send(&mut viewer, 1, 4, NOW).is_some());
+        drain(&mut viewer);
+        viewer.rest();
+        let later_us = NOW + 100_000 * MS;
+        assert_eq!(run(&mut viewer, NOW, later_us), [(0, Action::Leave(1))]);
+        viewer.wake();
+        assert_eq!(asked(&run(&mut viewer, later_us, later_us)), [(100_000, 1)]);
+        viewer.open(2, later_us);
+        let live = Action::Send(2, Up::Start(None).encode());
+        assert_eq!(drain(&mut viewer), [live]);
+    }
+
+    #[test]
     fn a_gateway_with_another_time_is_not_used() {
         let mut viewer = viewer(1);
         run(&mut viewer, NOW, NOW);
@@ -613,7 +914,7 @@ mod tests {
             ..greeting(Vec::new(), NOW)
         };
         assert!(!viewer.greet(1, greeting, NOW));
-        assert!(viewer.has_wrong_clock());
+        assert_eq!(viewer.trouble(), Some(Trouble::WrongClock));
     }
 
     #[test]
