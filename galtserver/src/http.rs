@@ -129,8 +129,9 @@ impl Server {
     }
 
     fn answer(&self, request: Request<Incoming>, ip: IpAddr, seat: &Arc<Seat>) -> Response<Body> {
-        // HEAD would take as much from the limits of the page as GET, and cost whoever asks nothing.
-        if request.method() != Method::GET {
+        // HEAD would take as much from the limits of the page as GET, and cost whoever asks nothing. Monitors use it.
+        let is_monitor = request.method() == Method::HEAD && request.uri().path() == "/healthz";
+        if request.method() != Method::GET && !is_monitor {
             return text(StatusCode::METHOD_NOT_ALLOWED, "there is only GET here");
         }
         let mut answer = match request.uri().path() {

@@ -210,6 +210,8 @@ async fn visit(server: &Server) -> anyhow::Result<()> {
     assert_eq!(server.get("/../server.toml").await?.status(), 404);
     let head = server.request(Method::HEAD, own).await?;
     assert_eq!(head.status(), 405);
+    let health = format!("https://{HERE}:{https}/healthz");
+    assert_eq!(server.request(Method::HEAD, health).await?.status(), 200);
 
     assert_eq!(send(server, 3, Duration::from_secs(5)).await?, 3);
 
