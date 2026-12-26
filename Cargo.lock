@@ -1143,6 +1143,7 @@ name = "galtsim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "galtcli",
  "galtcore",
@@ -1153,7 +1154,19 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+]
+
+[[package]]
+name = "galtweb"
+version = "0.1.0"
+dependencies = [
+ "galtcore",
+ "iroh",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

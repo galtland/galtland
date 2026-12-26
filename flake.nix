@@ -20,6 +20,22 @@
       arm64 = pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc;
       # rustfmt.toml uses options that only nightly rustfmt honours. Only the formatter is nightly.
       nightlyRustfmt = pkgs.rust-bin.nightly."2026-05-25".rustfmt;
+      # Has to match the version in Cargo.lock, and nixpkgs has another one.
+      wasmBindgen = pkgs.wasm-bindgen-cli.override {
+        rustPlatform = pkgs.makeRustPlatform { cargo = rust; rustc = rust; };
+        version = "0.2.131";
+        hash = "sha256-Yd6yWYGO9K0GapVloCYjBDmGPNhjQ4GjwfguNRld5pI=";
+        cargoHash = "sha256-p1FiSuTIKR9VM4y8DRXk+/VA1xxSqhmVSR43yu5FGhM=";
+      };
+      web = pkgs.mkShell {
+        packages = [ rust wasmBindgen pkgs.binaryen ];
+        # One dependency has C code.
+        CC_wasm32_unknown_unknown = "${llvm.clang-unwrapped}/bin/clang";
+        CFLAGS_wasm32_unknown_unknown = "-resource-dir ${llvm.libclang.lib}/lib/clang/18";
+        AR_wasm32_unknown_unknown = "${llvm.llvm}/bin/llvm-ar";
+        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = "--cfg getrandom_backend=\"wasm_js\"";
+      };
+      llvm = pkgs.llvmPackages_18;
     in
     {
       devShells.${system} = {
@@ -28,6 +44,12 @@
           packages = [ rust pkgs.iproute2 pkgs.nftables pkgs.mpv-unwrapped pkgs.ffmpeg-headless ];
           RUSTFMT = "${nightlyRustfmt}/bin/rustfmt";
         };
+        # Builds the web page.
+        inherit web;
+        # The same with the browsers to test it, which are large.
+        browsers = web.overrideAttrs (shell: {
+          nativeBuildInputs = shell.nativeBuildInputs ++ [ pkgs.iproute2 pkgs.nftables pkgs.chromium pkgs.firefox ];
+        });
         # Builds for 64-bit ARM Linux. A shell of its own, since the cross compiler is large.
         arm64 = pkgs.mkShell {
           packages = [ (rust.override { targets = [ "aarch64-unknown-linux-gnu" ]; }) arm64 ];

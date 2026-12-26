@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! What `watch.js` uses. Times are in milliseconds since the Unix epoch, as `Date.now()` returns them.
+
+use std::cell::RefCell;
+use std::fmt::Display;
+use std::net::SocketAddr;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+use galtcore::browser::{ALPN, Ask, Gateway, Reply};
+use galtcore::id::{RelayId, Track};
+use galtcore::wire::MAX_CONTROL_LEN;
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
+use tokio::sync::{Mutex, OnceCell};
+use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::{JsError, UnwrapThrowExt};
+
+use crate::sdp;
+use crate::viewer::{Action, Greeting, Viewer};
+
+fn failed(error: impl Display) -> JsError {
+    JsError::new(&format!("{error:#}"))
+}
+
+fn us(ms: f64) -> u64 {
+    (ms * 1e3) as u64
+}
+
+/// Something for the script to do with connection `id`.
+#[wasm_bindgen]
+pub struct Step {
+    pub id: u32,
+    message: Option<Vec<u8>>,
+    gateway: Option<Gateway>,
+}
+
+#[wasm_bindgen]
+impl Step {
+    /// To send, if any.
+    #[wasm_bindgen(getter)]
+    pub fn message(&mut self) -> Option<Vec<u8>> {
+        self.message.take()
+    }
+
+    /// Name of the gateway to connect to. Without this and a message, leave.
+    #[wasm_bindgen(getter)]
+    pub fn gateway(&self) -> Option<String> {
+        self.gateway.map(|gateway| format!("{:?}", gateway.peer))
+    }
+}
+
+/// One broadcast, as this page sees it.
+#[wasm_bindgen]
+pub struct Watch {
+    viewer: Viewer,
+    relays: Vec<(RelayId, RelayUrl)>,
+    /// Gateways find a page again by its key, and give it back its slot. It is as old as the page.
+    key: SecretKey,
+    /// Only while somebody uses it, because its connection to a relay is never quiet.
+    endpoint: Weak<OnceCell<Endpoint>>,
+    frames: u32,
+    payload_bytes: f64,
+    age_ms: f64,
+    group: f64,
+}
+
+#[wasm_bindgen]
+impl Watch {
+    /// Contacts these relays and no others. If there are none, those of the iroh project, like `galt`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(link: &str, relays: Vec<String>) -> Result<Watch, JsError> {
+        let mut urls = Vec::new();
+        for relay in relays {
+            urls.push(relay.parse::<RelayUrl>().map_err(failed)?);
+        }
+        if urls.is_empty() {
+            urls = RelayMode::Default.relay_map().urls();
+        }
+        let relays = urls.into_iter().map(|url| (RelayId::of(url.as_str()), url));
+        Ok(Self {
+            viewer: Viewer::new(link.parse().map_err(failed)?),
+            relays: relays.collect(),
+            key: SecretKey::generate(),
+            endpoint: Weak::new(),
+            frames: 0,
+            payload_bytes: 0.0,
+            age_ms: 0.0,
+            group: 0.0,
+        })
+    }
+
+    pub fn step(&mut self) -> Option<Step> {
+        let (id, message, gateway) = match self.viewer.next_action()? {
+            Action::Connect(id, gateway) => (id, None, Some(gateway)),
+            Action::Send(id, message) => (id, Some(message), None),
+            Action::Leave(id) => (id, None, None),
+        };
+        Some(Step {
+            id,
+            message,
+            gateway,
+        })
+    }
+
+    pub fn tick(&mut self, now_ms: f64) {
+        self.viewer.tick(us(now_ms));
+    }
+
+    /// Milliseconds until the next [`Watch::tick`].
+    pub fn due(&self, now_ms: f64) -> Option<f64> {
+        let due_us = self.viewer.due_us(us(now_ms))?;
+        Some((due_us as f64 / 1e3 - now_ms).max(0.0))
+    }
+
+    /// Prepares to meet the gateway of this step.
+    pub fn talk(&mut self, step: &Step) -> Result<Talk, JsError> {
+        let gateway = step.gateway.ok_or_else(|| failed("no gateway"))?;
+        let relay = self
+            .relays
+            .iter()
+            .find(|(id, _)| Some(*id) == gateway.relay);
+        let (_, relay) = relay.ok_or_else(|| failed("a relay that is not in the list"))?;
+        let id = EndpointId::from_bytes(&gateway.peer.0).map_err(failed)?;
+        let endpoint = self.endpoint.upgrade().unwrap_or_default();
+        self.endpoint = Rc::downgrade(&endpoint);
+        Ok(Talk {
+            to: EndpointAddr::new(id).with_relay_url(relay.clone()),
+            track: self.viewer.track(),
+            relays: self.relays.iter().map(|(_, url)| url.clone()).collect(),
+            key: self.key.clone(),
+            endpoint: RefCell::new(Some(Shared(endpoint))),
+            streams: Mutex::new(None),
+            greeting: RefCell::new(None),
+        })
+    }
+
+    /// Whether to go on after the gateway's greeting.
+    pub fn greet(&mut self, id: u32, talk: &Talk, now_ms: f64) -> bool {
+        let greeting = talk.greeting.take();
+        greeting.is_some_and(|greeting| self.viewer.greet(id, greeting, us(now_ms)))
+    }
+
+    pub fn open(&mut self, id: u32, now_ms: f64) {
+        self.viewer.open(id, us(now_ms));
+    }
+
+    pub fn fail(&mut self, id: u32, now_ms: f64) {
+        self.viewer.fail(id, us(now_ms));
+    }
+
+    /// Takes in a message. Returns whether it completed a frame that is new.
+    pub fn receive(&mut self, id: u32, message: &[u8], now_ms: f64) -> bool {
+        let Some(frame) = self.viewer.receive(id, message, us(now_ms)) else {
+            return false;
+        };
+        let position = frame.position();
+        self.frames += 1;
+        self.payload_bytes += frame.payload().len() as f64;
+        self.age_ms = now_ms - position.timestamp_us as f64 / 1e3;
+        self.group = position.group as f64;
+        true
+    }
+
+    /// Frames that passed every check, once each.
+    #[wasm_bindgen(getter)]
+    pub fn frames(&self) -> u32 {
+        self.frames
+    }
+
+    #[wasm_bindgen(getter, js_name = payloadBytes)]
+    pub fn payload_bytes(&self) -> f64 {
+        self.payload_bytes
+    }
+
+    /// How long the last frame was on its way, if both clocks are right.
+    #[wasm_bindgen(getter, js_name = ageMs)]
+    pub fn age_ms(&self) -> f64 {
+        self.age_ms
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn group(&self) -> f64 {
+        self.group
+    }
+
+    #[wasm_bindgen(getter, js_name = hasEnded)]
+    pub fn has_ended(&self) -> bool {
+        self.viewer.has_ended()
+    }
+
+    #[wasm_bindgen(getter, js_name = hasWrongClock)]
+    pub fn has_wrong_clock(&self) -> bool {
+        self.viewer.has_wrong_clock()
+    }
+
+    /// Gateways that broke the protocol, and how.
+    #[wasm_bindgen(getter)]
+    pub fn barred(&self) -> Vec<String> {
+        let barred = self.viewer.barred();
+        barred
+            .map(|(peer, why)| format!("{peer:?}: {why}"))
+            .collect()
+    }
+}
+
+/// Closes the endpoint with its last user.
+struct Shared(Rc<OnceCell<Endpoint>>);
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if Rc::strong_count(&self.0) == 1
+            && let Some(endpoint) = self.0.get().cloned()
+        {
+            wasm_bindgen_futures::spawn_local(async move { endpoint.close().await });
+        }
+    }
+}
+
+/// A conversation with a gateway through its relay. It carries no media: all it reads are short replies.
+#[wasm_bindgen]
+pub struct Talk {
+    to: EndpointAddr,
+    track: Track,
+    relays: Vec<RelayUrl>,
+    key: SecretKey,
+    endpoint: RefCell<Option<Shared>>,
+    streams: Mutex<Option<(Connection, SendStream, RecvStream)>>,
+    greeting: RefCell<Option<Greeting>>,
+}
+
+#[wasm_bindgen]
+impl Talk {
+    /// Meets the gateway. Returns addresses that tell this browser its own.
+    pub async fn hello(&self, now_ms: f64) -> Result<Vec<String>, JsError> {
+        let endpoint = self
+            .endpoint
+            .borrow()
+            .as_ref()
+            .map(|shared| shared.0.clone());
+        let endpoint = endpoint.ok_or_else(|| failed("closed"))?;
+        let bound = endpoint.get_or_try_init(|| self.bind()).await?;
+        let conn = bound.connect(self.to.clone(), ALPN).await.map_err(failed)?;
+        let (asks, replies) = conn.open_bi().await.map_err(failed)?;
+        *self.streams.lock().await = Some((conn, asks, replies));
+        let Reply::Welcome {
+            has_slot,
+            clock_us,
+            helpers,
+            others,
+        } = self.ask(&Ask::Hello(self.track)).await?
+        else {
+            return Err(failed("the gateway does not have this broadcast"));
+        };
+        *self.greeting.borrow_mut() = Some(Greeting {
+            has_slot,
+            others,
+            asked_us: us(now_ms),
+            answered_us: clock_us,
+        });
+        Ok(helpers.iter().map(SocketAddr::to_string).collect())
+    }
+
+    /// Passes the browser's session description on and returns the gateway's.
+    pub async fn offer(&self, sdp: &str) -> Result<String, JsError> {
+        let offer = sdp::parse(sdp).ok_or_else(|| failed("no use for this description"))?;
+        match self.ask(&Ask::Offer(offer)).await? {
+            Reply::Answer(answer) => Ok(sdp::answer(&answer)),
+            _ => Err(failed("the gateway has no slot any more")),
+        }
+    }
+
+    /// Passes on another address of this browser, if the gateway can use it.
+    pub async fn address(&self, candidate: &str) -> Result<(), JsError> {
+        if let Some(addr) = sdp::parse_candidate(candidate) {
+            let mut streams = self.streams.lock().await;
+            let (_, asks, _) = streams.as_mut().ok_or_else(|| failed("closed"))?;
+            send(asks, &Ask::Addr(addr)).await?;
+        }
+        Ok(())
+    }
+
+    /// Call it in any case, and nothing after it.
+    pub fn close(&self) {
+        self.endpoint.take();
+        if let Ok(mut streams) = self.streams.try_lock()
+            && let Some((conn, ..)) = streams.take()
+        {
+            conn.close(0u8.into(), b"");
+        }
+    }
+
+    async fn bind(&self) -> Result<Endpoint, JsError> {
+        /// As in `galt`: how soon to repeat what is lost before the round trip is known.
+        const EXPECTED_ROUND_TRIP: Duration = Duration::from_millis(111);
+
+        let transport = QuicTransportConfig::builder().initial_rtt(EXPECTED_ROUND_TRIP);
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(self.key.clone())
+            .transport_config(transport.build())
+            .relay_mode(RelayMode::custom(self.relays.clone()));
+        endpoint.bind().await.map_err(failed)
+    }
+
+    async fn ask(&self, ask: &Ask) -> Result<Reply, JsError> {
+        let mut streams = self.streams.lock().await;
+        let (_, asks, replies) = streams.as_mut().ok_or_else(|| failed("closed"))?;
+        send(asks, ask).await?;
+        let mut len = [0; 2];
+        replies.read_exact(&mut len).await.map_err(failed)?;
+        let len = usize::from(u16::from_be_bytes(len));
+        if len > MAX_CONTROL_LEN {
+            return Err(failed("a reply over the limit"));
+        }
+        let mut body = vec![0; len];
+        replies.read_exact(&mut body).await.map_err(failed)?;
+        Reply::decode(&body).ok_or_else(|| failed("a malformed reply"))
+    }
+}
+
+async fn send(asks: &mut SendStream, ask: &Ask) -> Result<(), JsError> {
+    let body = ask.encode();
+    let len = u16::try_from(body.len()).unwrap_throw();
+    asks.write_all(&len.to_be_bytes()).await.map_err(failed)?;
+    asks.write_all(&body).await.map_err(failed)
+}

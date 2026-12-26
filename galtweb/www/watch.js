@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Carries out what the WebAssembly part decides: opens and closes WebRTC connections, and hands it every message.
+
+import init, { Watch } from "./galtweb.js";
+
+// Watches the broadcast of a link. Calls `changed` with the state, and true for a new frame or false for anything else.
+// Returns a function that stops it.
+export async function watch(link, relays, changed) {
+  // Looks up the relays and checks their certificates while the WebAssembly loads.
+  for (const href of relays) document.head.append(Object.assign(document.createElement("link"), { rel: "preconnect", href }));
+  await init();
+  const state = new Watch(link, relays);
+  const connections = new Map();
+  let timer;
+  let dueAt = Infinity;
+
+  // Handles everything that is to do now. Every event ends here.
+  const run = () => {
+    let hasChanged = false;
+    for (let step; (step = state.step()); step.free()) {
+      const { id, message } = step;
+      hasChanged ||= !message;
+      if (step.gateway) {
+        const connection = { pc: new RTCPeerConnection() };
+        connections.set(id, connection);
+        connect(id, connection, step).catch((error) => {
+          console.debug("gateway", id, error);
+          state.fail(id, Date.now());
+          run();
+        });
+      } else if (message) {
+        const { channel } = connections.get(id) ?? {};
+        if (channel?.readyState === "open") channel.send(message);
+      } else {
+        const connection = connections.get(id);
+        connections.delete(id);
+        connection?.talk?.close();
+        connection?.pc.close();
+      }
+    }
+    const now = Date.now();
+    const due = state.due(now);
+    // The timer mostly has to go off later than it was set for. It is set anew when it does, not for every frame.
+    if (due !== undefined && now + due < dueAt) {
+      clearTimeout(timer);
+      dueAt = now + due;
+      timer = setTimeout(tick, due);
+    }
+    if (hasChanged) changed(state, false);
+  };
+
+  const tick = () => {
+    dueAt = Infinity;
+    state.tick(Date.now());
+    run();
+  };
+
+  const connect = async (id, connection, step) => {
+    const talk = state.talk(step);
+    connection.talk = talk;
+    const helpers = await talk.hello(Date.now());
+    if (!state.greet(id, talk, Date.now())) return run();
+    const { pc } = connection;
+    // Only gateways, and only to learn this browser's own address. No TURN: no media goes through a relay.
+    if (helpers.length) pc.setConfiguration({ iceServers: [{ urls: helpers.map((helper) => `stun:${helper}`) }] });
+    const channel = pc.createDataChannel("", { negotiated: true, id: 0 });
+    channel.binaryType = "arraybuffer";
+    channel.onopen = () => {
+      connection.channel = channel;
+      talk.close();
+      state.open(id, Date.now());
+      run();
+    };
+    channel.onmessage = ({ data }) => {
+      const isNew = state.receive(id, new Uint8Array(data), Date.now());
+      if (isNew) changed(state, true);
+      run();
+    };
+    channel.onclose = () => {
+      state.fail(id, Date.now());
+      run();
+    };
+    let answered;
+    const answer = new Promise((resolve) => (answered = resolve));
+    pc.onicecandidate = async ({ candidate }) => {
+      await answer;
+      // The talk is over if the connection is there by now.
+      if (candidate?.candidate) await talk.address(candidate.candidate).catch(() => {});
+    };
+    await pc.setLocalDescription();
+    const sdp = await talk.offer(pc.localDescription.sdp);
+    await pc.setRemoteDescription({ type: "answer", sdp });
+    answered();
+  };
+
+  tick();
+  return () => {
+    clearTimeout(timer);
+    for (const { pc, talk } of connections.values()) {
+      talk?.close();
+      pc.close();
+    }
+    connections.clear();
+  };
+}

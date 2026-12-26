@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["galtcore", "galtcli", "galtsim"]
+members = ["galtcore", "galtcli", "galtsim", "galtweb"]
 
 [workspace.package]
 version = "0.1.0"
@@ -32,6 +32,15 @@ wildcard_imports = "warn"
 
 [profile.release]
 debug = "line-tables-only"
+
+# The web page, which phones download.
+[profile.web]
+inherits = "release"
+debug = false
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 # Signature checks are unusably slow without optimization.
 [profile.dev.package."*"]
