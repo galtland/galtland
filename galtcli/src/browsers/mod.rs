@@ -5,6 +5,7 @@
 //! One task and one UDP socket serve all of them. A browser is a stranger: everything it sends is bounded before it is
 //! read, and so is what all of them together can take.
 
+pub mod client;
 mod discovery;
 mod introduction;
 pub mod rtc;
@@ -41,7 +42,7 @@ use crate::relays::Relays;
 /// Most browsers of one gateway, whatever its upload.
 pub const MAX_BROWSERS: u8 = 32;
 /// Browsers that may be looking for a path at once. They take no slot yet.
-const MAX_OPENING: usize = 8;
+const MAX_OPENING: usize = 16;
 /// How long that may take, and then until the browser says where to start.
 const OPENING: Duration = Duration::from_secs(8);
 /// How long a browser may leave what it got unconfirmed.
@@ -49,7 +50,7 @@ const UNCONFIRMED: Duration = Duration::from_secs(8);
 /// How much waits in the queue of a connection. Frames that wait here cannot be given up any more.
 const QUEUE: usize = 64 * 1024;
 /// Handshakes per second, each of which takes a few signatures.
-const MAX_OFFERS: u32 = 10;
+const MAX_OFFERS: u32 = 30;
 /// Packets per second that this gateway reads. Ten times what [`MAX_BROWSERS`] send to confirm 4 Mbit/s.
 const MAX_PACKETS: u32 = 60_000;
 /// How often gateways tell the publisher and their browsers what they know.
@@ -65,6 +66,8 @@ pub struct Config {
     pub relays: Relays,
     /// Who knows other gateways. `None` for the publisher, to whom they announce themselves.
     pub root: Option<Candidate>,
+    /// Changes what is sent, to simulate a hostile gateway.
+    pub spoil: Option<fn(Bytes) -> Bytes>,
 }
 
 /// Serves the browsers that come on `connections` until the broadcast has ended and they have it.
@@ -285,7 +288,12 @@ impl Browser {
     }
 
     /// Queues as much of the stream as there is room for.
-    fn feed(&mut self, cache: &LiveCache, now: Instant) -> anyhow::Result<()> {
+    fn feed(
+        &mut self,
+        cache: &LiveCache,
+        spoil: Option<fn(Bytes) -> Bytes>,
+        now: Instant,
+    ) -> anyhow::Result<()> {
         let Some(serving) = &mut self.serving else {
             return Ok(());
         };
@@ -303,7 +311,13 @@ impl Browser {
             if !serving.owes() {
                 self.deadline = now + UNCONFIRMED;
             }
-            serving.send(&mut self.rtc, chunk)?;
+            serving.send(
+                &mut self.rtc,
+                match spoil {
+                    Some(spoil) => spoil(chunk),
+                    None => chunk,
+                },
+            )?;
         }
         Ok(())
     }
@@ -415,7 +429,7 @@ impl Browsers {
         }
         // Messages can make room for more to send, and that makes more packets.
         loop {
-            browser.feed(&self.cache, now)?;
+            browser.feed(&self.cache, self.config.spoil, now)?;
             let progress = browser.rtc.poll(now.into_std())?;
             for message in &progress.messages {
                 let is_new = browser.serving.is_none();
@@ -531,16 +545,16 @@ impl Browsers {
             Ask::Hello(track) | Ask::Announce { track, .. } if track != self.config.track => {
                 Some(Reply::UnknownTrack)
             }
-            Ask::Hello(_) => Some(self.welcome(peer)),
+            Ask::Hello(_) => Some(self.welcome(peer, None)),
             Ask::Announce { relay, helper, .. } => {
                 self.know(Gateway { peer, relay }, helper, now);
-                Some(self.welcome(peer))
+                Some(self.welcome(peer, self.public.filter(|_| self.is_open)))
             }
             Ask::Offer(offer) => Some(match self.open(peer, offer, now) {
                 Ok(answer) => Reply::Answer(answer),
                 Err(why) => {
                     debug!("turned browser {peer:?} away: {why:#}");
-                    self.welcome(peer)
+                    self.welcome(peer, None)
                 }
             }),
             Ask::Addr(addr) => {
@@ -585,14 +599,15 @@ impl Browsers {
         others
     }
 
-    fn welcome(&mut self, to: PeerId) -> Reply {
+    /// Names this gateway as a helper only to other gateways. A browser that asks an address for its own takes nothing
+    /// else from there: Chromium drops the rest.
+    fn welcome(&mut self, to: PeerId, own: Option<SocketAddr>) -> Reply {
         let known = self.known.iter().filter(|known| known.gateway.peer != to);
         let known = known.filter_map(|known| known.helper);
         let mut helpers: Vec<SocketAddr> = known.chain(self.helpers.iter().copied()).collect();
         self.random.shuffle(&mut helpers);
-        if self.is_open {
-            helpers.splice(..0, self.public);
-        }
+        helpers.retain(|helper| Some(*helper) != self.public);
+        helpers.splice(..0, own);
         helpers.truncate(MAX_HELPERS);
         Reply::Welcome {
             has_slot: self.taken() < usize::from(self.config.slots),

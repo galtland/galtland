@@ -8,23 +8,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use bytes::Bytes;
-use galtcli::browsers::rtc::{End, Identity, Rtc};
+use galtcli::browsers::client::{Browser, Talk};
+use galtcli::browsers::rtc::Identity;
 use galtcli::browsers::{self, Config};
 use galtcli::cache::LiveCache;
-use galtcli::net::{NetConfig, bind, is_located, now_us, read_control, write_control};
+use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
 use galtcli::node;
 use galtcli::relays::Relays;
-use galtcore::browser::{ALPN, Ask, CONFIRM_EVERY, Received, Receiver, Reply, Up, WINDOW};
+use galtcore::browser::{self, Ask, CONFIRM_EVERY, Received, Receiver, Reply, Up, WINDOW};
 use galtcore::frame::{Flags, Frame, Position};
-use galtcore::id::{BroadcastId, ChannelKey, Track};
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
+use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
+use iroh::RelayUrl;
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::timeout;
 
 fn key() -> ChannelKey {
     ChannelKey::from_bytes(&[1; 32])
@@ -51,8 +49,8 @@ fn frame(group: u64, frame: u32, flags: Flags, len: usize) -> Frame {
 /// A publisher that serves browsers, and its relay.
 struct Gateway {
     _relay: Server,
-    url: RelayUrl,
-    id: EndpointId,
+    relays: Relays,
+    name: browser::Gateway,
     cache: Arc<LiveCache>,
     serving: JoinHandle<anyhow::Result<()>>,
 }
@@ -89,10 +87,15 @@ async fn gateway(slots: u8) -> anyhow::Result<Gateway> {
         track: track(),
         slots,
         bind: None,
-        relays,
+        relays: relays.clone(),
         root: None,
+        spoil: None,
     };
-    let (id, shared) = (endpoint.id(), cache.clone());
+    let name = browser::Gateway {
+        peer: PeerId(*endpoint.id().as_bytes()),
+        relay: home_relay(&endpoint),
+    };
+    let shared = cache.clone();
     let serving = spawn(async move {
         let browsers = browsers::run(&endpoint, config, shared.clone(), received);
         let (node, browsers) =
@@ -101,128 +104,24 @@ async fn gateway(slots: u8) -> anyhow::Result<Gateway> {
     });
     Ok(Gateway {
         _relay: relay,
-        url,
-        id,
+        relays,
+        name,
         cache,
         serving,
     })
 }
 
-/// A conversation through the relay.
-struct Talk {
-    /// The connection ends with it.
-    _endpoint: Endpoint,
-    conn: Connection,
-    asks: SendStream,
-    answers: RecvStream,
-}
-
-impl Talk {
-    async fn begin(gateway: &Gateway) -> anyhow::Result<Self> {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .clear_ip_transports()
-            .relay_mode(RelayMode::custom([gateway.url.clone()]))
-            .bind()
-            .await?;
-        let to = EndpointAddr::new(gateway.id).with_relay_url(gateway.url.clone());
-        let conn = endpoint.connect(to, ALPN).await?;
-        let (asks, answers) = conn.open_bi().await?;
-        Ok(Self {
-            _endpoint: endpoint,
-            conn,
-            asks,
-            answers,
-        })
+impl Gateway {
+    async fn talk(&self) -> anyhow::Result<Talk> {
+        Talk::begin(&self.relays, self.name).await
     }
 
-    async fn ask(&mut self, ask: Ask) -> anyhow::Result<Reply> {
-        write_control(&mut self.asks, &ask.encode()).await?;
-        let body = read_control(&mut self.answers).await?;
-        Reply::decode(&body).context("no reply")
+    async fn has_slot(&self) -> anyhow::Result<bool> {
+        self.talk().await?.has_slot(track()).await
     }
 
-    async fn has_slot(&mut self) -> anyhow::Result<bool> {
-        match self.ask(Ask::Hello(track())).await? {
-            Reply::Welcome { has_slot, .. } => Ok(has_slot),
-            other => anyhow::bail!("{other:?}"),
-        }
-    }
-}
-
-struct Browser {
-    rtc: Rtc,
-    socket: UdpSocket,
-    messages: std::vec::IntoIter<Bytes>,
-}
-
-impl Browser {
-    async fn connect(gateway: &Gateway) -> anyhow::Result<Self> {
-        let mut talk = Talk::begin(gateway).await?;
-        anyhow::ensure!(talk.has_slot().await?, "no slot");
-        let (identity, random) = (Identity::generate()?, SecretKey::generate().to_bytes());
-        let answer = match talk.ask(Ask::Offer(identity.describe(&random))).await? {
-            Reply::Answer(answer) => answer,
-            other => anyhow::bail!("turned away: {other:?}"),
-        };
-        let addr = answer.addrs.first().context("the gateway has no address")?;
-        let socket = UdpSocket::bind((addr.ip(), 0)).await?;
-        let (local, now) = (socket.local_addr()?, Instant::now().into_std());
-        let rtc = Rtc::new(End::Browser, &identity, answer, local, random, now)?;
-        let mut browser = Self {
-            rtc,
-            socket,
-            messages: Vec::new().into_iter(),
-        };
-        while !browser.rtc.is_open() {
-            browser.work().await?;
-        }
-        Ok(browser)
-    }
-
-    fn say(&mut self, up: Up) -> anyhow::Result<()> {
-        self.rtc.send(up.encode().into())
-    }
-
-    /// Sends what is due and waits for a packet, or until something is due again.
-    async fn work(&mut self) -> anyhow::Result<()> {
-        let progress = self.rtc.poll(Instant::now().into_std())?;
-        for (to, packet) in &progress.packets {
-            self.socket.send_to(packet, to).await?;
-        }
-        if !progress.messages.is_empty() {
-            self.messages = progress.messages.into_iter();
-            return Ok(());
-        }
-        if !progress.packets.is_empty() {
-            return Ok(());
-        }
-        let mut buffer = [0; 2048];
-        let due = Instant::from(self.rtc.due()).max(Instant::now() + Duration::from_millis(1));
-        if let Ok(received) = timeout_at(due, self.socket.recv_from(&mut buffer)).await {
-            let (len, source) = received?;
-            let now = Instant::now().into_std();
-            self.rtc.receive(&buffer[..len], source, now)?;
-        }
-        Ok(())
-    }
-
-    async fn message(&mut self) -> anyhow::Result<Bytes> {
-        loop {
-            if let Some(message) = self.messages.next() {
-                return Ok(message);
-            }
-            anyhow::ensure!(!self.rtc.is_lost(), "the gateway is gone");
-            self.work().await?;
-        }
-    }
-
-    /// Bytes that come within `time`.
-    async fn count(&mut self, time: Duration) -> anyhow::Result<u64> {
-        let (until, mut bytes) = (Instant::now() + time, 0);
-        while let Ok(message) = timeout_at(until, self.message()).await {
-            bytes += message?.len() as u64;
-        }
-        Ok(bytes)
+    async fn browser(&self) -> anyhow::Result<Browser> {
+        Browser::connect(&self.relays, self.name, track()).await
     }
 }
 
@@ -237,7 +136,7 @@ async fn a_browser_gets_the_stream_to_its_end() -> anyhow::Result<()> {
 
     local(async {
         let gateway = gateway(1).await?;
-        let mut browser = Browser::connect(&gateway).await?;
+        let mut browser = gateway.browser().await?;
         browser.say(Up::Start(None))?;
         let (mut receiver, mut taken, mut confirmed) = (Receiver::new(track(), None), 0, 0);
         // More than may be under way at once, in all.
@@ -282,7 +181,7 @@ async fn no_media_goes_through_the_relay() -> anyhow::Result<()> {
     local(async {
         let gateway = gateway(1).await?;
         gateway.cache.push(frame(0, 0, Flags::NONE, 1_000_000));
-        let mut talk = Talk::begin(&gateway).await?;
+        let mut talk = gateway.talk().await?;
         let offer = Identity::generate()?.describe(&[5; 32]);
         let answer = talk.ask(Ask::Offer(offer)).await?;
         assert!(matches!(answer, Reply::Answer(_)), "{answer:?}");
@@ -304,14 +203,14 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
             let frame = frame(group, 0, Flags::END_OF_GROUP, WINDOW as usize / 2 - 1000);
             gateway.cache.push(frame);
         }
-        let mut browser = Browser::connect(&gateway).await?;
+        let mut browser = gateway.browser().await?;
         // It has no slot before it asks for the stream.
-        assert!(Talk::begin(&gateway).await?.has_slot().await?);
+        assert!(gateway.has_slot().await?);
         browser.say(Up::Start(Some((0, 0))))?;
         let bytes = browser.count(Duration::from_secs(4)).await?;
         assert!((WINDOW / 2..=WINDOW).contains(&bytes), "{bytes}");
-        let mut talk = Talk::begin(&gateway).await?;
-        assert!(!talk.has_slot().await?);
+        let mut talk = gateway.talk().await?;
+        assert!(!talk.has_slot(track()).await?);
         let offer = Identity::generate()?.describe(&[5; 32]);
         let refused = talk.ask(Ask::Offer(offer)).await?;
         assert!(matches!(
@@ -322,7 +221,7 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
             }
         ));
         tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(Talk::begin(&gateway).await?.has_slot().await?);
+        assert!(gateway.has_slot().await?);
         Ok(())
     })
     .await
@@ -332,7 +231,7 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
 async fn whatever_a_browser_must_not_say_ends_its_connection_and_no_other() -> anyhow::Result<()> {
     local(async {
         let gateway = gateway(8).await?;
-        let mut honest = Browser::connect(&gateway).await?;
+        let mut honest = gateway.browser().await?;
         honest.say(Up::Start(None))?;
         honest.message().await?;
         let start = || Up::Start(None).encode();
@@ -343,7 +242,7 @@ async fn whatever_a_browser_must_not_say_ends_its_connection_and_no_other() -> a
             vec![Up::Confirm(0).encode()],
             vec![start(), Up::Confirm(1_000_000).encode()],
         ] {
-            let mut browser = Browser::connect(&gateway).await?;
+            let mut browser = gateway.browser().await?;
             let what = format!("{:?}", wrong.first().map(|message| &message[..1]));
             for message in wrong {
                 browser.rtc.send(message.into())?;

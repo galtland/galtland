@@ -118,10 +118,11 @@ struct Node {
     /// Contact no relay. Only nodes with public addresses, or on the same network, can then be reached.
     #[arg(long, conflicts_with = "relays")]
     no_relay: bool,
-    /// Serve web browsers too, this many at most, and print what to give them. They pass nothing on, so each takes a slot
-    /// that other nodes could use to pass the stream on. Without a number, two slots are kept for those.
+    /// Serve web browsers too, this many at most, and print a link for them. They pass nothing on, so each takes a slot
+    /// that other nodes could use to pass the stream on. Without a number, two slots are kept for those. With 0, this
+    /// node only tells browsers of others that serve them.
     #[arg(long, value_name = "SLOTS", num_args = 0..=1, require_equals = true, conflicts_with = "no_relay")]
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=i64::from(MAX_BROWSERS)))]
+    #[arg(value_parser = clap::value_parser!(u8).range(..=i64::from(MAX_BROWSERS)))]
     browsers: Option<Option<u8>>,
     /// Write a CSV line for each frame, parent and barred peer.
     #[arg(long)]
@@ -145,28 +146,28 @@ impl Node {
     }
 
     /// Divides the slots into those for nodes and those for browsers.
-    fn divide(&self, slots: u8) -> anyhow::Result<(u8, u8)> {
+    fn divide(&self, slots: u8) -> anyhow::Result<(u8, Option<u8>)> {
         /// With fewer than two for each node, a tree of them cannot grow.
         const FOR_NODES: u8 = 2;
 
-        let browsers = match self.browsers {
-            None => 0,
-            Some(None) => slots.saturating_sub(FOR_NODES).min(MAX_BROWSERS),
-            Some(Some(browsers)) => browsers,
+        let Some(browsers) = self.browsers else {
+            return Ok((slots, None));
         };
+        let left = slots.saturating_sub(FOR_NODES).min(MAX_BROWSERS);
+        let browsers = browsers.unwrap_or(left);
         anyhow::ensure!(
-            browsers <= slots && (browsers > 0 || self.browsers.is_none()),
-            "the upload is enough for {slots} slots, which leaves too few for browsers. See --upload-kbit"
+            browsers <= slots,
+            "the upload is enough for {slots} slots, but --browsers asks for {browsers}"
         );
-        Ok((slots - browsers, browsers))
+        Ok((slots - browsers, Some(browsers)))
     }
 }
 
-/// Takes part in a broadcast, and serves `slots` browsers as well.
+/// Takes part in a broadcast, and serves browsers as well if there are `slots` for them, even if those are 0.
 async fn run_node(
     endpoint: &Endpoint,
     mut config: Config,
-    slots: u8,
+    slots: Option<u8>,
     bind: Option<SocketAddr>,
     cache: Arc<LiveCache>,
     observe: impl FnMut(Observed<'_>),
@@ -174,9 +175,9 @@ async fn run_node(
     /// How long browsers may take to get the end of the broadcast.
     const LAST_FRAMES: Duration = Duration::from_secs(5);
 
-    if slots == 0 {
+    let Some(slots) = slots else {
         return node::run(endpoint, config, cache, observe).await;
-    }
+    };
     let (connections, received) = mpsc::channel(16);
     config.browsers = Some(connections);
     let gateway = browsers::Config {
@@ -188,6 +189,7 @@ async fn run_node(
         }),
         relays: config.relays.clone(),
         root: config.root.clone(),
+        spoil: None,
     };
     let own = Gateway {
         peer: PeerId(*endpoint.id().as_bytes()),
@@ -426,7 +428,7 @@ async fn follow(
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
     let (slots, for_browsers) = node.divide(link.slots(upload_kbit))?;
-    if for_browsers > 0 {
+    if for_browsers.is_some() {
         // Browsers can only ask for this node at a relay.
         let _ = timeout(LOCATE, is_located(&endpoint)).await;
     }

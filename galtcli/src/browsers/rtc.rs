@@ -67,6 +67,7 @@ pub enum End {
 }
 
 pub struct Rtc {
+    end: End,
     ice: IceAgent,
     dtls: Dtls,
     sctp: Box<dyn DcSctpSocket>,
@@ -133,6 +134,7 @@ impl Rtc {
             ..Options::default()
         };
         Ok(Self {
+            end,
             ice,
             dtls,
             sctp: dcsctp::new_socket("browser", &options),
@@ -244,7 +246,10 @@ impl Rtc {
                 }
                 Output::Connected => {
                     anyhow::ensure!(self.is_secure, "no certificate");
-                    self.sctp.connect();
+                    // Browsers begin by themselves.
+                    if self.end == End::Browser {
+                        self.sctp.connect();
+                    }
                 }
                 Output::ApplicationData(data) => {
                     self.sctp.handle_input(Bytes::copy_from_slice(data))

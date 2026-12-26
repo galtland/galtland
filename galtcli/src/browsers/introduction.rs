@@ -88,15 +88,17 @@ pub async fn announce(
     public: watch::Receiver<Option<SocketAddr>>,
     events: mpsc::Sender<Event>,
 ) {
-    /// How long to wait after a failure, at first. A publisher that serves no browsers never answers.
-    const RETRY: Duration = Duration::from_secs(4);
+    /// How long to wait at first. It doubles each time, since others that begin at the same time are soon known.
+    const FIRST_PAUSE: Duration = Duration::from_secs(1);
+    /// A publisher that knows nothing of browsers never answers.
+    const LONGEST_PAUSE: Duration = Duration::from_secs(120);
     const PATIENCE: Duration = Duration::from_secs(5);
 
-    let mut pause = RETRY;
+    let mut pause = FIRST_PAUSE;
     loop {
-        // Until the relay has told this one's own address, and then no longer.
+        // The relay tells this one's own address.
         let mut found = public.clone();
-        let _ = timeout(RETRY, found.wait_for(Option::is_some)).await;
+        let _ = timeout(PATIENCE, found.wait_for(Option::is_some)).await;
         let helper = *public.borrow();
         let helper = helper.filter(|addr| is_own(addr.ip()));
         let ask = Ask::Announce {
@@ -106,17 +108,17 @@ pub async fn announce(
         };
         match timeout(PATIENCE, ask_root(&endpoint, &relays, &root, &ask)).await {
             Ok(Ok(told)) => {
-                pause = TELL;
+                pause = pause.min(TELL);
                 if events.send(told).await.is_err() {
                     return;
                 }
             }
             failed => {
                 debug!("the publisher knows no other gateways: {:?}", failed.err());
-                pause = (pause * 2).min(4 * TELL);
             }
         }
         sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
@@ -132,6 +134,7 @@ async fn ask_root(
     let body = read_control(&mut answers).await?;
     conn.close(CLOSE_DONE, b"");
     let Some(Reply::Welcome {
+        has_slot,
         helpers,
         mut others,
         ..
@@ -139,10 +142,9 @@ async fn ask_root(
     else {
         anyhow::bail!("no welcome");
     };
-    // Only a gateway answers this.
-    others.push(Gateway {
+    others.extend(has_slot.then_some(Gateway {
         peer: root.peer,
         relay: root.relay,
-    });
+    }));
     Ok(Event::Told { others, helpers })
 }
