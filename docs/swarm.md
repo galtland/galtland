@@ -125,6 +125,8 @@ Every node applies these rules on its own. Nobody sees the whole tree.
 - **Capacity.** The upload a node is told to give decides its slots: one for each copy of the stream that fits with
   room for overhead. At 12 or 10 Mbit/s that is two copies of a 4 Mbit/s stream. A node without a free slot, or
   without live frames of its own, refuses.
+  The introductions of newcomers go over the same line. A publisher that gives all of it away in many small copies has
+  no room for those, and [nobody new gets in](server.md#200-viewers-within-a-minute). This is not solved.
 - **Referral.** A refusal names children of the node that can serve others, and the node's own standbys, which hang from
   another branch. The caller asks those, then theirs, and starts again from the publisher when it runs out. If it has no
   parent, it asks the standbys first.

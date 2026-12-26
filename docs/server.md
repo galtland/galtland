@@ -119,7 +119,8 @@ On the server the program is `/opt/galt-server/current/galt-server`, or `galt-se
 are connected, how many bytes were passed on, and how often each limit turned somebody away. They name nobody. If
 `limited` grows on a normal day, that limit is too low.
 
-`/healthz` turns to 503 when a certificate could not be renewed. That is weeks before the old one ends, so there is time.
+`/healthz` turns to 503 when a certificate could not be renewed. That is weeks before the old one ends, so there is
+time.
 
 The log has a few lines for each start and each certificate, and no address.
 
@@ -196,9 +197,9 @@ limits for one address leave room for many who share one: 20 viewers who came fr
 between 1.4 and 6.2 MB. More than that at once from one address have to wait. If somebody there abuses the server,
 all who share the address feel it.
 
-**Media does not fit through** at a useful rate: after 6 MB, an address gets 160 kbit/s. The server cannot tell media from an introduction, since both are encrypted. What keeps
-it out is that nodes and gateways refuse to carry any on a relayed path, and for programs that do not, the limit of bytes.
-A node that finds no direct path says so, as before.
+**Media does not fit through** at a useful rate: after 6 MB, an address gets 160 kbit/s. The server cannot tell media
+from an introduction, since both are encrypted. What keeps it out is that nodes and gateways refuse to carry any on a
+relayed path, and for programs that do not, the limit of bytes. A node that finds no direct path says so, as before.
 
 **An answer to STUN has 32 bytes for a question of 20 or more.** Whoever forges the address of somebody else makes the
 server send them at most 200 such answers at once and then ten per second.
@@ -209,9 +210,10 @@ any server.
 
 ## How it is built
 
-One program from the parts of iroh's own relay, version 1.7: its protocol, its register of who is connected, and the code
-that passes messages on. iroh's finished relay program does not fit, because it needs port 443 for itself, limits only
-single connections, and its log names addresses. New are the limits, the page, STUN beside it, and the configuration.
+One program from the parts of iroh's own relay, version 1.7: its protocol, its register of who is connected, and the
+code that passes messages on. iroh's finished relay program does not fit, because it needs port 443 for itself, limits
+only single connections, and its log names addresses. New are the limits, the page, STUN beside it, and the
+configuration.
 
 It speaks only the newest version of the relay protocol, in which a client signs for which relay it is. `galt` and the
 page speak it. A program with an older iroh gets a refusal.
@@ -220,8 +222,93 @@ Certificates come from Let's Encrypt over port 443 (ACME with TLS-ALPN-01), and 
 to lead to the server before it starts, or else it tries again and again, more and more slowly. `[certificate]` in the
 configuration names files instead.
 
-The service runs as a user of its own that exists only while it runs. It may listen on ports below 1024 and nothing else,
-sees no home folders or devices, writes only to `/var/lib/galt-server`, and gets at most 1.5 GB of memory.
+The service runs as a user of its own that exists only while it runs. It may listen on ports below 1024 and nothing
+else, sees no home folders or devices, writes only to `/var/lib/galt-server`, and gets at most 1.5 GB of memory.
 
 The page is read once at the start and served from memory. Its headers let it contact only the servers in its settings.
 
+## Measured results
+
+All of it with the server as it is, on one computer without the internet. One run of each on 2026-12-26, with [simulated
+home connections](swarm.md#measured-results), and with virtual machines for the setup. **No such server has run in
+public, and none has a certificate from a public authority.**
+
+### Only this server, and it fails
+
+`web-server` has two servers and no others, three gateways, four viewers with `galt` and six browsers. They watch while
+one server is killed, then a gateway, and then the other server. Two more viewers and four browsers come in the seconds
+after each kill. Median, then the worst:
+
+| | Limit | Browsers | Nodes |
+|---|---|---|---|
+| First frame | 5 s | 2.6 s, 3.3 s | 2.2 s, 3.6 s |
+| First frame of whoever comes at once after a server is gone | 10 s | 2.9 s and 3.3 s | |
+| Longest time without a frame, nothing wrong | | 77 ms, 82 ms | 80 ms, 91 ms |
+| The same when the first server is killed | 1 s | 80 ms, 87 ms | 83 ms, 115 ms |
+| The same when the second one is killed | 1 s | 72 ms, 83 ms | 81 ms, 124 ms |
+| The same when their gateway is killed | 5 s | 2.9 s, 3.1 s | 70 ms, 125 ms |
+| Frames in time | 99.9% | | 100%, 100% |
+| Bytes through the servers for each 100 of video | 0.13 | 0.04 | |
+
+The page that the server itself serves played in Chromium and in Firefox, and went on for two minutes through all of
+that. The scenarios of [swarm.md](swarm.md) and [browser.md](browser.md) that need a relay now have this server in its
+place. All 22 of those documents ran once with it as it is, and passed.
+
+### 200 viewers within a minute
+
+In `server-crowd` 200 viewers in ten homes come at random moments of one minute and stay for half a minute more. Each
+also loads the page and asks for its address once, as a browser does.
+
+| | |
+|---|---|
+| First frame: median, 95% within, worst | 2.2 s, 3.1 s, 3.5 s |
+| Viewers with 99.9% of the frames in time | 200 of 200 |
+| Processor, mean and the most in one second | 7% and 21% of one core |
+| Memory, before and at most | 25 MB and 50 MB |
+| Received, and the most in one second | 50 MB, 2.0 MB |
+| Sent, and the most in one second | 282 MB, 11.4 MB |
+| of that, the page | 228 MB |
+| of that, introductions | 26 MB, so 129 kB for each viewer |
+| Turned away or slowed down by a limit | nobody |
+
+So a server with 100 Mbit/s is held up by the page before anything else. 10,000 at once, the limit, would need about
+1.3 GB if memory grows as it does here. That is reckoned and not measured.
+
+**The publisher has to have upload to spare.** When it promised all of its 10 Mbit/s to 27 children, its introductions
+found no room, and 70 of the 200 never got in. No server can help with that. With `--upload-kbit` at half of what the
+line has, all got in.
+
+### Somebody abuses it
+
+In `server-abuse` one address sends as much as it can to 20 receivers over 20 connections for 40 seconds. Then another
+one sends the publisher the first packet of a connection, again and again, for 80 seconds.
+
+| | |
+|---|---|
+| Media that got through | 6 MB in the first seconds, then 156 kbit/s |
+| Four viewers who watched meanwhile | 99.9% of the frames in time, each |
+| First frame of the five who came during the first attack | 2.0 s in the median, 2.7 s at worst |
+| First frame of the five who came during the second | 2.1 s, 2.5 s |
+
+Without the limits of bytes, 9.1 Mbit/s of media got through, and nobody new got in during the second attack.
+
+### Setting it up, updating, going back
+
+`nix flake check` does what this page says on clean machines without the internet: Debian 12 with 2 cores and 2 GB, and
+NixOS. A test authority (pebble) stands in for Let's Encrypt, and the machine is told where the names lead.
+
+| | Debian | NixOS |
+|---|---|---|
+| Set up with the steps above, and `galt-server check` finds every part working | yes | yes |
+| Update in one step, back in one step, the same certificate and account | yes | yes |
+| The configuration is untouched | yes | part of the system |
+| A version that does not start: the one before runs again by itself | yes | not tested |
+| No address in the log | yes | not tested |
+
+The service took 25 MB of memory there. `systemd-analyze security` gives it 1.4, where 10 is the worst.
+
+### What was not tested
+
+- Let's Encrypt itself, a real domain, IPv6, and other hosts than x86-64.
+- More than 200 viewers, and an attack from many addresses.
+- A server that runs for weeks, and the renewal of a certificate in that time.
