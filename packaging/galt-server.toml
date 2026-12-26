@@ -15,7 +15,8 @@ host = "live.example.org"
 # The log names nobody. To look for a problem, it can name the address of everybody who connects, for a week at most.
 # log_addresses_until = 2027-01-31T12:00:00Z
 
-# A certificate that something else renews, in place of Let's Encrypt.
+# A certificate that something else renews, in place of Let's Encrypt. The service has to be able to read the key:
+# docs/server.md says how.
 # [certificate]
 # chain = "/etc/ssl/live/chain.pem"
 # key = "/etc/ssl/live/key.pem"

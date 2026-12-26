@@ -16,8 +16,14 @@ fail() { echo "$*" >&2; exit 1; }
 [ $# -eq 1 ] || fail "usage: $0 HOST, or: $0 back"
 [ "$(id -u)" -eq 0 ] || fail "This needs root: sudo $0 $1"
 [ -d /run/systemd/system ] || fail "This computer does not run systemd."
+# The service, which has a user of its own, has to read what this writes.
+umask 022
+# Whoever stops this in the middle, or loses the connection, would leave a version that nobody knows to work.
+trap '' HUP INT TERM
 
 version_of() { basename "$(readlink "$top/$1")"; }
+
+content_of() { (cd "$1" && find . -type f -exec sha256sum {} + | sort | sha256sum); }
 
 # Points a name at a version, from one moment to the next.
 point() {
@@ -54,8 +60,12 @@ fi
 
 here=$(cd "$(dirname "$0")" && pwd -P)
 version=$("$here/galt-server" --version | cut -d ' ' -f 2)
+[ -n "$version" ] || fail "$here/galt-server does not run on this computer."
 mkdir -p "$top/versions"
-if [ ! -d "$top/versions/$version" ]; then
+if [ -d "$top/versions/$version" ]; then
+    [ "$(content_of "$here")" = "$(content_of "$top/versions/$version")" ] ||
+        fail "Something else is already installed as version $version."
+else
     rm -rf "$top/versions/new"
     cp -R "$here" "$top/versions/new"
     chown -R 0:0 "$top/versions/new"

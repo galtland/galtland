@@ -46,7 +46,10 @@
         CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = "--cfg getrandom_backend=\"wasm_js\"";
       };
       llvm = pkgs.llvmPackages_18;
-      server = import ./packaging { inherit pkgs rust web; version = self.shortRev or self.dirtyShortRev or "unknown"; };
+      # What is not a commit gets a name that changes with the content, so that no two builds share one.
+      content = builtins.substring 0 8 (builtins.hashString "sha256" self.narHash);
+      version = self.shortRev or "${self.dirtyShortRev or "unknown"}-${content}";
+      server = import ./packaging { inherit pkgs rust web; inherit version; };
     in
     {
       packages.${system} = {

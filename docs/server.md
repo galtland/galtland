@@ -140,7 +140,7 @@ sudo /opt/galt-server/current/install.sh back
 ```
 
 Once more goes forward again. Neither touches the configuration, nor the certificate in `/var/lib/galt-server`, which is
-all that the server stores. A version that does not know a setting ignores it and says so in the log, so a configuration
+all that the server stores. The step cannot be stopped in the middle, except by a power cut. A version that does not know a setting ignores it and says so in the log, so a configuration
 for the newer one does not stop the older one. The version before is kept, and older ones are removed.
 
 On NixOS it is `nixos-rebuild switch`, and `nixos-rebuild switch --rollback` to go back.
@@ -208,6 +208,10 @@ server send them at most 200 such answers at once and then ten per second.
 nobody new gets in. Those who watch are not affected. More traffic than the line of the server carries stops it too, as
 any server.
 
+Fewer are enough against one broadcast. A node answers an introduction with up to three times as much, and has 6 MB for
+all of its answers. A single address cannot use that up. About ten that flood one publisher or gateway can, and then that
+one answers newcomers late or not at all.
+
 ## How it is built
 
 One program from the parts of iroh's own relay, version 1.7: its protocol, its register of who is connected, and the
@@ -220,7 +224,12 @@ page speak it. A program with an older iroh gets a refusal.
 
 Certificates come from Let's Encrypt over port 443 (ACME with TLS-ALPN-01), and are renewed by themselves. The name has
 to lead to the server before it starts, or else it tries again and again, more and more slowly. `[certificate]` in the
-configuration names files instead.
+configuration names files instead, which the server reads again every day.
+
+**Such a key has to be readable for the service**, which has a user of its own, and by nobody else. Give the key and the
+folders above it a group (`chgrp`, mode 0640 for the key, 0750 for the folders). Then `sudo systemctl edit galt-server`
+and add `[Service]` and `SupplementaryGroups=` with that group. On NixOS, set
+`systemd.services.galt-server.serviceConfig.SupplementaryGroups`.
 
 The service runs as a user of its own that exists only while it runs. It may listen on ports below 1024 and nothing
 else, sees no home folders or devices, writes only to `/var/lib/galt-server`, and gets at most 1.5 GB of memory.

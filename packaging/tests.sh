@@ -21,7 +21,8 @@ is_version() { $galt health | grep -F "\"version\":\"$1\""; }
 fails() { if "$@"; then exit 1; fi; }
 state() { sha256sum "$data"/* /etc/galt-server.toml; }
 
-: set up
+: set up, by somebody who lets nobody else read their files
+umask 077
 tar -xzf /copied/galt-server.tar.gz
 ./galt-server/install.sh $host
 first=$(galt-server/galt-server --version | cut -d ' ' -f 2)
@@ -57,10 +58,23 @@ fails ls /opt/galt-server/versions/broken
 is_version next
 
 : nor does it when it is the version from before, and then there is none to go back to
-printf '#!/bin/sh\nexit 1\n' >"/opt/galt-server/versions/$first/galt-server"
+cat >"/opt/galt-server/versions/$first/galt-server" <<END
+#!/bin/sh
+[ "\$1" = --version ] && echo "galt-server $first"
+END
+: which is not what is in this folder any more
+fails ./galt-server/install.sh $host
+is_version next
+cp "/opt/galt-server/versions/$first/galt-server" galt-server/
 fails ./galt-server/install.sh $host
 is_version next
 fails /opt/galt-server/current/install.sh back
+is_version next
+
+: nor one whose program does not even start
+chmod -x galt-server/galt-server
+fails sh ./galt-server/install.sh $host
+[ -x $galt ]
 is_version next
 
 : another name has to be meant
