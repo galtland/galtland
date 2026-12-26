@@ -102,12 +102,14 @@ setInterval(async () => {
   for (const pc of pcs) {
     if (pc.connectionState === "closed") continue;
     const stats = await pc.getStats();
+    let bytes = 0;
     for (const pair of stats.values()) {
       if (pair.type !== "candidate-pair" || !pair.nominated || pair.state !== "succeeded") continue;
-      got.set(pc, pair.bytesReceived);
+      bytes += pair.bytesReceived;
       const [from, to] = [stats.get(pair.localCandidateId), stats.get(pair.remoteCandidateId)];
       ways.push([from?.candidateType, to?.candidateType, `${to?.address}:${to?.port}`]);
     }
+    got.set(pc, Math.max(got.get(pc) ?? 0, bytes));
   }
   // Those that are closed count too.
   const received = [...got.values()].reduce((sum, bytes) => sum + bytes, 0);

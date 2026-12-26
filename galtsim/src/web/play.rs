@@ -122,7 +122,8 @@ impl Shown {
             && self.likeness_db_worst > self.likeness_db_to_others
             && self.beeps * 100 >= self.beeps_expected * 95
             && self.sound_ms_off().abs() <= 45.0
-            && self.received_per_payload <= 1.2
+            // Less than one was not measured.
+            && (1.0..=1.2).contains(&self.received_per_payload)
     }
 }
 
