@@ -61,7 +61,8 @@ each other at the same time, and to do so they must first learn each other's pub
 messages on. Then both send, and the connection moves to the direct path. The iroh library does this part.
 
 - **A node's own list.** A node contacts only the relays in its list: those given with `--server` and `--relay`, or else
-  those of the servers that its link names, or else the public ones of the iroh project. Peers name a relay by the first 8
+  those of the servers that its link names, or else the public ones of the iroh project. A publisher has no link yet, and
+  takes `live.galtland.network`. Peers name a relay by the first 8
   bytes of the BLAKE3 hash of its URL. A node looks that up in its list and ignores what it does not find. So no peer
   can make it connect to a server of its choice. Whoever made the link can, over HTTPS and only by name.
 - **A relay that is gone.** With a list of its own, a node asks for another one at all relays in that list, since the

@@ -145,7 +145,7 @@ struct Node {
     no_offload: bool,
     /// Contact this server, which runs `galt-server`, and no others. It introduces nodes behind home routers to each
     /// other, and carries no video. If it is given more than once, a broadcast goes on when one of them fails. The
-    /// publisher's link names them, so nobody else needs this. Without it, the public relays of the iroh project are used.
+    /// publisher's link names them, so nobody else needs this. Without it, a publisher uses live.galtland.network.
     #[arg(long = "server", value_name = "HOST", value_parser = server)]
     servers: Vec<String>,
     /// Contact this relay of the iroh project's kind, too. Links do not name it, so all nodes of a broadcast need it.
@@ -172,9 +172,8 @@ struct Node {
     log: Option<PathBuf>,
 }
 
-/// RELEASE: the server that a publisher uses who names none, once one runs in public. Until then, the public relays of
-/// the iroh project introduce viewers, and there is no page for browsers.
-const PUBLIC_SERVER: Option<&str> = None;
+/// The server that a publisher uses who names none.
+const PUBLIC_SERVER: &str = "live.galtland.network";
 
 /// What a node gives if nobody says how much.
 const USUAL_KBIT: u32 = 12_000;
@@ -448,8 +447,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
          say so with --upload-kbit. If not, give a lower --bitrate, and enter it in OBS too"
     );
     if node.servers.is_empty() && node.relays.is_empty() && !node.no_relay {
-        node.servers
-            .extend(PUBLIC_SERVER.into_iter().map(str::to_owned));
+        node.servers.push(PUBLIC_SERVER.to_owned());
     }
     if !no_browsers && !node.servers.is_empty() {
         node.browsers.get_or_insert(None);
@@ -526,7 +524,6 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
             None => Vec::new(),
         },
         servers: &node.servers,
-        asks_public_relays: !node.no_relay && node.servers.is_empty() && node.relays.is_empty(),
         obs: obs.transpose()?,
         key_file,
         upload_kbit: gives,

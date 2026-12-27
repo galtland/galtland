@@ -7,6 +7,8 @@ let
   inherit (pkgs) lib;
   inherit (packaged) server server-archive galt;
   host = "live.example.org";
+  # The one that `galt` takes by itself.
+  public = "live.galtland.network";
   certificates = "${pkgs.path}/nixos/tests/common/acme/server";
   authority = "${certificates}/ca.cert.pem";
   directory = "https://acme.test:14000/dir";
@@ -93,7 +95,7 @@ let
     mv $out/*README.md $out/README.md
     certificate() { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 "$@"; }
     certificate -subj /CN=authority -keyout ca.key -out ca.pem
-    certificate -subj /CN=${host} -addext subjectAltName=DNS:${host} -addext basicConstraints=CA:FALSE \
+    certificate -subj /CN=${public} -addext subjectAltName=DNS:${public} -addext basicConstraints=CA:FALSE \
       -CA ca.pem -CAkey ca.key -keyout $out/server.key -out $out/server.pem
     openssl x509 -in ca.pem -outform DER -out $out/ca.der
     ln -s ${server} $out/server

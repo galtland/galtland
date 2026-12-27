@@ -15,12 +15,8 @@ Every picture is signed, so nobody on the way can change your stream.
 
 ## Download
 
-<!-- RELEASE: put the address of the files here, and take the next paragraph out. -->
-**There is no download yet.** Until then, build it yourself with [Nix](https://nixos.org/download/) on an
-x86-64 computer: `nix build .#galt` puts the archives for both kinds of processor into `result/`. They have no signature.
-
-Take `galt-x86_64-linux.tar.gz`, or `galt-aarch64-linux.tar.gz` for 64-bit ARM. It is one program for any Linux, and needs
-nothing else. Take the file with the same name and `.sig` too, and check that both are ours. On ARM, write `aarch64` in
+From [the newest release](https://github.com/galtland/galtland/releases/latest), take `galt-x86_64-linux.tar.gz`, or
+`galt-aarch64-linux.tar.gz` for 64-bit ARM. It is one program for any Linux, and needs nothing else. Take the file with the same name and `.sig` too, and check that both are ours. On ARM, write `aarch64` in
 place of `x86_64` in the commands from here on. In the folder where the files are:
 
 <!-- RELEASE: put the public key in place of PUBLIC-KEY: ssh-ed25519 and what follows it, without the name. -->
@@ -40,12 +36,8 @@ cd galt
 
 ## Stream
 
-For people to watch in a browser, you need a server that has the page and introduces them to you. It never has your
-video. **None runs in public yet**, so for now take [one of your own](docs/server.md), or of somebody you know, in place
-of `live.example.org`:
-
 ```sh
-./galt publish --server live.example.org
+./galt publish
 ```
 
 `galt` then says, step by step:
@@ -56,8 +48,9 @@ of `live.example.org`:
 
 Then press Start Streaming in OBS. The links are good until you stop `galt` with Ctrl+C. OBS may stop and start meanwhile.
 
-Without `--server`, `./galt publish` uses the public relays of the iroh project to introduce people to you. Then there is
-no link for browsers, and everybody watches with `galt`.
+**A server of ours, `live.galtland.network`, introduces people to you** and has the page for browsers. It never has your
+video, and writes down nobody's address. It is a single small one, for trying this out: while it is down, nobody new gets
+in, and those who watch go on. You can [run your own](docs/server.md#what-it-learns), and name it with `--server`.
 
 **How many can watch** depends on your upload. Each person in a browser takes a whole copy from somebody with `galt`: of the
 12 Mbit/s that `galt` takes at most by itself, a stream of 4 Mbit/s fits in twice. If you have more, say so with

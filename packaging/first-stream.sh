@@ -4,7 +4,7 @@
 # /copied has the three files as if they were just downloaded, and what stands in for the rest of the world: the server,
 # the encoder and the browser.
 set -eux
-host=live.example.org
+host=live.galtland.network
 ip=$(hostname -I | cut -d ' ' -f 1)
 echo "$ip $host" >>/etc/hosts
 useradd --create-home --shell /bin/bash person
@@ -25,7 +25,7 @@ awk '/^```sh$/ { file = "/tmp/block" ++n; next } /^```$/ { file = "" } file { pr
 sed -i "s|PUBLIC-KEY|$(cut -d ' ' -f 1,2 /copied/key.pub)|" /tmp/block1
 grep -qF "$(cut -d ' ' -f 2 /copied/key.pub)" /tmp/block1
 # Only that the certificate comes from no public authority has to be said.
-sed -i "s|--server $host|& --relay-ca /copied/ca.der|" /tmp/block3
+sed -i "s|galt publish|& --relay-ca /copied/ca.der|" /tmp/block3
 grep -F relay-ca /tmp/block3
 echo 'sha256sum --check --ignore-missing SHA256SUMS' >/tmp/checksums
 grep -qFf /tmp/checksums /copied/README.md

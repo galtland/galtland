@@ -75,9 +75,8 @@ nix build .#galt && mkdir release && cp result/* release && scripts/sign-release
 `KEY` is an SSH key that signs nothing else: `ssh-keygen -t ed25519 -C galtland -f KEY`. It stays away from the internet,
 and from the computer that builds. The script writes `SHA256SUMS` and one `.sig` for each archive.
 
-**What a release changes here**, and nothing else does: the two comments marked `RELEASE` in [README.md](../README.md),
-with the address of the files and the public key, and `PUBLIC_SERVER` in `galtcli/src/main.rs`, once a server runs in
-public. The README has the key because whoever replaces a file could replace a key beside it as well.
+The two archives, their signatures and `SHA256SUMS` go into a release on GitHub, where [README.md](../README.md) sends
+people. The README has the public key because whoever replaces a file could replace a key beside it as well.
 
 A signature says who made a file, not how old it is. `./galt --version` prints the commit.
 

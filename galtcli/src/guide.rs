@@ -13,7 +13,6 @@ pub struct Guide<'a> {
     pub link: &'a Link,
     pub pages: &'a [String],
     pub servers: &'a [String],
-    pub asks_public_relays: bool,
     /// Where OBS connects, and with which stream key. Without it, there is a test signal.
     pub obs: Option<(SocketAddr, String)>,
     pub key_file: Option<PathBuf>,
@@ -69,7 +68,7 @@ impl Guide<'_> {
         );
         if self.pages.is_empty() {
             eprintln!(
-                "   No link for browsers: that needs a server with the page, and none is public yet. Name one with --server."
+                "   No link for browsers. That needs a server with the page: leave out --no-browsers, --no-relay and --relay."
             );
         } else {
             eprintln!("   In a browser, on any system:\n");
@@ -83,11 +82,6 @@ impl Guide<'_> {
 
     fn print_what_it_does(&self) {
         eprintln!("\nWhat galt does here:");
-        if self.asks_public_relays {
-            eprintln!(
-                "- The public relays of the iroh project introduce viewers to you. They see addresses, never the video."
-            );
-        }
         for server in self.servers {
             eprintln!("- {server} introduces viewers to you. It sees addresses, never the video.");
         }
