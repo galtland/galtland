@@ -203,6 +203,9 @@ all who share the address feel it.
 from an introduction, since both are encrypted. What keeps it out is that nodes and gateways refuse to carry any on a
 relayed path, and for programs that do not, the limit of bytes. A node that finds no direct path says so, as before.
 
+**Port 3478 answers only STUN.** There is no TURN, so nobody can have the server send anything on to an address of their
+choice.
+
 **An answer to STUN has 32 bytes for a question of 20 or more.** Whoever forges the address of somebody else makes the
 server send them at most 200 such answers at once and then ten per second.
 
