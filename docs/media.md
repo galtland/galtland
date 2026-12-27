@@ -83,15 +83,15 @@ wrong ends `galt play` with an error, since no other node could have the stream 
 without the user's configuration, scripts, its own network helpers or a terminal, and with a fixed input format:
 
 1. One decodes, and writes raw pictures and sound to a pipe. It is locked in before it sees anything: no sockets and so
-   no network and no other program, no file of the user to read, nothing to write or change, no signals, no variables of
-   the shell. It can read programs and libraries (`/usr`, `/lib`, `/bin`, `/nix/store`), and see whether a file exists.
+   no network and no other program, no file of the user to read, not even one that was open before, nothing to write or
+   change, no signals or limits for other programs, no variables of the shell but `PATH`. It can read programs and libraries (`/usr`, `/lib`, `/bin`, `/nix/store`), and see whether a file exists.
    `galt` does this itself with Landlock and seccomp, and nothing has to be installed. A kernel without Landlock (before
    5.13, or where it is turned off) plays nothing, and `galt` says so.
 2. The other one shows them in a window. It needs the display and the sound, so it has the rights of the user. It takes
-   only raw pictures and PCM sound. Parsers are off, and every decoder is refused.
+   only raw pictures and PCM sound, in the simple container NUT. That is all it parses, and every decoder is refused.
 
 One locked process would not do: it would need the sockets of the display and of the sound, and with those come the
-session bus, which starts programs, and on X11 all other windows. `galtcli/tests/decoder.rs` tries 16 ways out in the
+session bus, which starts programs, and on X11 all other windows. `galtcli/tests/decoder.rs` tries 19 ways out in the
 place of the first `mpv`. Closing the window ends `galt`.
 
 Measured on a virtual display without a graphics card, 1080p with 60 pictures a second: the same delay as with a single

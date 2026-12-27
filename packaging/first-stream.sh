@@ -81,6 +81,7 @@ for name, attempt in {
     "read": lambda: open("/home/person/diary").read(),
     "write": lambda: open("/home/person/new", "w"),
     "cut": lambda: os.truncate("/home/person/diary", 0),
+    "empty": lambda: os.open("/tmp/bin/mpv", os.O_RDONLY | os.O_TRUNC),
     "open up": lambda: os.chmod("/home/person/diary", 0o777),
     "connect": lambda: socket.socket(socket.AF_UNIX),
 }.items():
@@ -91,10 +92,10 @@ for name, attempt in {
         print(name, "refused")
 END
 chmod -R a+rx /tmp/bin
-chown person $home/diary
+chown person $home/diary /tmp/bin/mpv
 decode() { runuser -u person -- env PATH="$1" $home/download/galt/galt decode; }
 decode /tmp/bin </dev/null | tee /tmp/tried
-[ "$(grep -c refused /tmp/tried)" = 5 ]
+[ "$(grep -c refused /tmp/tried)" = 6 ]
 fails grep worked /tmp/tried
 /copied/bin/ffmpeg -v error -f lavfi -i testsrc2 -t 1 -c:v libx264 -pix_fmt yuv420p -f flv /tmp/clip.flv
 decode /copied/bin </tmp/clip.flv >/tmp/raw

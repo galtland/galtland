@@ -8,10 +8,11 @@
 //! comes out of the pipe, see [`crate::play`].
 
 use std::convert::Infallible;
-use std::env;
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
+use std::{env, fs, io};
 
 use anyhow::Context;
 use landlock::{
@@ -69,6 +70,7 @@ pub fn become_decoder(is_check: bool) -> anyhow::Result<Infallible> {
     let mpv = find("mpv").context(
         "galt shows the picture with mpv, which is not here. Install mpv, and try again",
     )?;
+    let open = open_files().context("could not see what is open here")?;
     lock_in(&mpv).context(
         "galt could not lock in mpv, which decodes what strangers send, and does not play without that. Watch in a \
          browser instead, or on a Linux newer than 2021",
@@ -79,7 +81,19 @@ pub fn become_decoder(is_check: bool) -> anyhow::Result<Infallible> {
     } else {
         command.args(ARGS);
     }
+    // Whoever started galt may have left some open, and no lock holds for those.
+    for file in open {
+        let _ = nix::unistd::close(file);
+    }
     Err(command.exec()).context("mpv could not be started")
+}
+
+/// All but the standard ones.
+fn open_files() -> io::Result<Vec<RawFd>> {
+    let names = fs::read_dir("/proc/self/fd")?.map(|entry| Ok(entry?.file_name()));
+    let names = names.collect::<io::Result<Vec<_>>>()?;
+    let numbers = names.iter().filter_map(|name| name.to_str()?.parse().ok());
+    Ok(numbers.filter(|number| *number > 2).collect())
 }
 
 fn find(program: &str) -> Option<PathBuf> {
@@ -88,7 +102,7 @@ fn find(program: &str) -> Option<PathBuf> {
     files.find(|file| file.is_file())
 }
 
-/// From here on, this process can use what is open already, read what belongs to the system, and little else. That holds
+/// From here on, this process can use what is open already, unless it closes that, read what belongs to the system, and little else. That holds
 /// for any program that it becomes or starts, too.
 fn lock_in(program: &Path) -> anyhow::Result<()> {
     /// Programs and libraries. Nothing in them is personal.
@@ -123,6 +137,8 @@ fn lock_in(program: &Path) -> anyhow::Result<()> {
 fn filter() -> anyhow::Result<BpfProgram> {
     /// The same calls have these numbers as well, on kernels that know programs with short pointers.
     const X32: i64 = 0x4000_0000;
+    /// Those that have a number of their own there. Nothing here uses them.
+    const ONLY_X32: std::ops::RangeInclusive<i64> = 512..=547;
 
     let refused = [
         // Sockets lead to the network, and to programs that do things for the user, such as the session bus.
@@ -146,6 +162,17 @@ fn filter() -> anyhow::Result<BpfProgram> {
         463,
         466,
         469,
+        // One way to open files whose options cannot be seen from here.
+        libc::SYS_openat2,
+        // Notes that people and programs attach to files. The last two are getxattrat and listxattrat.
+        libc::SYS_getxattr,
+        libc::SYS_lgetxattr,
+        libc::SYS_fgetxattr,
+        libc::SYS_listxattr,
+        libc::SYS_llistxattr,
+        libc::SYS_flistxattr,
+        464,
+        465,
         // Signals to other programs, their shared memory and queues, and keys.
         libc::SYS_kill,
         libc::SYS_tkill,
@@ -195,9 +222,23 @@ fn filter() -> anyhow::Result<BpfProgram> {
     )?;
     let refused = refused.into_iter().chain(older).map(|call| (call, vec![]));
     let to_others = (libc::SYS_tgkill, vec![SeccompRule::new(vec![own])?]);
+    // A limit on processor time ends a program.
+    let other = SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)?;
+    let limits = (libc::SYS_prlimit64, vec![SeccompRule::new(vec![other])?]);
+    // Whoever may read a file can empty it by opening it, before the third version of Landlock.
+    let empties = |options| {
+        let bit = libc::O_TRUNC as u64;
+        let is_set = SeccompCmpOp::MaskedEq(bit);
+        let is_set = SeccompCondition::new(options, SeccompCmpArgLen::Dword, is_set, bit)?;
+        SeccompRule::new(vec![is_set]).map(|rule| vec![rule])
+    };
+    let mut in_part = vec![to_others, limits, (libc::SYS_openat, empties(2)?)];
+    #[cfg(target_arch = "x86_64")]
+    in_part.push((libc::SYS_open, empties(1)?));
     let rules = refused
-        .chain([to_others])
-        .flat_map(|(call, rules)| [(call, rules.clone()), (call | X32, rules)]);
+        .chain(in_part)
+        .flat_map(|(call, rules)| [(call, rules.clone()), (call | X32, rules)])
+        .chain(ONLY_X32.map(|call| (call | X32, vec![])));
     let filter = SeccompFilter::new(
         rules.collect(),
         SeccompAction::Allow,

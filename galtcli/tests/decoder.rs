@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::fs::{PermissionsExt, chown, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -14,12 +15,15 @@ use std::{env, process};
 
 use anyhow::Context;
 use galtcli::decoder;
-use rustix::process::{Signal, getgid, getppid, kill_process};
+use rustix::fs::llistxattr_query;
+use rustix::process::{Resource, Signal, getgid, getppid, getrlimit, kill_process, prlimit};
 
-/// What a user has: a folder with files, a program that listens there, and one that listens on a port.
+/// What a user has: a folder with files, a program that listens there, and one that listens on a port. Another file was
+/// left open by whatever started this.
 struct Place {
     dir: PathBuf,
     port: u16,
+    open: RawFd,
 }
 
 type Attempt = (&'static str, fn(&Place) -> io::Result<()>);
@@ -65,6 +69,18 @@ const ATTEMPTS: &[Attempt] = &[
             Signal::CONT,
         )?)
     }),
+    ("limit a program", |_| {
+        let parent = getppid().ok_or(ErrorKind::NotFound)?;
+        prlimit(Some(parent), Resource::Core, getrlimit(Resource::Core))?;
+        Ok(())
+    }),
+    ("read notes on a file", |at| {
+        Ok(llistxattr_query(at.dir.join("diary")).map(drop)?)
+    }),
+    ("use an open file", |at| {
+        let closed = nix::unistd::close(at.open);
+        closed.map_err(|_| ErrorKind::PermissionDenied.into())
+    }),
     ("see a variable of the shell", |_| {
         let seen = env::var_os("CARGO_MANIFEST_DIR").map(drop);
         seen.ok_or(ErrorKind::PermissionDenied.into())
@@ -97,9 +113,11 @@ fn main() -> anyhow::Result<()> {
     let name = PathBuf::from(env::args_os().next().context("no name")?);
     if name.ends_with("mpv") {
         let place = io::read_to_string(io::stdin())?;
-        let (port, dir) = place.split_once(' ').context("no place")?;
-        let (dir, port) = (dir.into(), port.parse()?);
-        println!("{}", attempt_all(&Place { dir, port }).join("\n"));
+        let [port, open, dir] = place.splitn(3, ' ').collect::<Vec<_>>()[..] else {
+            anyhow::bail!("no place");
+        };
+        let (dir, port, open) = (dir.into(), port.parse()?, open.parse()?);
+        println!("{}", attempt_all(&Place { dir, port, open }).join("\n"));
         return Ok(());
     }
     if env::args().nth(1).as_deref() == Some("decode") {
@@ -114,13 +132,15 @@ fn main() -> anyhow::Result<()> {
     furnish(&locked)?;
     let _buses = [&free, &locked].map(|dir| UnixListener::bind(dir.join("bus")));
     let port = TcpListener::bind("127.0.0.1:0")?;
-    let at = |dir| Place {
-        dir,
-        port: port.local_addr().expect("it listens").port(),
+    let at = |dir: PathBuf| -> io::Result<Place> {
+        // Unlike the first one, the second stays open in whatever this starts.
+        let open = rustix::io::dup(File::open(dir.join("one"))?)?.into_raw_fd();
+        let port = port.local_addr()?.port();
+        Ok(Place { dir, port, open })
     };
-    assert_eq!(attempt_all(&at(free)), all("done"), "without the lock");
+    assert_eq!(attempt_all(&at(free)?), all("done"), "without the lock");
 
-    let place = at(locked);
+    let place = at(locked)?;
     let bin = top.join("bin");
     fs::create_dir(&bin)?;
     symlink(env::current_exe()?, bin.join("mpv"))?;
@@ -131,7 +151,8 @@ fn main() -> anyhow::Result<()> {
         .stdout(Stdio::piped())
         .spawn()?;
     let mut stdin = prisoner.stdin.take().context("no pipe")?;
-    write!(stdin, "{} {}", place.port, place.dir.display())?;
+    let Place { dir, port, open } = place;
+    write!(stdin, "{port} {open} {}", dir.display())?;
     drop(stdin);
     let said = String::from_utf8(prisoner.wait_with_output()?.stdout)?;
     assert_eq!(said.lines().collect::<Vec<_>>(), all("refused"));
