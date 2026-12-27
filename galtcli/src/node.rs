@@ -19,7 +19,7 @@ use galtcore::swarm::{Action, ChildId, Millis, ParentId, SILENT, Swarm};
 use galtcore::wire::{Notice, NoticeKind, Request};
 use iroh::endpoint::{Connection, Incoming};
 use iroh::{Endpoint, Watcher};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tracing::{debug, info, warn};
@@ -30,6 +30,7 @@ use crate::line::{Finding, Judge, Upload};
 use crate::net::{SessionError, home_relay, is_located, now_us, reach};
 use crate::parent;
 use crate::relays::Relays;
+use crate::setups::Setups;
 
 /// Media track of a broadcast. The only one so far.
 pub const MEDIA_TRACK: u8 = 0;
@@ -131,8 +132,6 @@ pub async fn run(
     mut observe: impl FnMut(Observed<'_>),
 ) -> anyhow::Result<()> {
     const TICK: Duration = Duration::from_millis(50);
-    /// Connections that may be setting up at once. More are turned away before any work is done for them.
-    const MAX_SETUPS: usize = 64;
     /// How long to wait for groups still in flight once the last frame is here.
     const LAST_GROUPS: Duration = Duration::from_secs(5);
     /// How long to wait for relays to say where this node is before asking for the stream. Nodes that know can name it to
@@ -153,7 +152,6 @@ pub async fn run(
     let mut reports = endpoint.net_report();
     let (mut node, mut events) = Node::new(endpoint, config, cache.clone());
     observe(Observed::Started(PeerId(*endpoint.id().as_bytes())));
-    let setups = Arc::new(Semaphore::new(MAX_SETUPS));
     let mut updates = cache.updates();
     let mut ticks = interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -207,10 +205,7 @@ pub async fn run(
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                match setups.clone().try_acquire_owned() {
-                    Ok(setup) => node.welcome(incoming, setup),
-                    Err(_) => incoming.refuse(),
-                }
+                node.welcome(incoming);
             }
             Some(_) = node.tasks.join_next() => {}
             Ok(_) = addrs.updated() => {}
@@ -246,6 +241,7 @@ struct Node {
     parents: HashMap<ParentId, (PeerId, mpsc::UnboundedSender<Request>)>,
     children: HashMap<ChildId, Child>,
     next_child: u64,
+    setups: Setups,
     /// Every connection. They end when this is dropped.
     tasks: JoinSet<()>,
     started: Instant,
@@ -261,7 +257,11 @@ struct Child {
     commands: mpsc::UnboundedSender<Command>,
     heard_us: Arc<AtomicU64>,
     resume: Option<(u64, u32)>,
+    /// Whether it is a child or a standby, and no stranger any more.
+    is_settled: bool,
     is_served: bool,
+    /// Whether it was told to go. What it asks for then is not heard.
+    is_leaving: bool,
 }
 
 impl Node {
@@ -309,6 +309,7 @@ impl Node {
             parents: HashMap::new(),
             children: HashMap::new(),
             next_child: 0,
+            setups: Setups::default(),
             tasks: JoinSet::new(),
             started: Instant::now(),
             root: publisher,
@@ -323,9 +324,12 @@ impl Node {
         self.started.elapsed().as_millis() as Millis + 1
     }
 
-    fn welcome(&mut self, incoming: Incoming, setup: tokio::sync::OwnedSemaphorePermit) {
+    fn welcome(&mut self, incoming: Incoming) {
         self.next_child += 1;
         let id = ChildId(self.next_child);
+        let Some((incoming, setup)) = self.setups.admit(id, incoming) else {
+            return;
+        };
         self.tasks
             .spawn(child::run(id, incoming, self.shared.clone(), setup));
     }
@@ -417,8 +421,13 @@ impl Node {
             Action::Leave(session) => {
                 self.parents.remove(&session);
             }
-            Action::Notify(child, notice) => self.command(child, Command::Notify(notice)),
-            Action::Dismiss(child, notice) => self.command(child, Command::Dismiss(notice)),
+            Action::Notify(child, notice) => self.notify(child, notice),
+            Action::Dismiss(child, notice) => {
+                if let Some(entry) = self.children.get_mut(&child) {
+                    entry.is_leaving = true;
+                }
+                self.command(child, Command::Dismiss(notice));
+            }
             Action::Serve {
                 child,
                 notice,
@@ -433,6 +442,8 @@ impl Node {
                 };
                 info!("serving {:?}", entry.peer);
                 entry.is_served = true;
+                entry.is_settled = true;
+                self.setups.settle(child);
                 let resume = entry.resume;
                 self.command(
                     child,
@@ -455,6 +466,25 @@ impl Node {
             ask,
             resume: self.timeline.resume(now_us()),
         }
+    }
+
+    fn notify(&mut self, id: ChildId, notice: Notice) {
+        let Some(child) = self.children.get_mut(&id) else {
+            return;
+        };
+        match notice.kind {
+            // Still a stranger, that has to come up with a direct path.
+            NoticeKind::Free if !child.is_settled => {}
+            // A former standby counts nowhere, so it must not stay.
+            NoticeKind::Refused | NoticeKind::UnknownTrack | NoticeKind::Free => {
+                child.is_leaving = true;
+            }
+            _ => {
+                child.is_settled = true;
+                self.setups.settle(id);
+            }
+        }
+        self.command(id, Command::Notify(notice));
     }
 
     fn command(&self, child: ChildId, command: Command) {
@@ -507,7 +537,9 @@ impl Node {
                     commands,
                     heard_us,
                     resume: None,
+                    is_settled: false,
                     is_served: false,
+                    is_leaving: false,
                 };
                 self.children.insert(id, child);
             }
@@ -517,6 +549,10 @@ impl Node {
                     self.swarm.child_silent(*id, silent_us > SILENT * 1000);
                 }
                 let child = self.children.get_mut(&id)?;
+                // Whoever lost its place must not take over a slot from somebody else now.
+                if child.is_leaving || !child.is_settled && !self.setups.holds(id) {
+                    return None;
+                }
                 let Request { track, ask, resume } = request;
                 if child.is_served {
                     self.swarm.child_moved(id, addr, &ask);
@@ -533,7 +569,7 @@ impl Node {
                         complete_us: 0,
                         clock_us: 0,
                     };
-                    self.command(id, Command::Notify(notice));
+                    self.notify(id, notice);
                 }
             }
             Event::ChildLeft { id, peer, why } => {

@@ -16,6 +16,7 @@ use iroh::unstable_net_report::NetReport;
 use iroh::{Endpoint, TransportAddr, Watcher};
 use rustix::time::{ClockId, clock_gettime};
 use thiserror::Error;
+use tokio::time::timeout;
 
 use crate::congestion::LossTolerantConfig;
 use crate::relays::Relays;
@@ -205,11 +206,14 @@ pub fn reach(report: &NetReport) -> Reach {
     }
 }
 
+/// Fails if the peer does not read, so that nobody can keep the caller waiting.
 pub async fn write_control(stream: &mut SendStream, body: &[u8]) -> anyhow::Result<()> {
     let len = u16::try_from(body.len()).context("control messages are far shorter than 64 KiB")?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(body).await?;
-    Ok(())
+    let written = timeout(SETUP_TIMEOUT, async {
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(body).await
+    });
+    Ok(written.await.context("the peer does not read")??)
 }
 
 pub async fn read_control(stream: &mut RecvStream) -> Result<Vec<u8>, SessionError> {

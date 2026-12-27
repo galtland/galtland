@@ -18,4 +18,5 @@ pub mod play;
 pub mod publish;
 pub mod relays;
 pub mod rtmp;
+mod setups;
 pub mod summary;

@@ -3,6 +3,8 @@
 //! A connection another node opened: pass on its requests, answer them, and send it groups.
 
 use std::collections::BTreeSet;
+use std::future::pending;
+use std::mem;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,9 +17,9 @@ use galtcore::receive::{FORWARD_AGE_US, Violation};
 use galtcore::swarm::{ChildId, HEARTBEAT};
 use galtcore::wire::{Notice, NoticeKind, Request, encode_group_header};
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, WriteError};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, interval, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at};
 use tracing::debug;
 
 use crate::cache::{GroupFrames, LiveCache, Updates};
@@ -27,6 +29,7 @@ use crate::net::{
     peer_id, read_control, stops_being_direct, unexpected_bi, unexpected_uni, write_control,
 };
 use crate::node::Event;
+use crate::setups::Setup;
 
 pub enum Command {
     Notify(Notice),
@@ -75,12 +78,27 @@ pub struct Shared {
     pub browsers: Option<mpsc::Sender<Connection>>,
 }
 
-/// `setup` is held until the child is taken in, to bound the number of strangers.
-pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: OwnedSemaphorePermit) {
+/// The place is held until the child is taken in, to bound the number of strangers.
+pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: Setup) {
+    let Setup { place, mut evicted } = setup;
+    if evicted.try_recv().is_ok() {
+        // Dropping it would refuse it.
+        return incoming.ignore();
+    }
+    let mut evicted = pin!(async {
+        if evicted.await.is_err() {
+            // It was taken in.
+            pending::<()>().await;
+        }
+    });
     let accepted = timeout(SETUP_TIMEOUT, async {
         anyhow::Ok(incoming.accept()?.await?)
     });
-    let conn = match accepted.await {
+    let accepted = tokio::select! {
+        accepted = accepted => accepted,
+        () = &mut evicted => return debug!("others need the place"),
+    };
+    let conn = match accepted {
         Ok(Ok(conn)) => conn,
         Ok(Err(error)) => return debug!("handshake failed: {error:#}"),
         Err(_) => return debug!("handshake timed out"),
@@ -104,7 +122,10 @@ pub async fn run(id: ChildId, incoming: Incoming, shared: Shared, setup: OwnedSe
     if shared.events.send(connected).await.is_err() {
         return;
     }
-    let result = talk(&conn, id, receiver, &heard_us, &shared, setup).await;
+    let result = tokio::select! {
+        result = talk(&conn, id, receiver, &heard_us, &shared, place) => result,
+        () = &mut evicted => Ok(()),
+    };
     match &result {
         Err(SessionError::Violation(violation)) => {
             conn.close(CLOSE_VIOLATION, violation.to_string().as_bytes());
@@ -126,7 +147,7 @@ async fn talk(
     mut commands: mpsc::UnboundedReceiver<Command>,
     heard_us: &AtomicU64,
     shared: &Shared,
-    setup: OwnedSemaphorePermit,
+    place: Arc<()>,
 ) -> Result<(), SessionError> {
     /// How long a refused or dismissed peer may take to read the answer and leave.
     const LINGER: Duration = Duration::from_secs(2);
@@ -141,7 +162,7 @@ async fn talk(
     let mut requests = pin!(read_requests(conn, &mut requests, id, events));
     let mut path = shared.path.clone();
     let mut heartbeat = interval(Duration::from_millis(HEARTBEAT));
-    let mut setup = Some(setup);
+    let mut place = Some(place);
     // A peer that asks for nothing is a stranger that does not leave.
     let mut leave_at = Instant::now() + SETUP_TIMEOUT;
     let (end, end_before) = watch::channel(u64::MAX);
@@ -156,22 +177,28 @@ async fn talk(
                 Some(Command::EndBefore(group)) => { end.send_replace(group); }
                 Some(Command::Notify(notice)) => {
                     match notice.kind {
-                        NoticeKind::Refused | NoticeKind::UnknownTrack => leave_at = Instant::now() + LINGER,
                         // Still a stranger, that has to come up with a direct path.
-                        NoticeKind::Free => {}
-                        _ => setup = None,
+                        NoticeKind::Free if place.is_some() => {}
+                        // The node hears no more requests from it.
+                        NoticeKind::Refused | NoticeKind::UnknownTrack | NoticeKind::Free => {
+                            if !mem::replace(&mut is_dismissed, true) {
+                                leave_at = Instant::now() + LINGER;
+                            }
+                        }
+                        _ => place = None,
                     }
                     answer(&mut answers, notice).await?;
                 }
                 Some(Command::Dismiss(notice)) => {
                     // Resets the groups under way.
                     serving.set(None);
-                    is_dismissed = true;
-                    leave_at = Instant::now() + LINGER;
+                    if !mem::replace(&mut is_dismissed, true) {
+                        leave_at = Instant::now() + LINGER;
+                    }
                     answer(&mut answers, notice).await?;
                 }
                 Some(Command::Serve { notice, resume, begin }) => {
-                    setup = None;
+                    place = None;
                     answer(&mut answers, notice).await?;
                     if serving.is_none() {
                         serving.set(Some(serve(conn, shared, resume, begin, end_before.clone())));
@@ -179,7 +206,7 @@ async fn talk(
                 }
             },
             error = &mut requests => return Err(error),
-            _ = heartbeat.tick(), if setup.is_none() => {
+            _ = heartbeat.tick(), if place.is_none() => {
                 // It confirms every heartbeat, if nothing else.
                 let datagrams = conn.stats().udp_rx.datagrams;
                 if datagrams != received {
@@ -195,11 +222,11 @@ async fn talk(
                 };
                 answer(&mut answers, alive).await?;
             }
-            Ok(()) = path.changed(), if setup.is_none() => heartbeat.reset_immediately(),
+            Ok(()) = path.changed(), if place.is_none() => heartbeat.reset_immediately(),
             result = async { serving.as_mut().as_pin_mut().expect("checked below").await }, if serving.is_some() => {
                 return result;
             }
-            () = sleep_until(leave_at), if setup.is_some() || is_dismissed => return Ok(()),
+            () = sleep_until(leave_at), if place.is_some() || is_dismissed => return Ok(()),
             error = unexpected_bi(conn) => return Err(error),
             error = unexpected_uni(conn) => return Err(error),
         }
@@ -212,14 +239,17 @@ async fn answer(stream: &mut SendStream, mut notice: Notice) -> anyhow::Result<(
     write_control(stream, &notice.encode()).await
 }
 
-/// Passes requests on until something goes wrong.
+/// Passes requests on until something goes wrong. If many come, about 20 a second are read.
 async fn read_requests(
     conn: &Connection,
     stream: &mut RecvStream,
     id: ChildId,
     events: &mpsc::Sender<Event>,
 ) -> SessionError {
+    let mut pace = interval(Duration::from_millis(50));
+    pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
+        pace.tick().await;
         let request = read_control(stream).await.and_then(|body| {
             let request = Request::decode(&body);
             request.ok_or(Violation::Malformed.into())

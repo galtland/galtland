@@ -96,9 +96,9 @@ async fn talk(
     if !is_direct(conn) {
         debug!("a relay introduced this node to {:?}", peer_id(conn));
     }
-    let (mut asking, answers) = conn
-        .open_bi()
+    let (mut asking, answers) = timeout(SETUP_TIMEOUT, conn.open_bi())
         .await
+        .context("the peer takes no control stream")?
         .context("could not open the control stream")?;
     let (sender, mut notices) = mpsc::channel(1);
     let mut reading = Box::pin(read_notices(answers, sender));

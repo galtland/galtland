@@ -226,6 +226,13 @@ Fewer are enough against one broadcast. A node answers an introduction with up t
 all of its answers. A single address cannot use that up. About ten that flood one publisher or gateway can, and then that
 one answers newcomers late or not at all.
 
+A node has 64 places for connections that are being set up directly, and 64 for those that come through a server. When all
+of a kind are taken, a newcomer gets the oldest place of whoever has the most, unless it has as many itself. For direct
+ones that is an address, or all IPv6 addresses with the same first 56 bits. So somebody who takes all direct places keeps
+out only those who share the address. Through a server a node sees keys instead, and anybody can have many of those. There
+a flood from one address can keep newcomers waiting. The server slows it down: by default, it passes on 600 kB at once from
+one address to one receiver, and then 4 kB/s.
+
 ## How it is built
 
 One program from the parts of iroh's own relay, version 1.7: its protocol, its register of who is connected, and the
