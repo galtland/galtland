@@ -77,7 +77,7 @@ impl Guide<'_> {
                 println!("{page}");
             }
         }
-        eprintln!("\n   With galt on Linux, by galt play 'LINK':\n");
+        eprintln!("\n   With galt on Linux, by galt play, which asks for it:\n");
         println!("{}", self.link);
     }
 

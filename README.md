@@ -16,8 +16,8 @@ Every picture is signed, so nobody on the way can change your stream.
 ## Download
 
 <!-- RELEASE: put the address of the files here, and take the next paragraph out. -->
-**There is no download yet.** Until then, build it yourself with [Nix](https://nixos.org/download/): `nix build .#galt`
-puts the archives into `result/`. They have no signature.
+**There is no download yet.** Until then, build it yourself with [Nix](https://nixos.org/download/) on an
+x86-64 computer: `nix build .#galt` puts the archives for both kinds of processor into `result/`. They have no signature.
 
 Take `galt-x86_64-linux.tar.gz`, or `galt-aarch64-linux.tar.gz` for 64-bit ARM. It is one program for any Linux, and needs
 nothing else. Take the file with the same name and `.sig` too, and check that both are ours. On ARM, write `aarch64` in
@@ -78,11 +78,11 @@ upload is too small for it: choose a lower bitrate in OBS. `./galt publish --hel
 
 **In a browser**, open the link. There is nothing to install.
 
-**In a window on Linux**, download `galt` as above, and install `mpv` with the package manager of your system. Quote the
-link. It has only letters, digits, `-`, `_` and one colon. Paste nothing else that somebody sends you:
+**In a window on Linux**, download `galt` as above, and install `mpv` with the package manager of your system. It asks for
+the link that somebody sent you:
 
 ```sh
-./galt play 'galt:...'
+./galt play
 ```
 
 If you have upload to give, `--upload-kbit 10000` passes the stream on to others. `./galt relay` does that without a

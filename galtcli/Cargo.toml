@@ -38,7 +38,7 @@ noq = { version = "1.7.0", default-features = false }
 # Only for its congestion controllers. Must be the version iroh uses.
 noq-proto = { version = "1.7.0", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-rustix = { version = "1.1", features = ["time"] }
+rustix = { version = "1.1", features = ["termios", "time"] }
 sha2 = "0.11"
 thiserror = "2"
 tokio.workspace = true

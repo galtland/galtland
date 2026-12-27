@@ -31,6 +31,7 @@ use galtcore::id::{PeerId, Track};
 use galtcore::link::{Candidate, Link, MAX_SERVERS, copy_takes, is_server};
 use galtcore::wire::Reach;
 use iroh::{Endpoint, RelayUrl, Watcher};
+use rustix::termios::{QueueSelector, tcflush};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -114,8 +115,8 @@ struct Publish {
 
 #[derive(Args)]
 struct Watch {
-    /// Link printed by the publisher.
-    link: Link,
+    /// Link printed by the publisher. Without it, `galt` asks for it.
+    link: Option<Link>,
     /// Upload to give, in kbit/s. Without it, nobody is served.
     #[arg(long, default_value_t = 0)]
     upload_kbit: u32,
@@ -125,8 +126,8 @@ struct Watch {
 
 #[derive(Args)]
 struct Relay {
-    /// Link printed by the publisher.
-    link: Link,
+    /// Link printed by the publisher. Without it, `galt` asks for it.
+    link: Option<Link>,
     /// Upload to give, in kbit/s. It decides how many viewers are served.
     #[arg(long)]
     upload_kbit: u32,
@@ -308,6 +309,24 @@ fn pages(
     servers.iter().map(page).collect()
 }
 
+/// Asks for it if it was not given. So what others send never has to be part of a command.
+fn or_ask(link: Option<Link>) -> anyhow::Result<Link> {
+    if let Some(link) = link {
+        return Ok(link);
+    }
+    let mut lines = io::stdin().lines();
+    loop {
+        eprint!("Paste the link, and press Enter: ");
+        let line = lines.next().context("there is no link")??;
+        // If more was pasted, the shell would take it for commands later. This fails if nobody types here.
+        let _ = tcflush(io::stdin(), QueueSelector::IFlush);
+        if let Ok(link) = line.trim().parse() {
+            return Ok(link);
+        }
+        eprintln!("This is not a link of galt, which begins with galt:");
+    }
+}
+
 /// How long to wait for a relay before printing a link, which has to say where to ask for this node.
 const LOCATE: Duration = Duration::from_secs(10);
 
@@ -332,6 +351,7 @@ async fn main() -> anyhow::Result<()> {
             upload_kbit,
             node,
         }) => {
+            let link = or_ask(link)?;
             let log = RefCell::new(Log::create(node.log.as_deref())?);
             let (summary, result) =
                 follow(link, upload_kbit, node, &log, |_| {}, interrupted()).await?;
@@ -343,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
             upload_kbit,
             node,
         }) => {
+            let link = or_ask(link)?;
             let log = RefCell::new(Log::create(node.log.as_deref())?);
             let followed = follow(link, upload_kbit, node, &log, |_| {}, interrupted());
             followed.await?.1
@@ -377,6 +398,7 @@ async fn run_play(args: Watch) -> anyhow::Result<()> {
         node,
     } = args;
     play::check().await?;
+    let link = or_ask(link)?;
     let log = RefCell::new(Log::create(node.log.as_deref())?);
     let queue = Queue::default();
     let mut playing = pin!(play::run(&queue, |position, media| {

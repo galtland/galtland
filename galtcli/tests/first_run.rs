@@ -2,7 +2,7 @@
 
 //! `galt publish` as a streamer starts it, with nothing else but a place where nothing else runs.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -54,5 +54,26 @@ fn a_streamer_enters_the_key_once_and_hears_what_does_not_fit() -> anyhow::Resul
         );
     }
     std::fs::remove_dir_all(&home)?;
+    Ok(())
+}
+
+#[test]
+fn a_link_need_not_be_part_of_a_command() -> anyhow::Result<()> {
+    let mut galt = Command::new(env!("CARGO_BIN_EXE_galt"));
+    let galt = galt
+        .arg("watch")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = galt.spawn()?;
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"'; echo oh no\n")?;
+    let ended = process.wait_with_output()?;
+    let text = String::from_utf8(ended.stderr)?;
+    assert!(!ended.status.success());
+    assert_eq!(text.matches("Paste the link").count(), 2, "{text}");
+    assert!(!text.contains("oh no"), "{text}");
     Ok(())
 }
