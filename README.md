@@ -22,9 +22,8 @@ From [the newest release](https://github.com/galtland/galtland/releases/latest),
 else to stream. Take the file with the same name and `.sig` too, and check that both are ours. On ARM, write `aarch64` in
 place of `x86_64` in the commands from here on. In the folder where the files are:
 
-<!-- RELEASE: put the public key in place of PUBLIC-KEY: ssh-ed25519 and what follows it, without the name. -->
 ```sh
-echo 'galtland PUBLIC-KEY' >galtland.signer
+echo 'galtland ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKsd/MN/5gYrdTIJJNiV7viJnqY3qdy1BGR9hDgH1Jt3' >galtland.signer
 ssh-keygen -Y verify -f galtland.signer -I galtland -n file \
     -s galt-x86_64-linux.tar.gz.sig <galt-x86_64-linux.tar.gz
 ```
