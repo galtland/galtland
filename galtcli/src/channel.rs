@@ -1,15 +1,40 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs::{self, OpenOptions};
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use galtcore::id::{BroadcastId, ChannelKey};
 use iroh::SecretKey;
 
 use crate::net::now_us;
+
+/// Where the key is that a user gets without saying anything. Makes its folder.
+pub fn usual_file() -> anyhow::Result<PathBuf> {
+    let absolute = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let data = absolute("XDG_DATA_HOME")
+        .or_else(|| Some(absolute("HOME")?.join(".local/share")))
+        .context("this user has no home folder to keep the channel's key in. Say where with --key FILE, or take --new-channel")?;
+    let dir = data.join("galtland");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| {
+            format!(
+                "could not make the folder {} for the channel's key. Say where with --key FILE, or take --new-channel",
+                dir.display()
+            )
+        })?;
+    Ok(dir.join("channel.key"))
+}
 
 /// A channel key and the id of its next broadcast.
 ///
@@ -33,7 +58,13 @@ pub fn open(key_file: Option<&Path>) -> anyhow::Result<(ChannelKey, BroadcastId)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(key_file)?;
+                .open(key_file)
+                .with_context(|| {
+                    format!(
+                        "could not write the channel's key to {}",
+                        key_file.display()
+                    )
+                })?;
             file.write_all(&secret)?;
             file.sync_all()?;
             secret

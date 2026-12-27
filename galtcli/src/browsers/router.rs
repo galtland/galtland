@@ -9,7 +9,7 @@ use std::time::Duration;
 use portmapper::{Client, Config};
 use tokio::sync::watch;
 use tokio::time::timeout;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::discovery::Located;
 
@@ -26,7 +26,8 @@ impl Router {
         /// When to ask again a router that did not answer, or refused.
         const RETRY: Duration = Duration::from_secs(30);
 
-        let mut is_told = false;
+        // Whether anybody can get in, as the user heard it last.
+        let mut told = None;
         loop {
             // PCP comes last, by itself. This client renews with another nonce, for which a router opens another port
             // and leaves the one before until its time is over.
@@ -37,14 +38,15 @@ impl Router {
                     enable_nat_pmp: !enable_pcp,
                     ..Config::default()
                 };
-                while self.hold(config.clone(), port, &located).await {}
+                while self.hold(config.clone(), port, &located, &mut told).await {}
             }
             // One with a public address needs none.
-            if !is_told && located.borrow().open().is_none() {
-                info!(
-                    "no router here opened a port, so most browsers need another gateway with --browsers that anybody can reach"
+            if told != Some(false) && located.borrow().open().is_none() {
+                told = Some(false);
+                warn!(
+                    "no router here opened a port. Browsers in some networks cannot reach you, and without --server \
+                     hardly any can. Turning on UPnP or NAT-PMP in the settings of your router helps"
                 );
-                is_told = true;
             }
             let mut way = located.subscribe();
             // Also when the way out is there again.
@@ -60,7 +62,10 @@ impl Router {
         config: Config,
         port: NonZeroU16,
         located: &watch::Sender<Located>,
+        told: &mut Option<bool>,
     ) -> bool {
+        /// For a relay to say from where packets come.
+        const LOCATE: Duration = Duration::from_secs(5);
         /// For everything the client tries, if a router said that it opens ports, and if none did.
         const PATIENCE: Duration = Duration::from_secs(10);
         const LITTLE_PATIENCE: Duration = Duration::from_secs(3);
@@ -86,6 +91,24 @@ impl Router {
                     return;
                 };
                 located.send_modify(|located| located.forwarded = Some(addr.into()));
+                let mut way = located.subscribe();
+                let _ = timeout(LOCATE, way.wait_for(|located| located.public.is_some())).await;
+                let gets_in = {
+                    let located = located.borrow();
+                    located.public.is_none() || located.open().is_some()
+                };
+                match (told.replace(gets_in), gets_in) {
+                    (Some(before), now) if before == now => {}
+                    (_, true) => info!(
+                        "your router opened UDP port {} for browsers, and closes it when galt stops",
+                        addr.port()
+                    ),
+                    (_, false) => warn!(
+                        "your router opened UDP port {} for browsers, but another router is in front of it, perhaps your \
+                         provider's. Browsers in some networks cannot reach you, and without --server hardly any can",
+                        addr.port()
+                    ),
+                }
                 if outside.changed().await.is_err() {
                     return;
                 }

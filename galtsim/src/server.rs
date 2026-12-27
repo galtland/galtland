@@ -138,7 +138,7 @@ pub async fn crowd(
     // A small stream, since the server has nothing to do with its size. The publisher is not told that its line carries
     // less than it assumes, so it has far more copies to send than there is room for.
     let mut args = vec!["publish", "--bitrate", "300000"];
-    args.extend(["--server", &ip, "--relay-ca", &ca]);
+    args.extend(["--no-browsers", "--server", &ip, "--relay-ca", &ca]);
     publisher.start(galt, &args)?;
     let link = publisher.link().await?;
     let mut joins: Vec<u64> = (0..VIEWERS)
@@ -268,7 +268,7 @@ pub async fn abuse(seed: u64, galt: &Path, dir: &Path) -> anyhow::Result<(Verdic
     let host = HostProbe::start();
     let (ip, ca) = (server.ip.to_string(), server.ca.display().to_string());
     let mut args = vec!["publish", "--bitrate", "1000000", "--upload-kbit", "10000"];
-    args.extend(["--server", &ip, "--relay-ca", &ca]);
+    args.extend(["--no-browsers", "--server", &ip, "--relay-ca", &ca]);
     publisher.start(galt, &args)?;
     let link = publisher.link().await?;
     for viewer in &mut viewers[..4] {

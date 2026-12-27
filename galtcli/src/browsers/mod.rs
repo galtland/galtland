@@ -681,8 +681,8 @@ impl Browsers {
         let open = located.open();
         if open != self.open {
             match open {
-                Some(addr) => info!("browsers can reach this gateway at {addr} from anywhere"),
-                None => info!("only some browsers can reach this gateway now"),
+                Some(addr) => info!("browsers can reach you from anywhere, at {addr}"),
+                None => info!("only browsers in some networks can reach you now"),
             }
         }
         (self.located, self.open) = (located, open);

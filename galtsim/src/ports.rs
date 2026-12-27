@@ -34,6 +34,8 @@ struct Ports {
     reopened_ms: Option<u64>,
     /// Over PCP, when one is over that nobody renews.
     after_the_end: usize,
+    /// Whether it said beforehand what it asks of the router, and then what came of it.
+    is_told: bool,
 }
 
 impl Ports {
@@ -45,7 +47,8 @@ impl Ports {
         } else {
             1
         };
-        closed == [0; 3]
+        self.is_told
+            && closed == [0; 3]
             && (1..=most).contains(&self.after_a_while)
             && self.opened_ms.is_some_and(|ms| ms < 10_000)
             && self.reopened_ms.is_some_and(|ms| ms < 30_000)
@@ -78,24 +81,27 @@ async fn measure(router: Access, galt: &Path, dir: &Path) -> anyhow::Result<Port
     let closed = async {
         let mut publisher = Publisher::new(router, &dir.join("closed")).await?;
         let mut open = Vec::new();
+        let mut is_told = true;
         for more in [&[][..], &["--browsers", "--no-port-mapping"]] {
             publisher.start(galt, more)?;
             publisher.node.link().await?;
             sleep(Duration::from_secs(8)).await;
             open.push(publisher.open_ports()?);
+            is_told &= publisher.node.told("asks your router for nothing");
             publisher.node.interrupt().await?;
         }
-        anyhow::Ok(open)
+        anyhow::Ok((open, is_told))
     };
     let opened = async {
         let publisher = Publisher::new(router, &dir.join("opened")).await?;
         publisher.open_and_close(galt).await
     };
-    let (closed, opened) = tokio::try_join!(closed, opened)?;
+    let ((closed, is_told), opened) = tokio::try_join!(closed, opened)?;
     Ok(Ports {
         router: Some(router),
         without_browsers: closed[0],
         turned_off: closed[1],
+        is_told: is_told && opened.is_told,
         ..opened
     })
 }
@@ -149,6 +155,11 @@ impl Publisher {
         sleep(OUTAGE).await;
         restore(&self.node.device, HOME).await?;
         let reopened_ms = self.until_open().await?;
+        let is_told = [
+            "asks your router to open one",
+            "your router opened UDP port",
+        ];
+        let is_told = is_told.iter().all(|text| self.node.told(text));
         self.node.interrupt().await?;
         if self.router == Access::Pcp {
             sleep(LIFETIME + Duration::from_secs(1)).await;
@@ -157,6 +168,7 @@ impl Publisher {
             opened_ms,
             after_a_while,
             reopened_ms,
+            is_told,
             after_the_end: self.open_ports()?,
             ..Ports::default()
         })

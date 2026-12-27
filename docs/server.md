@@ -69,11 +69,11 @@ rest. After a change: `sudo systemctl restart galt-server`. Nobody who watches n
 ## Use it
 
 ```sh
-galt publish --rtmp --server live.example.org --browsers
+galt publish --server live.example.org
 ```
 
 The link that this prints names the server, so whoever watches with `galt` needs nothing else. It also prints an address
-like `https://live.example.org/#...` for browsers.
+like `https://live.example.org/#...` for browsers, and serves them, unless it gets `--no-browsers`.
 
 `--server` can be given up to three times, and then there is one such address for each. A broadcast goes on when one of
 them fails. For the page to know the others too, each server names them in its configuration:

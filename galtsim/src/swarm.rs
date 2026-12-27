@@ -305,10 +305,15 @@ impl Node {
                 command
             }
         };
-        command
-            .args(args)
-            .arg("--no-offload")
-            .args(["--log", "/dev/stdout"]);
+        command.args(args);
+        // Each publisher is another channel, and has a signal of its own if nothing else is to stream.
+        if args.first() == Some(&"publish") {
+            command.arg("--new-channel");
+            if !args.iter().any(|arg| arg.starts_with("--rtmp")) {
+                command.arg("--test-signal");
+            }
+        }
+        command.arg("--no-offload").args(["--log", "/dev/stdout"]);
         command
             .env("RUST_LOG", "warn,galtcli=debug")
             .stdin(Stdio::null())
@@ -327,8 +332,8 @@ impl Node {
     pub async fn link(&self) -> anyhow::Result<String> {
         let printed = timeout(Duration::from_secs(15), async {
             loop {
-                if let Some((link, _)) = self.stdout.text().split_once('\n') {
-                    return link.to_owned();
+                if let Some(link) = self.line(|line| line.starts_with("galt:")) {
+                    return link;
                 }
                 sleep(Duration::from_millis(10)).await;
             }
@@ -336,26 +341,24 @@ impl Node {
         printed.await.context("the publisher printed no link")
     }
 
-    /// The line for browsers, once there is one.
+    /// What a link for browsers has behind the address of its page.
     pub async fn web_link(&self) -> anyhow::Result<String> {
         let printed = timeout(Duration::from_secs(15), async {
             loop {
-                let text = self.stdout.text();
-                let mut lines = text
-                    .split_inclusive('\n')
-                    .filter(|line| line.ends_with('\n'));
-                if let Some(link) = lines.find_map(|line| line.strip_prefix("for browsers: ")) {
-                    // What comes before is the address of a page.
-                    let link = link.trim();
-                    return link
-                        .rsplit_once('#')
-                        .map_or(link, |(_, link)| link)
-                        .to_owned();
+                if let Some(link) = self.line(|line| line.contains('#')) {
+                    return link.rsplit('#').next().unwrap_or_default().to_owned();
                 }
                 sleep(Duration::from_millis(10)).await;
             }
         });
         printed.await.context("a gateway printed no link")
+    }
+
+    fn line(&self, is_it: impl Fn(&str) -> bool) -> Option<String> {
+        let text = self.stdout.text();
+        let mut lines = text.split_inclusive('\n');
+        let line = lines.find(|line| line.ends_with('\n') && is_it(line))?;
+        Some(line.trim().to_owned())
     }
 
     /// What to enter in OBS, once the publisher listens.
@@ -451,6 +454,11 @@ impl Node {
             self.process = None;
         }
         Ok(())
+    }
+
+    /// Whether it told its user this.
+    pub fn told(&self, text: &str) -> bool {
+        self.stderr.text().contains(text)
     }
 
     /// How often a relay connected it to another node.

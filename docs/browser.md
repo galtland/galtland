@@ -13,21 +13,22 @@ The words of [the swarm](swarm.md#terms) apply here too. In addition:
 
 ## Try it
 
-A gateway is any `galt` node with `--browsers`, the publisher included:
+A gateway is any `galt` node with `--browsers`, the publisher included. One that names a server is one by itself, unless
+it gets `--no-browsers`:
 
 ```sh
-cargo run --release --bin galt -- publish --rtmp --browsers=2
-cargo run --release --bin galt -- relay 'galt:...' --upload-kbit 60000 --browsers
+galt publish --server live.example.org
+galt relay 'galt:...' --upload-kbit 60000 --browsers
 ```
 
-Each prints a line `for browsers: ...` with a link. With `--server`, that is the whole address of the page on [a server
-of your own](server.md). Otherwise build the page and serve the folder with any web server:
+With `--server`, each prints the whole address of the page on [a server of your own](server.md). Without it, `--browsers`
+prints what belongs behind the address of the page, `#...`. Then build the page and serve the folder with any web server:
 
 ```sh
 scripts/build-page.sh             # writes target/page
 ```
 
-Open the page and paste the link, or open `http://localhost:PORT/#LINK`. Browsers send what follows the `#` to nobody.
+Open `http://localhost:PORT/#...`. Browsers send what follows the `#` to nobody.
 On any host but `localhost` the page needs HTTPS.
 
 - `--browsers=N` serves N browsers at most, and never more than 32. A browser takes one of the node's slots.
@@ -35,7 +36,7 @@ On any host but `localhost` the page needs HTTPS.
   later still get one, and a browser goes elsewhere for each, so that the tree can still grow.
 - `--browsers=0` serves none and only tells browsers of gateways. That is the right choice for a publisher with little
   upload.
-- Without the option a node does not offer the protocol for browsers at all, and asks its router for nothing.
+- Without browsers a node does not offer the protocol for browsers at all, and asks its router for nothing.
 
 ### Settings of the page
 
@@ -463,7 +464,7 @@ of 3 runs:
 | NAT-PMP | 1.6 / 1.6 | 12.5 / 14.0 |
 | PCP | 5.2 / 5.2 | 3.1 / 3.1 |
 
-Without `--browsers`, and with `--no-port-mapping`, no port was ever opened. Nor was one left at the end.
+Without browsers, and with `--no-port-mapping`, no port was ever opened. Nor was one left at the end.
 
 ### Cost in a browser
 
@@ -519,7 +520,7 @@ What they showed, beside mistakes in the scenarios themselves:
 
 ### What it costs `galt`
 
-A node without `--browsers` offers no protocol for browsers, opens no socket for them and asks no router for anything.
+A node that serves no browsers offers no protocol for browsers, opens no socket for them and asks no router for anything.
 The program itself grew:
 
 | `galt` | Before browsers | Now |

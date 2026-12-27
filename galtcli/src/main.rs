@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod guide;
+
 use std::cell::RefCell;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -15,7 +17,7 @@ use galtcli::browsers::{self, Router};
 use galtcli::cache::LiveCache;
 use galtcli::line::{MAX_BROWSERS, Upload};
 use galtcli::log::Log;
-use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
+use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us, reach};
 use galtcli::node::{self, Config, MEDIA_TRACK, Observed};
 use galtcli::play::{self, Queue};
 use galtcli::publish::{Publisher, Signal, forward, generate};
@@ -25,14 +27,17 @@ use galtcli::{channel, ingest};
 use galtcore::browser::{Gateway, WebLink};
 use galtcore::frame::Frame;
 use galtcore::id::{PeerId, Track};
-use galtcore::link::{Candidate, Link, MAX_SERVERS, is_server};
-use iroh::{Endpoint, RelayUrl};
+use galtcore::link::{Candidate, Link, MAX_SERVERS, copy_takes, is_server};
+use galtcore::wire::Reach;
+use iroh::{Endpoint, RelayUrl, Watcher};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+use crate::guide::Guide;
 
 /// Says which commit it is, if whoever built it did.
 const VERSION: &str = match option_env!("GALT_VERSION") {
@@ -50,7 +55,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Publish from OBS with --rtmp, or else a generated test signal, and print the link to share.
+    /// Stream from OBS, or another program that sends RTMP. Says what to enter there, and prints the links to share.
     Publish(Publish),
     /// Play a broadcast in a window, and pass it on to others if there is upload to give.
     Play(Watch),
@@ -62,19 +67,29 @@ enum Command {
 
 #[derive(Args)]
 struct Publish {
-    /// Channel key file, created if missing. Without it the channel is new every time.
-    #[arg(long)]
+    /// Channel key file, created if missing. The key of OBS follows from it. Without this, it is
+    /// ~/.local/share/galtland/channel.key
+    #[arg(long, value_name = "FILE")]
     key: Option<PathBuf>,
-    /// Wait here for OBS, or another program that sends RTMP. Without an address, only this computer can connect.
-    /// RTMP is not encrypted: give another address only in a network you trust.
+    /// Take a channel that exists only until `galt` stops, and keep no key.
+    #[arg(long, conflicts_with = "key")]
+    new_channel: bool,
+    /// Wait here for OBS. By default, only programs on this computer can connect. RTMP is not encrypted: give another
+    /// address only in a network you trust.
     #[arg(long, value_name = "ADDRESS:PORT", num_args = 0..=1, require_equals = true)]
-    #[arg(default_missing_value = "127.0.0.1:1935")]
-    rtmp: Option<SocketAddr>,
+    #[arg(
+        default_value = "127.0.0.1:1935",
+        default_missing_value = "127.0.0.1:1935"
+    )]
+    rtmp: SocketAddr,
+    /// Send a generated signal without a picture instead, to test how it arrives.
+    #[arg(long, conflicts_with = "rtmp")]
+    test_signal: bool,
     /// Bits per second of the stream, video and audio together. It tells how many viewers fit in an upload.
     #[arg(long, default_value_t = 4_000_000)]
     bitrate: u32,
     /// Of the test signal.
-    #[arg(long, default_value_t = 30, conflicts_with = "rtmp")]
+    #[arg(long, default_value_t = 30, requires = "test_signal")]
     frames_per_second: u32,
     /// Stop after this many seconds. Without it, publish until interrupted.
     #[arg(long)]
@@ -83,6 +98,9 @@ struct Publish {
     /// the line turns out to carry less.
     #[arg(long)]
     upload_kbit: Option<u32>,
+    /// Serve no web browsers. By default they are served if a server has the page for them, as with --browsers.
+    #[arg(long, conflicts_with = "browsers")]
+    no_browsers: bool,
     #[command(flatten)]
     node: Node,
 }
@@ -146,6 +164,13 @@ struct Node {
     log: Option<PathBuf>,
 }
 
+/// RELEASE: the server that a publisher uses who names none, once one runs in public. Until then, the public relays of
+/// the iroh project introduce viewers, and there is no page for browsers.
+const PUBLIC_SERVER: Option<&str> = None;
+
+/// What a node gives if nobody says how much.
+const USUAL_KBIT: u32 = 12_000;
+
 /// Reads the name of a server.
 fn server(name: &str) -> Result<String, &'static str> {
     if !is_server(name) {
@@ -192,8 +217,6 @@ impl Node {
 
     /// What there is for nodes and for browsers. `told` is what the user gives, if they said so.
     fn upload(&self, link: &Link, told: Option<u32>) -> anyhow::Result<Arc<Upload>> {
-        const USUAL_KBIT: u32 = 12_000;
-
         let slots = link.slots(told.unwrap_or(USUAL_KBIT));
         let fixed = match self.browsers {
             None => Some((slots, 0)),
@@ -241,26 +264,6 @@ async fn run_node(
         router,
         spoil: None,
     };
-    let own = Gateway {
-        peer: PeerId(*endpoint.id().as_bytes()),
-        relay: home_relay(endpoint),
-    };
-    let root = config.root.as_ref().map(|root| Gateway {
-        peer: root.peer,
-        relay: root.relay,
-    });
-    let link = WebLink {
-        channel: config.track.channel,
-        broadcast: config.track.broadcast,
-        gateways: [own].into_iter().chain(root).collect(),
-    };
-    // Each server has the page, so that people can take another one if theirs is gone.
-    for server in &args.servers {
-        println!("for browsers: https://{server}/#{link}");
-    }
-    if args.servers.is_empty() {
-        println!("for browsers: {link}");
-    }
     let mut serving = pin!(browsers::run(endpoint, gateway, cache.clone(), received));
     let mut node = pin!(node::run(endpoint, config, cache, observe));
     tokio::select! {
@@ -275,18 +278,50 @@ async fn run_node(
     Ok(())
 }
 
+/// Links for browsers that want the stream from this node: one for each server that has the page, so that people can take
+/// another one if theirs is gone. Without a server, what belongs behind the address of a page.
+fn pages(
+    endpoint: &Endpoint,
+    track: Track,
+    root: Option<&Candidate>,
+    servers: &[String],
+) -> Vec<String> {
+    let own = Gateway {
+        peer: PeerId(*endpoint.id().as_bytes()),
+        relay: home_relay(endpoint),
+    };
+    let root = root.map(|root| Gateway {
+        peer: root.peer,
+        relay: root.relay,
+    });
+    let link = WebLink {
+        channel: track.channel,
+        broadcast: track.broadcast,
+        gateways: [own].into_iter().chain(root).collect(),
+    };
+    if servers.is_empty() {
+        return vec![format!("#{link}")];
+    }
+    let page = |server| format!("https://{server}/#{link}");
+    servers.iter().map(page).collect()
+}
+
 /// How long to wait for a relay before printing a link, which has to say where to ask for this node.
 const LOCATE: Duration = Duration::from_secs(10);
 
 // The work fits easily, and waking threads for every packet costs more than it does.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,galtcli=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .init();
+    let log = tracing_subscriber::fmt().with_writer(io::stderr);
+    if let Ok(filter) = EnvFilter::try_from_default_env() {
+        log.with_env_filter(filter).init();
+    } else {
+        // For people.
+        log.with_env_filter("warn,galtcli=info")
+            .with_target(false)
+            .without_time()
+            .init();
+    }
     match Cli::parse().command {
         Command::Publish(args) => run_publish(args).await,
         Command::Play(args) => run_play(args).await,
@@ -369,28 +404,53 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
 
     let Publish {
         key,
+        new_channel,
         rtmp,
+        test_signal,
         bitrate,
         frames_per_second,
         seconds,
         upload_kbit,
-        node,
+        no_browsers,
+        mut node,
     } = args;
     let signal = Signal::new(bitrate, frames_per_second)?;
-    let log = RefCell::new(Log::create(node.log.as_deref())?);
-    let (key, broadcast) = channel::open(key.as_deref())?;
-    let listener = match rtmp {
-        Some(addr) => Some(TcpListener::bind(addr).await.with_context(|| {
-            format!(
-                "could not listen on {addr}. Is another program there? Try --rtmp=127.0.0.1:1936"
-            )
-        })?),
-        None => None,
-    };
+    if let Some(told) = upload_kbit {
+        let takes = copy_takes(bitrate).div_ceil(1000);
+        anyhow::ensure!(
+            u64::from(told) >= takes,
+            "an upload of {told} kbit/s is too small for this stream: a single viewer takes {takes}. Give a lower \
+             --bitrate, and enter it in OBS too"
+        );
+    }
+    if node.servers.is_empty() && node.relays.is_empty() && !node.no_relay {
+        node.servers
+            .extend(PUBLIC_SERVER.into_iter().map(str::to_owned));
+    }
+    if !no_browsers && !node.servers.is_empty() {
+        node.browsers.get_or_insert(None);
+    }
     anyhow::ensure!(
         node.servers.len() <= MAX_SERVERS,
         "a link has room for {MAX_SERVERS} servers"
     );
+    let log = RefCell::new(Log::create(node.log.as_deref())?);
+    let listener = if test_signal {
+        None
+    } else {
+        Some(TcpListener::bind(rtmp).await.with_context(|| {
+            format!(
+                "could not wait for OBS on {rtmp}. Does another galt run, or another program for streams? Take another \
+                 port with --rtmp=127.0.0.1:1936"
+            )
+        })?)
+    };
+    let key_file = match key {
+        _ if new_channel => None,
+        Some(file) => Some(file),
+        None => Some(channel::usual_file()?),
+    };
+    let (key, broadcast) = channel::open(key_file.as_deref())?;
     let track = Track {
         channel: key.id(),
         broadcast,
@@ -399,11 +459,22 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let net = node.net(bitrate)?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
-    if !relays.is_empty()
-        && timeout(LOCATE, is_located(&endpoint)).await.is_err()
-        && home_relay(&endpoint).is_none()
-    {
-        warn!("no relay answers. Viewers on other networks may not reach this link");
+    if !relays.is_empty() {
+        eprintln!("Finding out how others can reach this computer. This takes up to 10 seconds.");
+        if timeout(LOCATE, is_located(&endpoint)).await.is_err() && home_relay(&endpoint).is_none()
+        {
+            warn!(
+                "no server that introduces viewers answers. Is this computer online? People on other networks may not \
+                 get the stream"
+            );
+        }
+    }
+    let report = endpoint.net_report().get();
+    if report.is_some_and(|report| reach(&report) == Reach::Confined) {
+        warn!(
+            "this network lets in only people whose own network is open, as some mobile and company networks do. If others \
+             cannot watch, try another connection"
+        );
     }
     let addrs = endpoint.addr().ip_addrs().copied().collect();
     let link = Link {
@@ -419,27 +490,25 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     };
     let upload = node.upload(&link, upload_kbit)?;
     let router = node.router();
-    println!("{link}");
-    let source = match listener {
-        None => None,
-        Some(listener) => {
-            let stream_key = HEXLOWER.encode(&key.derive(STREAM_KEY)[..16]);
-            let addr = listener.local_addr()?;
-            let host = if addr.ip().is_unspecified() {
-                "ADDRESS-OF-THIS-COMPUTER".into()
-            } else {
-                addr.ip().to_string()
-            };
-            eprintln!(
-                "\nShare the link above. To watch: galt play LINK\n\nIn OBS, open Settings > Stream and set\n  \
-                 Service:    Custom...\n  Server:     rtmp://{host}:{}/live\n  Stream Key: {stream_key}\n\
-                 Then open Settings > Output, choose the Output Mode Advanced, and set Keyframe Interval to 1 s.\n\
-                 Press Start Streaming. The link stays valid when OBS stops and starts again.\n",
-                addr.port()
-            );
-            Some((listener, stream_key))
-        }
+    let stream_key = HEXLOWER.encode(&key.derive(STREAM_KEY)[..16]);
+    let source = listener.map(|listener| (listener, stream_key));
+    let obs = source
+        .as_ref()
+        .map(|(listener, key)| Ok::<_, io::Error>((listener.local_addr()?, key.clone())));
+    let guide = Guide {
+        link: &link,
+        pages: &match node.browsers {
+            Some(_) => pages(&endpoint, track, None, &node.servers),
+            None => Vec::new(),
+        },
+        servers: &node.servers,
+        asks_public_relays: !node.no_relay && node.servers.is_empty() && node.relays.is_empty(),
+        obs: obs.transpose()?,
+        key_file,
+        upload_kbit: upload_kbit.unwrap_or(USUAL_KBIT),
+        asks_router: router.is_some(),
     };
+    guide.print();
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -515,6 +584,12 @@ async fn follow(
         broadcast: link.broadcast,
         track: MEDIA_TRACK,
     };
+    if node.browsers.is_some() {
+        eprintln!("For browsers that watch through this node:");
+        for page in pages(&endpoint, track, Some(&link.root), &node.servers) {
+            println!("{page}");
+        }
+    }
     let config = Config {
         relays,
         upload,

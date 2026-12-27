@@ -1,11 +1,11 @@
 # Media
 
-What `galt publish --rtmp` takes in, how the frames carry it, and how `galt play` shows it. How frames travel is in
+What `galt publish` takes in, how the frames carry it, and how `galt play` shows it. How frames travel is in
 [swarm.md](swarm.md).
 
 ## What is taken in
 
-`galt publish --rtmp` waits for OBS or another program that sends RTMP. It takes H.264 video and AAC audio and passes
+`galt publish` waits for OBS or another program that sends RTMP. It takes H.264 video and AAC audio and passes
 them on as they are. Nothing is encoded again. Everything else is refused, and the message names it.
 
 | Taken | Limit |
@@ -22,7 +22,8 @@ Output, Output Mode "Advanced", Streaming, "Keyframe Interval" 1 s. In Simple mo
 `keyint=30`.
 
 **Who can send.** The listener is at `127.0.0.1:1935` unless another address is given, and always wants the stream key.
-The key follows from the channel's key, which it does not give away, so with `--key FILE` it stays the same. One program
+The key follows from the channel's key, which it does not give away, so it stays the same as long as that is kept, by default in
+`~/.local/share/galtland`. One program
 can send at a time. A stranger has 5 seconds to show the key, and at most 8 connections are open at once. RTMP is not
 encrypted: anyone on the way can read the key, so give another address only in a network you trust.
 

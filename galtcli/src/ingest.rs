@@ -34,9 +34,11 @@ const KEY_TOLERANCE_MS: u32 = 100;
 pub enum Refused {
     #[error(transparent)]
     Rtmp(#[from] RtmpError),
-    #[error("the stream key is wrong")]
+    #[error(
+        "the stream key is wrong. Copy the one that galt shows into OBS, under Settings > Stream"
+    )]
     Key,
-    #[error("another program is streaming already")]
+    #[error("another program is streaming already. Stop that one first")]
     Busy,
     #[error(
         "the video is {0}, but only H.264 is supported. In OBS, choose an H.264 (x264) encoder"

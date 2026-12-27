@@ -94,13 +94,17 @@ impl Link {
 
 /// How many copies of a stream an upload carries. Both in bits per second.
 pub fn slots(bitrate: u32, upload: u64) -> u8 {
+    u8::try_from(upload / copy_takes(bitrate)).unwrap_or(u8::MAX)
+}
+
+/// The upload that one copy of a stream needs, in bits per second.
+pub fn copy_takes(bitrate: u32) -> u64 {
     /// One copy costs about 1.08 times its payload on the wire. The rest is room for resends and catching up.
     const COPY_PERCENT: u64 = 120;
     /// What each child costs however small the stream is: heartbeats, acknowledgements, and tests of other paths.
     const CHILD: u64 = 60_000;
 
-    let copy = u64::from(bitrate) * COPY_PERCENT / 100 + CHILD;
-    u8::try_from(upload / copy).unwrap_or(u8::MAX)
+    u64::from(bitrate) * COPY_PERCENT / 100 + CHILD
 }
 
 impl fmt::Display for Link {

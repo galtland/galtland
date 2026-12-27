@@ -57,7 +57,7 @@ pub async fn run(
         broadcast: track.broadcast,
         gateways: vec![own],
     };
-    println!("for browsers: {link}");
+    println!("#{link}");
     let (connections, received) = mpsc::channel(16);
     let node = node::Config {
         relays: relays.clone(),
