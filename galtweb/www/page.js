@@ -12,6 +12,7 @@ const TROUBLES = {
   noAnswer: "Nobody who passes this broadcast on answers. Perhaps it is over, or this device has no internet. Still trying…",
   full: "Everybody who passes this broadcast on is busy. Waiting for a free place…",
   noPath: "This network does not let the broadcast through. Another one may, for example mobile data instead of this Wi-Fi. Still trying…",
+  noAddress: "This browser finds no address for a direct connection, by which the broadcast comes. Look for WebRTC in its settings, or try another browser or network. Still trying…",
   wrongClock: "This device's clock seems to be wrong. Set the time and try again.",
   tooSlow: "Your connection is too slow for this broadcast, or whoever passes it on is.",
 };
@@ -98,9 +99,15 @@ class Session {
     this.shownAt = video.currentTime;
     if (isMoving || this.isPaused || !$("begin").hidden) this.stoppedAt = now;
     if (now < this.stoppedAt + STOPPED_MS) show("");
-    else show(TROUBLES[state.trouble] ?? (state.frames ? "Waiting for the broadcast…" : "Looking for the broadcast…"));
+    else show(TROUBLES[this.#trouble()] ?? (state.frames ? "Waiting for the broadcast…" : "Looking for the broadcast…"));
     const publishedMs = state.publishedMs(video.currentTime * 1000);
     $("live").textContent = isMoving && publishedMs ? `Live, ${Math.max(0, (now - publishedMs) / 1000).toFixed(1)} s ago` : "";
+  }
+
+  #trouble() {
+    const { trouble } = this.watching.state;
+    // Another network alone may not help.
+    return trouble === "noPath" && this.watching.hasNoAddress() ? "noAddress" : trouble;
   }
 
   isSilent() {

@@ -19,6 +19,8 @@ export async function watch(link, { relays, stun }, changed) {
   const connections = new Map();
   // Those that a gateway named last. They matter if the settings name none, or none that answers.
   let helpers = [];
+  // Whether this browser found no address of its own at the last try. Some never do, so that nobody learns it.
+  let hasNoAddress = false;
   let timer;
   let dueAt = Infinity;
 
@@ -95,7 +97,12 @@ export async function watch(link, { relays, stun }, changed) {
     const greeting = meeting.then(() => talk.hello(Date.now()));
     let offered;
     const isOffered = new Promise((resolve) => (offered = resolve));
+    let hasAddress = false;
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === "complete") hasNoAddress = !hasAddress;
+    };
     pc.onicecandidate = async ({ candidate }) => {
+      hasAddress ||= Boolean(candidate?.candidate);
       await isOffered;
       // The talk is over if the connection is there by now.
       if (candidate?.candidate) await talk.address(candidate.candidate).catch(() => {});
@@ -123,6 +130,7 @@ export async function watch(link, { relays, stun }, changed) {
   tick();
   return {
     state,
+    hasNoAddress: () => hasNoAddress,
     stop() {
       state.rest();
       run();
