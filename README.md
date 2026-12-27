@@ -138,7 +138,6 @@ scripts/sim.sh web-server  # two servers of our own, killed in turn while people
 scripts/sim.sh server-crowd # 200 viewers come to a server within a minute
 scripts/sim.sh server-abuse # somebody sends media through a server, and floods a node with introductions
 nix flake check            # sets the server up on virtual machines, updates it and goes back
-scripts/check-arm64.sh     # builds galt for 64-bit ARM Linux
 ```
 
 Those with browsers fetch Chromium and Firefox from nixpkgs first. `web-pairs` takes four minutes, and the others up to

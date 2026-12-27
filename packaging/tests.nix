@@ -2,9 +2,10 @@
 
 # Sets the server up on clean virtual machines, updates it and goes back. They have no internet: Nix gives none to its
 # builds. A test authority stands in for Let's Encrypt, and a file for DNS.
-{ pkgs, server, self }:
+{ pkgs, packaged, self }:
 let
   inherit (pkgs) lib;
+  inherit (packaged) server server-archive;
   host = "live.example.org";
   certificates = "${pkgs.path}/nixos/tests/common/acme/server";
   authority = "${certificates}/ca.cert.pem";
@@ -22,7 +23,7 @@ let
   });
 
   # Another version, as far as anybody can tell.
-  next = server.server.overrideAttrs { GALT_SERVER_VERSION = "next"; };
+  next = server.overrideAttrs { GALT_SERVER_VERSION = "next"; };
 
   debian = pkgs.fetchurl {
     url = "https://cloud.debian.org/images/cloud/bookworm/20261217-2695/debian-12-generic-amd64-20261217-2695.qcow2";
@@ -31,7 +32,7 @@ let
   # What is copied to the machine.
   copied = pkgs.runCommand "copied" { } ''
     mkdir -p $out/broken
-    cp ${server.archive} $out/galt-server.tar.gz
+    cp ${server-archive} $out/galt-server.tar.gz
     cp -r ${next} $out/next
     cp ${../packaging}/galt-server.* ${../packaging}/install.sh $out/broken
     cat >$out/broken/galt-server <<'END'
@@ -117,17 +118,17 @@ in
       authority.start()
       authority.wait_for_open_port(14000)
       server.start()
-      version("${server.server.version}")
+      version("${server.version}")
       kept = "sha256sum /var/lib/galt-server/*"
       before = server.succeed(kept)
       # From another computer, so through the firewall.
       authority.succeed("curl -sf --cacert ${authority} https://acme.test:15000/roots/0 >root.pem")
-      authority.succeed("${server.server}/galt-server check ${host} --authority root.pem >&2")
+      authority.succeed("${server}/galt-server check ${host} --authority root.pem >&2")
       server.succeed("/run/current-system/specialisation/next/bin/switch-to-configuration test")
       version("next")
       # The system from the start is the one before.
       server.succeed("/run/booted-system/bin/switch-to-configuration test")
-      version("${server.server.version}")
+      version("${server.version}")
       assert server.succeed(kept) == before
     '';
   };

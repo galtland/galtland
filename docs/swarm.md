@@ -510,8 +510,8 @@ This does not show whether two rules above work. Without the rule for another ne
 iroh reports a dead path as well. Small cases show both: a test of the decision logic takes all connections from a node
 and expects it to ask its old parent, and in `vanish` a build that does not notice silence fails.
 
-`galt` builds for 64-bit ARM Linux with `scripts/check-arm64.sh`, which is not part of `scripts/ci-local.sh`. It was not
-run on such a machine.
+`galt` also builds for 64-bit ARM Linux (`nix build .#galt`). That program published to one on another processor, but only
+in an emulator: it was not run on such a machine.
 
 ### Real home networks
 

@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Builds galt-server and its page.
+# Builds galt, and galt-server with its page.
 { pkgs, rust, web, version }:
 let
   inherit (pkgs) lib;
-  target = "x86_64-unknown-linux-musl";
   source = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -15,6 +14,7 @@ let
       ../galtserver
       ../galtsim
       ../galtweb
+      ../LICENSE
       ../scripts/build-page.sh
       ./galt-server.service
       ./galt-server.toml
@@ -40,26 +40,58 @@ let
     buildPhase = "sh scripts/build-page.sh $out";
     dontInstall = true;
   });
-  server = pkgs.stdenv.mkDerivation (common // {
+  headers = arch: pkgs.runCommand "musl-headers-${arch}" { } ''
+    tar -xf ${pkgs.musl.src} --strip-components=1
+    make install-headers ARCH=${arch} prefix=$out
+  '';
+  # Rust brings its own musl and linker, and only the few parts in C need a compiler for the other end. The programs then
+  # run on any Linux.
+  program = arch: extra: pkgs.stdenv.mkDerivation (common // rec {
+    target = "${arch}-unknown-linux-musl";
+    nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook pkgs.llvmPackages_18.clang-unwrapped pkgs.llvmPackages_18.llvm ];
+    "CC_${arch}_unknown_linux_musl" = "clang";
+    "CFLAGS_${arch}_unknown_linux_musl" =
+      "-nostdlibinc -isystem ${headers arch}/include -resource-dir ${pkgs.llvmPackages_18.libclang.lib}/lib/clang/18";
+    "AR_${arch}_unknown_linux_musl" = "llvm-ar";
+    "CARGO_TARGET_${lib.toUpper arch}_UNKNOWN_LINUX_MUSL_LINKER" = "rust-lld";
+    buildPhase = "cargo build --locked --release -p ${extra.package} --target ${target}";
+  } // removeAttrs extra [ "package" ]);
+  server = program "x86_64" {
+    package = "galtserver";
     pname = "galt-server";
-    nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook ];
-    # Rust brings its own musl, and only the few parts in C need this. The program then runs on any Linux.
-    CC_x86_64_unknown_linux_musl = "${pkgs.musl.dev}/bin/musl-gcc";
     GALT_SERVER_VERSION = version;
-    buildPhase = "cargo build --locked --release -p galtserver --target ${target}";
     installPhase = ''
       mkdir -p $out
-      cp target/${target}/release/galt-server packaging/* $out
-      strip $out/galt-server
+      cp target/x86_64-unknown-linux-musl/release/galt-server packaging/galt-server.* packaging/install.sh $out
+      llvm-strip $out/galt-server
       cp -r ${page} $out/page
     '';
-  });
+  };
+  archive = name: from: pkgs.runCommand "${name}.tar.gz" { } ''
+    cp -r ${from} ${lib.getName from}
+    chmod -R u+w ${lib.getName from}
+    tar -czf $out --sort=name --mtime=@1 --owner=0 --group=0 ${lib.getName from}
+  '';
+  galt = arch: program arch {
+    package = "galtcli";
+    pname = "galt";
+    GALT_VERSION = version;
+    installPhase = ''
+      mkdir -p $out
+      cp target/${arch}-unknown-linux-musl/release/galt LICENSE $out
+      llvm-strip $out/galt
+    '';
+  };
+  x86_64 = galt "x86_64";
+  aarch64 = galt "aarch64";
 in
 {
   inherit server;
-  archive = pkgs.runCommand "galt-server-${version}.tar.gz" { } ''
-    cp -r ${server} galt-server
-    chmod -R u+w galt-server
-    tar -czf $out --sort=name --mtime=@1 --owner=0 --group=0 galt-server
+  server-archive = archive "galt-server-${version}" server;
+  # What people download, one for each kind of processor.
+  galt = pkgs.runCommand "galt-${version}" { } ''
+    mkdir $out
+    cp ${archive "galt" x86_64} $out/galt-x86_64-linux.tar.gz
+    cp ${archive "galt" aarch64} $out/galt-aarch64-linux.tar.gz
   '';
 }

@@ -34,9 +34,15 @@ use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Says which commit it is, if whoever built it did.
+const VERSION: &str = match option_env!("GALT_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// Experimental peer-to-peer live streaming.
 #[derive(Parser)]
-#[command(name = "galt", version)]
+#[command(name = "galt", version = VERSION)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

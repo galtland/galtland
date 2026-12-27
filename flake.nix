@@ -15,9 +15,8 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; overlays = [ (import rust-overlay) ]; };
       rust = pkgs.rust-bin.stable."1.96.0".default.override {
-        targets = [ "wasm32-unknown-unknown" "x86_64-unknown-linux-musl" ];
+        targets = [ "wasm32-unknown-unknown" "x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl" ];
       };
-      arm64 = pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc;
       # rustfmt.toml uses options that only nightly rustfmt honours. Only the formatter is nightly.
       nightlyRustfmt = pkgs.rust-bin.nightly."2026-05-25".rustfmt;
       # Has to match the version in Cargo.lock, and nixpkgs has another one.
@@ -49,17 +48,19 @@
       # What is not a commit gets a name that changes with the content, so that no two builds share one.
       content = builtins.substring 0 8 (builtins.hashString "sha256" self.narHash);
       version = self.shortRev or "${self.dirtyShortRev or "unknown"}-${content}";
-      server = import ./packaging { inherit pkgs rust web; inherit version; };
+      packaged = import ./packaging { inherit pkgs rust web; inherit version; };
     in
     {
       packages.${system} = {
         # The server as a folder: the program, the page, the unit, a configuration to begin with, and what installs them.
-        inherit (server) server;
+        inherit (packaged) server;
         # The same for a computer without Nix.
-        server-archive = server.archive;
+        inherit (packaged) server-archive;
+        # The files that people download to stream and to watch.
+        inherit (packaged) galt;
       };
       nixosModules.server = import ./packaging/nixos.nix self;
-      checks.${system} = import ./packaging/tests.nix { inherit pkgs server self; };
+      checks.${system} = import ./packaging/tests.nix { inherit pkgs packaged self; };
       devShells.${system} = {
         default = pkgs.mkShell {
           # iproute2 (tc) and nftables shape the simulated links. mpv is what `galt play` runs, and ffmpeg is a source.
@@ -72,12 +73,6 @@
         browsers = web.overrideAttrs (shell: {
           nativeBuildInputs = shell.nativeBuildInputs ++ [ pkgs.iproute2 pkgs.nftables pkgs.chromium pkgs.firefox pkgs.nss.tools pkgs.pulseaudio miniupnpd pkgs.conntrack-tools ];
         });
-        # Builds for 64-bit ARM Linux. A shell of its own, since the cross compiler is large.
-        arm64 = pkgs.mkShell {
-          packages = [ (rust.override { targets = [ "aarch64-unknown-linux-gnu" ]; }) arm64 ];
-          CC_aarch64_unknown_linux_gnu = "${arm64.targetPrefix}cc";
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${arm64.targetPrefix}cc";
-        };
       };
     };
 }
