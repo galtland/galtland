@@ -141,8 +141,8 @@ browser or a player. They show how late the bytes arrive, compared to when they 
 | 330 ms there and back, loses everything for 0.8 s every 10 s | up to 2.5 s late | up to 2.3 s |
 | 330 ms there and back, loses 1.5% | up to 0.9 s late | up to 1.2 s |
 
-If too little arrives in time, the page finds out within 8 to 16 seconds, stops, and says "Your connection is too slow for this broadcast, or whoever passes it on is." Then it downloads nothing
-until somebody presses "Try again". There is one quality, so it has nothing smaller to offer.
+If too little arrives in time, the page finds out within 8 to 16 seconds, stops, and says "Your connection is too slow
+for this broadcast, or whoever passes it on is." Then it downloads nothing until somebody presses "Try again". There is one quality, so it has nothing smaller to offer.
 
 ### Leaving and finding
 
@@ -639,8 +639,11 @@ A browser on a network with only IPv6 cannot watch now, unless its provider tran
 
 ## What was not tested
 
-- **Only one real phone**, with Android, for less than a minute on 2026-12-27, and no battery. Chrome played over mobile
-  data, about nine seconds behind, which was before [long routes](#a-connection-that-is-too-slow) got a larger window.
+- **Only one real phone**, with Android, for about ten minutes on 2026-12-27, and no battery. With version 0.1.1 Chrome
+  played over mobile data for 20 seconds, about nine seconds behind. With versions in between the page gave up after 25 and
+  99 seconds. Since the [last changes](#a-connection-that-is-too-slow) it played for four and a half minutes, until it was
+  closed. The line held packets back for 0.25 to 0.7 seconds 28 times, and nothing was repeated for that. The publisher
+  measured this. How far behind the picture was is not known.
   On the Wi-Fi of the publisher no packet of Chrome arrived there, though others did. Vanadium showed nothing on any
   network. It is said to block direct connections unless told otherwise, and Chromium with that setting fails in the
   same way.

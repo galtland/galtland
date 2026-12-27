@@ -17,7 +17,8 @@ Every picture is signed, so nobody on the way can change your stream.
 - A browser that blocks direct connections shows nothing. Vanadium on GrapheneOS seems to, unless its settings allow
   them.
 - Most of what is known about it was measured on a simulated network. Over the real internet it was tried only between one
-  home and a computer in a data centre, and for a few minutes on one phone. **Two homes, each behind its own router, have not been tried yet.**
+  home and a computer in a data centre, and for a few minutes on one phone. **Two homes, each behind its own router, have
+  not been tried yet.**
 
 ## Download
 
