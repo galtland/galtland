@@ -20,7 +20,7 @@ use crate::link::InvalidLink;
 use crate::receive::{GROUP_WINDOW, PartReader, Violation};
 use crate::wire::{Reader, encode_addrs, encode_relay};
 
-pub const ALPN: &[u8] = b"galtland/browser/1";
+pub const ALPN: &[u8] = b"galtland/browser/2";
 /// Longest message on the data channel. Every browser takes this much.
 pub const MAX_CHUNK: usize = 16 * 1024;
 /// How much a gateway sends before the browser confirms any of it. A page that cannot keep up would otherwise pile it up
@@ -64,7 +64,9 @@ pub struct Description {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     Hello(Track),
-    Offer(Description),
+    /// With `true`, the gateway sends the stream from where it sees fit as soon as the channel is open. Otherwise the
+    /// browser says then where to start.
+    Offer(Description, bool),
     /// Another address of the browser, found after the offer.
     Addr(SocketAddr),
     /// The sender is a gateway for this broadcast. If it has a public address, browsers can learn theirs from it.
@@ -211,8 +213,9 @@ impl Ask {
                 out.push(1);
                 encode_track(&mut out, track);
             }
-            Self::Offer(description) => {
+            Self::Offer(description, begins) => {
                 out.push(2);
+                out.push((*begins).into());
                 description.encode(&mut out);
             }
             Self::Addr(addr) => {
@@ -239,7 +242,10 @@ impl Ask {
         let mut reader = Reader::new(body);
         let ask = match reader.u8()? {
             1 => Self::Hello(reader.track()?),
-            2 => Self::Offer(reader.description()?),
+            2 => {
+                let begins = reader.bool()?;
+                Self::Offer(reader.description()?, begins)
+            }
             3 => Self::Addr(*reader.usable_addrs(1)?.first()?),
             4 => Self::Announce {
                 track: reader.track()?,
@@ -667,7 +673,7 @@ mod tests {
         let helper = "[2001:db8::1]:9".parse().ok();
         for ask in [
             Ask::Hello(track()),
-            Ask::Offer(description("ab+/", "[2001:db8::1]:9")),
+            Ask::Offer(description("ab+/", "[2001:db8::1]:9"), true),
             Ask::Addr(([192, 0, 2, 1], 9).into()),
             Ask::Announce {
                 track: track(),

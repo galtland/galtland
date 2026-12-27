@@ -13,7 +13,7 @@ const MOST_BUFFER = 1.5;
 const TOO_MUCH = 0.75;
 // Of what was played already.
 const KEEP = 5;
-// How often to hand over what came, at most. Each time costs a little, however much it is.
+// How often to hand over what came, at most, once it plays. Each time costs a little, however much it is.
 const EVERY_MS = 100;
 // Slightly faster or slower than normal, which nobody hears.
 const FASTER = 1.05;
@@ -40,7 +40,7 @@ export class Player {
   // Call it whenever something came.
   tick() {
     const now = Date.now();
-    if (this.source === null || now < this.handedAt + EVERY_MS) return;
+    if (this.source === null || (this.hasBegun && now < this.handedAt + EVERY_MS)) return;
     this.handedAt = now;
     try {
       for (let piece; (piece = this.state.media(now)); piece.free()) this.#take(piece);

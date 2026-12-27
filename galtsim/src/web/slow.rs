@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{Instant, interval, sleep};
 
-use super::broadcast::Broadcast;
+use super::broadcast::{Broadcast, publisher};
 use super::browser::{Browser, Kind, View};
 use super::home;
 use crate::Verdict;
@@ -79,7 +79,8 @@ pub async fn run(
         let browser = Browser::new(&network, &name, kind, SLOW, Access::Home, dir).await?;
         browsers.push((browser, has_download));
     }
-    let broadcast = Broadcast::start(&network, &relay.args()?, 3, None, galt, dir).await?;
+    let publisher = publisher(&network, dir).await?;
+    let broadcast = Broadcast::start(publisher, &relay.args()?, 3, None, galt, dir).await?;
     let mut others = Vec::new();
     for (browser, has_download) in &browsers {
         others.push(Others::start(&browser.device, server, *has_download)?);

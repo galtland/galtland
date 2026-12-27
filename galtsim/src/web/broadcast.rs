@@ -27,11 +27,23 @@ pub struct Broadcast {
     streaming: Child,
 }
 
+/// Nobody has a public address, and nobody helps. The publisher's router opens a port.
+pub async fn publisher(network: &Network, dir: &Path) -> anyhow::Result<Node> {
+    Node::new(
+        network,
+        "publisher".into(),
+        home(20_000, 10),
+        Access::Upnp,
+        dir,
+    )
+    .await
+}
+
 impl Broadcast {
     /// `servers` is what to tell `galt` about them, and `slots` how many browsers the publisher serves itself.
     /// `source` streams the clip in place of `ffmpeg`. It gets the path of the clip, the RTMP server and the stream key.
     pub async fn start(
-        network: &Network,
+        mut publisher: Node,
         servers: &[String],
         slots: u8,
         source: Option<&Path>,
@@ -42,9 +54,6 @@ impl Broadcast {
 
         let clip = dir.join("clip.mp4");
         make_clip(&clip).await?;
-        // Nobody has a public address, and nobody helps. The publisher's router opens a port.
-        let (name, link) = ("publisher".into(), home(20_000, 10));
-        let mut publisher = Node::new(network, name, link, Access::Upnp, dir).await?;
         let mut args = vec!["publish", "--rtmp=127.0.0.1:1935"];
         let slots = format!("--browsers={slots}");
         args.extend(["--upload-kbit=20000", &slots]);

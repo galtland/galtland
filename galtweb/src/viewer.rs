@@ -25,7 +25,7 @@ const STAGGER_US: u64 = 700_000;
 const GREETED_US: u64 = 1_500_000;
 /// Gateways to have at once.
 const MAX_CONNECTIONS: usize = 4;
-/// How long a gateway may take over a connection, and then over each frame.
+/// How long a gateway may take over its greeting, over the connection, and then over each frame.
 const PATIENCE_US: u64 = 6_000_000;
 /// When to ask a gateway again that failed. The time doubles with each failure.
 const RETRY_US: u64 = 1_000_000;
@@ -125,8 +125,10 @@ struct Known {
 
 struct Connection {
     peer: PeerId,
-    /// When it began, or when its last frame came.
+    /// When it began, greeted, was open, or sent its last frame.
     heard_us: u64,
+    /// Whether the gateway sends the stream without being asked for it once more.
+    begins: bool,
     /// Once it is open.
     receiver: Option<Receiver>,
     /// Once it has greeted.
@@ -244,6 +246,7 @@ impl Viewer {
             let connection = Connection {
                 peer: gateway.peer,
                 heard_us: now_us,
+                begins: false,
                 receiver: None,
                 has_slot: None,
                 taken: 0,
@@ -307,6 +310,7 @@ impl Viewer {
         let is_usable = greeting.has_slot && !has_wrong_clock;
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.has_slot = Some(greeting.has_slot);
+            connection.heard_us = now_us;
         }
         if !is_usable {
             self.fail(id, now_us);
@@ -314,6 +318,16 @@ impl Viewer {
             self.attempted_us = now_us + GREETED_US - STAGGER_US;
         }
         is_usable
+    }
+
+    /// Whether a gateway may begin as soon as it can, wherever it sees fit.
+    pub fn begins(&mut self, id: u32) -> bool {
+        let is_new = self.timely_us == 0;
+        let connection = self.connections.get_mut(&id);
+        connection.is_some_and(|connection| {
+            connection.begins = is_new;
+            is_new
+        })
     }
 
     /// The data channel is open.
@@ -324,9 +338,12 @@ impl Viewer {
         });
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.heard_us = now_us;
+            let start = start.filter(|_| !connection.begins);
             connection.receiver = Some(Receiver::new(self.track, start));
-            let start = Up::Start(start).encode();
-            self.actions.push_back(Action::Send(id, start));
+            if !connection.begins {
+                let start = Up::Start(start).encode();
+                self.actions.push_back(Action::Send(id, start));
+            }
         }
     }
 
@@ -688,6 +705,11 @@ mod tests {
         assert!(viewer.greet(2, greeting(Vec::new(), NOW), NOW + 200 * MS));
         let actions = run(&mut viewer, NOW + 200 * MS, NOW + 2_000 * MS);
         assert_eq!(asked(&actions), [(1_700, 1)]);
+        // It may have greeted late, and is on its way since then.
+        let actions = run(&mut viewer, NOW + 2_000 * MS, NOW + 6_190 * MS);
+        assert!(!actions.iter().any(|(_, a)| *a == Action::Leave(2)));
+        let actions = run(&mut viewer, NOW + 6_190 * MS, NOW + 6_200 * MS);
+        assert!(actions.iter().any(|(_, a)| *a == Action::Leave(2)));
     }
 
     #[test]
@@ -695,12 +717,15 @@ mod tests {
         let mut viewer = viewer(3);
         run(&mut viewer, NOW, NOW);
         assert!(viewer.greet(1, greeting(vec![gateway(4)], NOW), NOW));
+        // Whoever has nothing yet does not ask again for what the offer asked for.
+        assert!(viewer.begins(1));
         viewer.open(1, NOW);
+        assert_eq!(drain(&mut viewer), []);
         assert!(send(&mut viewer, 1, 4, NOW).is_some());
-        drain(&mut viewer);
         let actions = run(&mut viewer, NOW, NOW + 2_000 * MS);
         assert_eq!(asked(&actions), [(1_000, 2), (1_000, 4), (1_000, 3)]);
         let now_us = NOW + 2_000 * MS;
+        assert!(!viewer.begins(2));
         open(&mut viewer, 2, now_us);
         let start = Up::Start(Some((5, 0))).encode();
         assert_eq!(drain(&mut viewer), [Action::Send(2, start)]);

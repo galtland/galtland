@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
-use super::broadcast::Broadcast;
+use super::broadcast::{Broadcast, publisher};
 use super::browser::{Browser, Kind, Picture, View};
 use super::home;
 use super::remote::Remote;
@@ -104,7 +104,8 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     let link = home(5_000, 20);
     let mut browser =
         Browser::new(&network, "phone", Kind::Chromium, link, Access::Home, dir).await?;
-    let mut broadcast = Broadcast::start(&network, &relay.args()?, 3, None, galt, dir).await?;
+    let publisher = publisher(&network, dir).await?;
+    let mut broadcast = Broadcast::start(publisher, &relay.args()?, 3, None, galt, dir).await?;
     let mut remote = browser.steer().await?;
     browser
         .open(page, &[&relay], &broadcast.link, View::Steered)

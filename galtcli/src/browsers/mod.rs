@@ -275,6 +275,8 @@ struct Browser {
     /// When it has to have come this far, and when it is due for something else.
     deadline: Instant,
     due: Instant,
+    /// Whether it gets the stream once the channel is open, without asking for it again.
+    begins: bool,
     /// Since it asked for the stream.
     serving: Option<Serving>,
     /// Packets that it may still send. It gets one more for each that it is sent.
@@ -544,12 +546,17 @@ impl Browsers {
             for message in &progress.messages {
                 browser.hear(message, &self.cache, line, now)?;
             }
+            let begins = browser.begins && browser.rtc.is_open();
+            if begins {
+                browser.begins = false;
+                browser.hear(&Up::Start(None).encode(), &self.cache, line, now)?;
+            }
             for (to, packet) in &progress.packets {
                 browser.allowance += 1.0;
                 // Whatever cannot be sent now is lost, like any other packet.
                 let _ = self.socket.send_to(packet, to).await;
             }
-            if progress.messages.is_empty() && progress.packets.is_empty() {
+            if progress.messages.is_empty() && progress.packets.is_empty() && !begins {
                 break;
             }
         }
@@ -714,7 +721,7 @@ impl Browsers {
             }
             Ask::Hello(_) => Some(self.welcome(peer, None, may_come)),
             Ask::Announce { .. } => Some(self.welcome(peer, self.open, self.has_slot())),
-            Ask::Offer(offer) => Some(match self.open(peer, offer, now) {
+            Ask::Offer(offer, begins) => Some(match self.open(peer, offer, begins, now) {
                 Ok(answer) => Reply::Answer(answer),
                 Err(why) => {
                     debug!("turned browser {peer:?} away: {why:#}");
@@ -776,6 +783,7 @@ impl Browsers {
         &mut self,
         peer: PeerId,
         offer: Description,
+        begins: bool,
         now: Instant,
     ) -> anyhow::Result<Description> {
         // It is back, so its old connection is dead or pointless.
@@ -817,6 +825,7 @@ impl Browsers {
             sources: Vec::new(),
             deadline: now + OPENING,
             due: now,
+            begins,
             serving: None,
             allowance: Browser::ALLOWANCE,
             counted: now,

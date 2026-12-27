@@ -40,6 +40,8 @@ pub enum View<'a> {
     Probe { only: bool, stun: &'a [SocketAddr] },
     /// The real page, with `eyes.js` beside it.
     Page,
+    /// The same with settings that name no relay, only these STUN servers.
+    Unset(&'a [SocketAddr]),
     /// The same for whoever steers the browser, which begins empty and may not play before somebody touches the page.
     Steered,
     /// The real page from the first server itself, with nothing of the simulator.
@@ -217,10 +219,12 @@ impl Browser {
         let (path, stun, only, file) = match view {
             View::Probe { only, stun } => ("probe.html#link=", stun, only, None),
             View::Page => ("#", &[][..], false, None),
+            View::Unset(stun) => ("#", stun, false, None),
             View::Steered | View::Served => ("", &[][..], false, None),
             View::File(file) => ("file.html", &[][..], false, Some(file.to_owned())),
         };
-        let urls: Vec<&String> = servers.iter().map(|server| &server.url).collect();
+        let named = servers.iter().filter(|_| !matches!(view, View::Unset(_)));
+        let urls: Vec<&String> = named.map(|server| &server.url).collect();
         let site = Arc::new(Site {
             page: page.to_owned(),
             settings: serde_json::json!({"relays": urls, "stun": stun}).to_string(),
@@ -246,8 +250,12 @@ impl Browser {
             self.sound = Some(self.start_sound()?);
         }
         let profile = self.profile.to_str().context("paths are plain text")?;
-        let names = servers.iter();
-        let names: Vec<String> = names.map(|s| format!(", EXCLUDE {}", s.ip)).collect();
+        // The first rule that fits counts, but exceptions always do.
+        let names = servers.iter().map(|server| match server.host {
+            Some(host) => format!("MAP {host} {0}, EXCLUDE {0}, ", server.ip),
+            None => format!("EXCLUDE {}, ", server.ip),
+        });
+        let names: Vec<String> = names.collect();
         let mut args = match self.kind {
             Kind::Chromium => vec![
                 "chromium".to_owned(),
@@ -266,7 +274,7 @@ impl Browser {
                 },
                 // Nothing outside the simulation is even asked for by name.
                 format!(
-                    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost{}",
+                    "--host-resolver-rules={}EXCLUDE localhost, MAP * ~NOTFOUND",
                     names.concat()
                 ),
                 format!("--user-data-dir={profile}"),
@@ -275,7 +283,12 @@ impl Browser {
                 let lines = servers.iter().map(|server| server.override_line());
                 let lines = lines.collect::<anyhow::Result<Vec<_>>>()?;
                 fs::write(self.profile.join("cert_override.txt"), lines.concat())?;
-                fs::write(self.profile.join("user.js"), FIREFOX_PREFS)?;
+                let mut prefs = FIREFOX_PREFS.to_owned();
+                if servers.iter().any(|server| server.host.is_some()) {
+                    // The device knows these names, and no others.
+                    prefs += "user_pref(\"network.dns.native-is-localhost\", false);\n";
+                }
+                fs::write(self.profile.join("user.js"), prefs)?;
                 let args = ["firefox", "--headless", "--no-remote", "--profile", profile];
                 args.map(str::to_owned).to_vec()
             }
@@ -467,6 +480,7 @@ async fn serve(stream: TcpStream, site: &Site) -> anyhow::Result<()> {
             body = [html, &eyes].concat().into();
         }
         "/file.mp4" => body = fs::read(site.file.as_ref().context("no file")?)?,
+        "/steps.js" => body.extend_from_slice(include_bytes!("steps.js")),
         "/eyes.js" => body.extend_from_slice(include_bytes!("eyes.js")),
         "/probe.html" => body.extend_from_slice(include_bytes!("probe.html")),
         "/settings.json" => body.extend_from_slice(site.settings.as_bytes()),

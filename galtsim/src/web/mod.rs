@@ -5,6 +5,7 @@
 mod broadcast;
 mod browser;
 mod crowd;
+mod far;
 mod pairs;
 mod play;
 mod remote;
@@ -14,6 +15,7 @@ mod touch;
 mod watch;
 
 pub use self::crowd::run as crowd;
+pub use self::far::run as far;
 pub use self::pairs::run as pairs;
 pub use self::play::{Viewers, run as play};
 pub use self::server::run as server;

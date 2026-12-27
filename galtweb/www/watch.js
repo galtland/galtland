@@ -17,6 +17,8 @@ export async function watch(link, { relays, stun }, changed) {
   await init();
   const state = new Watch(link, relays);
   const connections = new Map();
+  // Those that a gateway named last. They matter if the settings name none, or none that answers.
+  let helpers = [];
   let timer;
   let dueAt = Infinity;
 
@@ -33,7 +35,7 @@ export async function watch(link, { relays, stun }, changed) {
       const { id, message } = step;
       hasChanged ||= !message;
       if (step.gateway) {
-        const connection = { pc: new RTCPeerConnection(ask(stun)) };
+        const connection = { pc: new RTCPeerConnection(ask([...helpers, ...stun])) };
         connections.set(id, connection);
         connect(id, connection, step).catch((error) => {
           console.debug("gateway", id, error);
@@ -72,10 +74,6 @@ export async function watch(link, { relays, stun }, changed) {
     connection.talk = talk;
     const { pc } = connection;
     const channel = pc.createDataChannel("", { negotiated: true, id: 0 });
-    const description = pc.createOffer();
-    const helpers = await talk.hello(Date.now());
-    if (!state.greet(id, talk, Date.now())) return run();
-    if (helpers.length) pc.setConfiguration(ask([...helpers, ...stun]));
     channel.binaryType = "arraybuffer";
     channel.onopen = () => {
       connection.channel = channel;
@@ -92,16 +90,33 @@ export async function watch(link, { relays, stun }, changed) {
       state.fail(id, Date.now());
       run();
     };
+    const description = pc.createOffer();
+    const meeting = talk.meet();
+    const greeting = meeting.then(() => talk.hello(Date.now()));
     let offered;
-    const offer = new Promise((resolve) => (offered = resolve));
+    const isOffered = new Promise((resolve) => (offered = resolve));
     pc.onicecandidate = async ({ candidate }) => {
-      await offer;
+      await isOffered;
       // The talk is over if the connection is there by now.
       if (candidate?.candidate) await talk.address(candidate.candidate).catch(() => {});
     };
-    await pc.setLocalDescription(await description);
-    const answer = talk.offer(pc.localDescription.sdp);
-    offered();
+    const offer = async () => {
+      await pc.setLocalDescription(await description);
+      await meeting;
+      const answer = talk.offer(pc.localDescription.sdp, state.begins(id));
+      offered();
+      return answer;
+    };
+    // Whoever knows a server to ask for their own address does not wait for the greeting to ask, and offers with it.
+    let answer = helpers.length + stun.length ? offer() : undefined;
+    // Nobody waits for it if the greeting is reason enough to leave.
+    answer?.catch(() => {});
+    helpers = await greeting;
+    if (!state.greet(id, talk, Date.now())) return run();
+    if (!answer) {
+      pc.setConfiguration(ask(helpers));
+      answer = offer();
+    }
     await pc.setRemoteDescription({ type: "answer", sdp: await answer });
   };
 

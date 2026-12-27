@@ -65,7 +65,7 @@ async fn watch(relays: &Relays, gateway: Gateway, track: Track) -> anyhow::Resul
 async fn offer_and_wait(relays: &Relays, gateway: Gateway) -> anyhow::Result<()> {
     let mut talk = Talk::begin(relays, gateway).await?;
     let offer = Identity::generate()?.describe(&[6; 32]);
-    talk.ask(Ask::Offer(offer)).await?;
+    talk.ask(Ask::Offer(offer, false)).await?;
     talk.conn.closed().await;
     Ok(())
 }
@@ -116,7 +116,7 @@ async fn take_and_never_confirm(
 async fn offer_and_stay_away(relays: &Relays, gateway: Gateway) -> anyhow::Result<()> {
     let mut talk = Talk::begin(relays, gateway).await?;
     let offer = Identity::generate()?.describe(&[7; 32]);
-    talk.ask(Ask::Offer(offer)).await?;
+    talk.ask(Ask::Offer(offer, false)).await?;
     // It would like more addresses than there are.
     for port in 1..=100 {
         talk.tell(Ask::Addr(([198, 18, 0, 9], port).into())).await?;
@@ -131,7 +131,7 @@ async fn flood(relays: &Relays, gateway: Gateway, track: Track) -> anyhow::Resul
     let mut talk = Talk::begin(relays, gateway).await?;
     talk.has_slot(track).await?;
     let offer = Identity::generate()?.describe(&[8; 32]);
-    let Reply::Answer(answer) = talk.ask(Ask::Offer(offer)).await? else {
+    let Reply::Answer(answer) = talk.ask(Ask::Offer(offer, false)).await? else {
         anyhow::bail!("turned away");
     };
     let socket = UdpSocket::bind("0.0.0.0:0").await?;

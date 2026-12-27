@@ -13,7 +13,7 @@ use serde::Serialize;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use super::broadcast::{Broadcast, CLIP, FRAMES_PER_S};
+use super::broadcast::{Broadcast, CLIP, FRAMES_PER_S, publisher};
 use super::browser::{Browser, Kind, Picture, Report, View};
 use super::home;
 use super::remote::Remote;
@@ -170,7 +170,8 @@ pub async fn run(
             memory_mb: Vec::new(),
         });
     }
-    let mut broadcast = Broadcast::start(&network, &relay.args()?, 3, source, galt, dir).await?;
+    let publisher = publisher(&network, dir).await?;
+    let mut broadcast = Broadcast::start(publisher, &relay.args()?, 3, source, galt, dir).await?;
     // OBS takes a while to begin. Meanwhile the browsers play the clip from a file.
     for viewer in viewers.iter_mut().filter(|viewer| viewer.remote.is_none()) {
         let file = View::File(&broadcast.clip);

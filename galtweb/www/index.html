@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, viewport-fit=cover" />
   <title>galtland</title>
   <link rel="stylesheet" href="page.css" />
+  <!-- What the page needs in any case, all at once and not one after the other. -->
+  <link rel="modulepreload" href="player.js" />
+  <link rel="modulepreload" href="watch.js" />
+  <link rel="modulepreload" href="galtweb.js" />
+  <link rel="preload" href="galtweb_bg.wasm" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="settings.json" as="fetch" crossorigin />
   <main hidden>
     <video playsinline></video>
     <button id="begin" hidden>▶ Play</button>

@@ -168,7 +168,6 @@ impl Watch {
         Ok(Talk {
             to,
             track: self.viewer.track(),
-            relays: self.relays.iter().map(|(_, url)| url.clone()).collect(),
             key: self.key.clone(),
             endpoint: RefCell::new(Some(Shared(endpoint))),
             conn: RefCell::new(None),
@@ -182,6 +181,11 @@ impl Watch {
     pub fn greet(&mut self, id: u32, talk: &Talk, now_ms: f64) -> bool {
         let greeting = talk.greeting.take();
         greeting.is_some_and(|greeting| self.viewer.greet(id, greeting, us(now_ms)))
+    }
+
+    /// Whether this gateway may begin wherever it likes. Whoever has a part of the stream says what comes next.
+    pub fn begins(&mut self, id: u32) -> bool {
+        self.viewer.begins(id)
     }
 
     pub fn open(&mut self, id: u32, now_ms: f64) {
@@ -324,7 +328,6 @@ impl Drop for Shared {
 pub struct Talk {
     to: EndpointAddr,
     track: Track,
-    relays: Vec<RelayUrl>,
     key: SecretKey,
     endpoint: RefCell<Option<Shared>>,
     conn: RefCell<Option<Connection>>,
@@ -335,8 +338,8 @@ pub struct Talk {
 
 #[wasm_bindgen]
 impl Talk {
-    /// Meets the gateway. Returns addresses that tell this browser its own.
-    pub async fn hello(&self, now_ms: f64) -> Result<Vec<String>, JsError> {
+    /// Finds the gateway, before anything else is asked.
+    pub async fn meet(&self) -> Result<(), JsError> {
         let endpoint = self
             .endpoint
             .borrow()
@@ -349,6 +352,11 @@ impl Talk {
         *self.conn.borrow_mut() = Some(conn);
         *self.asks.lock().await = Some(asks);
         *self.replies.lock().await = Some(replies);
+        Ok(())
+    }
+
+    /// Returns addresses that tell this browser its own.
+    pub async fn hello(&self, now_ms: f64) -> Result<Vec<String>, JsError> {
         let Reply::Welcome {
             has_slot,
             clock_us,
@@ -367,10 +375,11 @@ impl Talk {
         Ok(helpers.iter().map(SocketAddr::to_string).collect())
     }
 
-    /// Passes the browser's session description on and returns the gateway's.
-    pub async fn offer(&self, sdp: &str) -> Result<String, JsError> {
+    /// Passes the browser's session description on and returns the gateway's. May be called while [`Talk::hello`] waits.
+    /// The stream then begins by itself if [`Watch::begins`].
+    pub async fn offer(&self, sdp: &str, begins: bool) -> Result<String, JsError> {
         let offer = sdp::parse(sdp).ok_or_else(|| failed("no use for this description"))?;
-        match self.ask(&Ask::Offer(offer)).await? {
+        match self.ask(&Ask::Offer(offer, begins)).await? {
             Reply::Answer(answer) => Ok(sdp::answer(&answer)),
             _ => Err(failed("the gateway has no slot any more")),
         }
@@ -401,10 +410,12 @@ impl Talk {
         const EXPECTED_ROUND_TRIP: Duration = Duration::from_millis(111);
 
         let transport = QuicTransportConfig::builder().initial_rtt(EXPECTED_ROUND_TRIP);
+        // It dials the relay that an address names all the same. Any that it knew it would measure at once, to choose one
+        // where others find it, and nobody looks for a browser.
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(self.key.clone())
             .transport_config(transport.build())
-            .relay_mode(RelayMode::custom(self.relays.clone()));
+            .relay_mode(RelayMode::custom([]));
         endpoint.bind().await.map_err(failed)
     }
 

@@ -80,20 +80,24 @@ pub struct Browser {
 impl Browser {
     pub async fn connect(relays: &Relays, gateway: Gateway, track: Track) -> anyhow::Result<Self> {
         let anywhere = UdpSocket::bind("0.0.0.0:0").await?;
-        Self::connect_by(relays, gateway, track, anywhere, None).await
+        Self::connect_by(relays, gateway, track, false, anywhere, None).await
     }
 
     pub async fn connect_by(
         relays: &Relays,
         gateway: Gateway,
         track: Track,
+        begins: bool,
         socket: UdpSocket,
         detour: Option<UdpSocket>,
     ) -> anyhow::Result<Self> {
         let mut talk = Talk::begin(relays, gateway).await?;
         anyhow::ensure!(talk.has_slot(track).await?, "no slot");
         let (identity, random) = (Identity::generate()?, SecretKey::generate().to_bytes());
-        let answer = match talk.ask(Ask::Offer(identity.describe(&random))).await? {
+        let answer = match talk
+            .ask(Ask::Offer(identity.describe(&random), begins))
+            .await?
+        {
             Reply::Answer(answer) => answer,
             other => anyhow::bail!("turned away: {other:?}"),
         };

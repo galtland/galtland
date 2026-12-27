@@ -283,10 +283,8 @@ impl Rtc {
                 }
                 Output::Connected => {
                     anyhow::ensure!(self.is_secure, "no certificate");
-                    // Browsers begin by themselves.
-                    if self.end == End::Browser {
-                        self.sctp.connect();
-                    }
+                    // A browser does the same, but repeats a lost packet only after a second. Both at once need no repeat.
+                    self.sctp.connect();
                 }
                 Output::ApplicationData(data) => {
                     self.sctp.handle_input(Bytes::copy_from_slice(data))
@@ -342,5 +340,67 @@ impl Rtc {
         let sctp = self.sctp.poll_timeout() - SocketTime::zero();
         let sctp = self.created.checked_add(sctp).unwrap_or(far);
         ice.min(self.dtls_due).min(sctp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use anyhow::Context;
+
+    use super::*;
+
+    const WAY: Duration = Duration::from_millis(50);
+
+    /// How long two ends that are [`WAY`] apart need to open the channel if packet `lost` is lost, and how many are sent.
+    fn open(lost: usize) -> anyhow::Result<(Duration, usize)> {
+        let begin = Instant::now();
+        let identities = [Identity::generate()?, Identity::generate()?];
+        let addrs = [1, 2].map(|port| SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), port)));
+        let make = |own: usize, end| {
+            let mut remote = identities[1 - own].describe(&[2 - own as u8; 32]);
+            remote.addrs.push(addrs[1 - own]);
+            let random = [1 + own as u8; 32];
+            Rtc::new(end, &identities[own], remote, addrs[own], random, begin)
+        };
+        let mut ends = [make(0, End::Gateway)?, make(1, End::Browser)?];
+        let mut on_the_way = VecDeque::<(Instant, usize, Vec<u8>)>::new();
+        let (mut now, mut sent) = (begin, 0);
+        while now < begin + Duration::from_secs(10) {
+            for (own, end) in ends.iter_mut().enumerate() {
+                for (_, packet) in end.poll(now)?.packets {
+                    if sent != lost {
+                        on_the_way.push_back((now + WAY, 1 - own, packet));
+                    }
+                    sent += 1;
+                }
+            }
+            if ends.iter().all(Rtc::is_open) {
+                return Ok((now - begin, sent));
+            }
+            let due = ends.iter_mut().map(Rtc::due).min().context("two ends")?;
+            now = match on_the_way.pop_front_if(|(at, ..)| *at <= due) {
+                Some((at, to, packet)) => {
+                    ends[to].receive(&packet, addrs[1 - to], at)?;
+                    at
+                }
+                None => due.max(now + Duration::from_millis(1)),
+            };
+        }
+        anyhow::bail!("it does not open")
+    }
+
+    #[test]
+    fn no_lost_packet_holds_the_opening_up_for_long() -> anyhow::Result<()> {
+        let (usual, sent) = open(usize::MAX)?;
+        for lost in 0..sent {
+            let (took, _) = open(lost)?;
+            assert!(
+                took < usual + Duration::from_millis(600),
+                "{lost} of {sent}: {took:?}, not {usual:?}"
+            );
+        }
+        Ok(())
     }
 }

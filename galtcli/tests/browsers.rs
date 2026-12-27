@@ -141,7 +141,7 @@ impl Gateway {
     /// One that watches from this address. Returns it with its first message.
     async fn watcher(&self, from: [u8; 4]) -> anyhow::Result<Browser> {
         let socket = UdpSocket::bind((Ipv4Addr::from(from), 0)).await?;
-        let connects = Browser::connect_by(&self.relays, self.name, track(), socket, None);
+        let connects = Browser::connect_by(&self.relays, self.name, track(), false, socket, None);
         let mut browser = timeout(Duration::from_secs(5), connects).await??;
         browser.say(Up::Start(None))?;
         timeout(Duration::from_secs(5), browser.message()).await??;
@@ -206,11 +206,11 @@ async fn a_browser_may_send_by_another_way_than_the_gateway() -> anyhow::Result<
         let gateway = gateway(1).await?;
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         let detour = Some(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
-        let connects = Browser::connect_by(&gateway.relays, gateway.name, track(), socket, detour);
+        let connects =
+            Browser::connect_by(&gateway.relays, gateway.name, track(), true, socket, detour);
         let mut browser = timeout(Duration::from_secs(5), connects)
             .await
             .context("no connection")??;
-        browser.say(Up::Start(None))?;
         gateway.cache.push(frame(0, 0, Flags::NONE, 1000));
         timeout(Duration::from_secs(5), browser.message()).await??;
         Ok(())
@@ -226,7 +226,7 @@ async fn no_media_goes_through_the_relay() -> anyhow::Result<()> {
         gateway.cache.push(frame(0, 0, Flags::NONE, 1_000_000));
         let mut talk = gateway.talk().await?;
         let offer = Identity::generate()?.describe(&[5; 32]);
-        let answer = talk.ask(Ask::Offer(offer)).await?;
+        let answer = talk.ask(Ask::Offer(offer, false)).await?;
         assert!(matches!(answer, Reply::Answer(_)), "{answer:?}");
         let closed = timeout(Duration::from_secs(12), talk.conn.closed()).await;
         closed.context("the introduction has no end")?;
@@ -261,7 +261,7 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
         push(4);
         assert!(!talk.has_slot(track()).await?);
         let offer = Identity::generate()?.describe(&[5; 32]);
-        let refused = talk.ask(Ask::Offer(offer)).await?;
+        let refused = talk.ask(Ask::Offer(offer, false)).await?;
         assert!(matches!(
             refused,
             Reply::Welcome {
@@ -311,7 +311,7 @@ async fn those_who_never_come_keep_nobody_out() -> anyhow::Result<()> {
         for _ in 0..200 {
             let mut talk = gateway.talk().await?;
             let offer = Identity::generate()?.describe(&[5; 32]);
-            talk.ask(Ask::Offer(offer)).await?;
+            talk.ask(Ask::Offer(offer, false)).await?;
             absent.push(talk);
         }
         gateway.watcher([127, 0, 0, 1]).await?;

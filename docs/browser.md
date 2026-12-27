@@ -81,12 +81,15 @@ has forgotten the port.
 ## How it works
 
 1. **Introduction.** The page contains iroh, compiled to WebAssembly. In a browser iroh can only talk through relays.
-   The page asks a gateway of its link for the broadcast, with ALPN `galtland/browser/1`. The gateway says whether it
+   The page asks a gateway of its link for the broadcast, with ALPN `galtland/browser/2`. The gateway says whether it
    has a slot, what time it is, who the helpers are, and names up to eight other gateways that have a slot.
+   The page dials only the relay that the link names, and has iroh measure none.
 2. **Connection.** The page and the gateway exchange the descriptions of a WebRTC connection through the relay. Each
-   names the certificate of its side. Then both send packets to each other, and one reliable data channel opens on the
-   direct path. The page closes its connection to the relay two seconds later, in case it needs another gateway at once.
-3. **Stream.** The browser says which frame it lacks, or that it has none that can still be seen in time. The gateway
+   names the certificate of its side. A page that knows a STUN server sends its own together with the first question,
+   since it needs nothing from the answer for that. Then both send packets to each other, and one reliable data channel
+   opens on the direct path. The page closes its connection to the relay two seconds later, in case it needs another gateway at once.
+3. **Stream.** A browser that comes back says which frame it lacks, or that it has none that can still be seen in time.
+   A new one asked for the stream with its description, so it begins as soon as the channel is open. The gateway
    sends frames as they come, each as the same signed 113-byte header and payload as between nodes, in messages of up to
    16 KiB. The browser confirms what it took in. A gateway never has more than 4 MiB under way.
 4. **Checks.** The page hands every message to `galtcore`, the same code that nodes use, compiled to WebAssembly. There

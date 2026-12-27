@@ -3,7 +3,8 @@
 <title>probe</title>
 <script type="module">
   // Runs the page's own scripts and reports once a second what they did. The page itself knows nothing of this.
-  import { Talk, Watch } from "./galtweb.js";
+  import { Watch } from "./galtweb.js";
+  import { attempts, gateways } from "./steps.js";
   import { watch } from "./watch.js";
 
   const { link, only } = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
@@ -12,38 +13,15 @@
   addEventListener("error", (event) => report({ error: event.message }));
 
   const total = { frames: 0, checking_ms: 0, messages: 0, timers: 0, bytes: 0 };
-  const gateways = new Map();
   const frames = [];
   const pcs = new Set();
   let first_ms = null;
   let serving = null;
 
-  // Every attempt to use a gateway, and when each step of it was done.
-  const attempts = [];
-  const done = (step, attempt) => (attempt.steps[step] ??= Date.now());
-  const { hello, offer } = Talk.prototype;
-  Talk.prototype.hello = async function (now) {
-    const helpers = await hello.call(this, now);
-    done("greeted", this.attempt);
-    return helpers;
-  };
-  Talk.prototype.offer = async function (sdp) {
-    done("described", this.attempt);
-    const answer = await offer.call(this, sdp);
-    done("answered", this.attempt);
-    return answer;
-  };
-  const { talk, receive, open } = Watch.prototype;
-  Watch.prototype.open = function (id, now) {
-    done("open", gateways.get(id));
-    open.call(this, id, now);
-  };
+  const { talk, receive } = Watch.prototype;
   Watch.prototype.talk = function (step) {
-    const attempt = { gateway: step.gateway, steps: { begun: Date.now() } };
-    attempts.push(attempt);
-    gateways.set(step.id, attempt);
-    if (only && step.gateway !== attempts[0].gateway) throw new Error("not in this test");
-    return Object.assign(talk.call(this, step), { attempt });
+    if (only && attempts.length && step.gateway !== attempts[0].gateway) throw new Error("not in this test");
+    return talk.call(this, step);
   };
   Watch.prototype.receive = function (id, message, now) {
     const begun = performance.now();
@@ -54,7 +32,6 @@
     if (isNew) {
       first_ms ??= Math.round(performance.now());
       serving = gateways.get(id).gateway;
-      done("first", gateways.get(id));
       total.frames += 1;
       frames.push([now, serving]);
     }

@@ -11,6 +11,7 @@ use anyhow::{Context, ensure};
 use patchbay::{
     Device, IfaceConfig, IpSupport, Lab, LinkCondition, LinkDirection, NodeId, Router, RouterPreset,
 };
+use rustix::mount::{MountFlags, mount};
 use serde::Serialize;
 use tokio::process::Child;
 
@@ -166,7 +167,14 @@ impl Network {
         let iface = IfaceConfig::routed(router)
             .condition(link.condition(link.up_kbit), LinkDirection::Egress)
             .condition(link.condition(link.down_kbit), LinkDirection::Ingress);
-        self.lab.add_device(name).iface(IFACE, iface).build().await
+        let device = self
+            .lab
+            .add_device(name)
+            .iface(IFACE, iface)
+            .build()
+            .await?;
+        device.run_sync(hide_resolver)?;
+        Ok(device)
     }
 
     /// Moves a node to another network, behind a router of its own. The old address and all paths to it are gone at once.
@@ -184,6 +192,11 @@ impl Network {
         let iface = node.iface(IFACE).context("the node has no interface")?;
         iface.replug(router).await?;
         restore(node, link).await
+    }
+
+    /// Lets everybody find this name. Nobody finds any other.
+    pub fn name(&self, host: &str, ip: Ipv4Addr) -> anyhow::Result<()> {
+        self.lab.dns_server()?.set_host(host, ip.into())
     }
 
     /// Adds a node with a public address.
@@ -313,6 +326,17 @@ fn route_through(gateway: Ipv4Addr) -> anyhow::Result<()> {
     let gateway = gateway.to_string();
     ip(&["route", "add", &gateway, "dev", IFACE])?;
     ip(&["route", "del", &network, "dev", IFACE])
+}
+
+/// Programs also ask this computer's own service for names, over a socket in the file system. That one would look on the
+/// internet.
+fn hide_resolver() -> anyhow::Result<()> {
+    for place in ["/run/nscd", "/run/systemd/resolve"] {
+        if fs::exists(place)? {
+            mount("none", place, "tmpfs", MountFlags::empty(), None)?;
+        }
+    }
+    Ok(())
 }
 
 fn ip(args: &[&str]) -> anyhow::Result<()> {

@@ -24,6 +24,8 @@ pub struct Relay {
     /// Certificate that nodes have to trust.
     pub ca: PathBuf,
     pub ip: Ipv4Addr,
+    /// The name of a public relay that it stands in for.
+    pub host: Option<&'static str>,
     config: PathBuf,
     /// Kills it when dropped.
     process: Mutex<Option<Child>>,
@@ -49,6 +51,17 @@ impl Relay {
         delay_ms: u32,
         dir: &Path,
     ) -> anyhow::Result<Self> {
+        Self::stand_in(network, name, delay_ms, dir, None).await
+    }
+
+    /// The same under the name of a real server.
+    pub async fn stand_in(
+        network: &Network,
+        name: &str,
+        delay_ms: u32,
+        dir: &Path,
+        host: Option<&'static str>,
+    ) -> anyhow::Result<Self> {
         let link = Link {
             up_kbit: 1_000_000,
             down_kbit: 1_000_000,
@@ -57,14 +70,25 @@ impl Relay {
         };
         let device = network.add(name, link).await?;
         let ip = device.ip().context("the relay has no address")?;
-        let made = rcgen::generate_simple_self_signed([ip.to_string()])?;
+        if let Some(host) = host {
+            network.name(host, ip)?;
+        }
+        let names = host
+            .into_iter()
+            .map(|host| host.trim_end_matches('.').to_owned());
+        let names: Vec<String> = names.chain([ip.to_string()]).collect();
+        let made = rcgen::generate_simple_self_signed(names)?;
         let path = dir.join(name);
         fs::write(path.with_extension("der"), made.cert.der())?;
         fs::write(path.with_extension("pem"), made.cert.pem())?;
         fs::write(path.with_extension("key"), made.signing_key.serialize_pem())?;
         Ok(Self {
             device,
-            url: format!("https://{ip}/"),
+            url: host.map_or_else(
+                || format!("https://{ip}/"),
+                |host| format!("https://{host}/"),
+            ),
+            host,
             ca: path.with_extension("der"),
             ip,
             config: path.with_extension("toml"),
@@ -79,7 +103,8 @@ impl Relay {
         let (chain, key) = (self.ca.with_extension("pem"), self.ca.with_extension("key"));
         let config = format!(
             "host = '{}'\n{settings}\n[certificate]\nchain = '{}'\nkey = '{}'\n",
-            self.ip,
+            // Whoever signs in to a relay signs its name too.
+            self.name(),
             chain.display(),
             key.display()
         );
@@ -103,6 +128,13 @@ impl Relay {
             sleep(Duration::from_millis(20)).await;
         }
         Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.host.map_or_else(
+            || self.ip.to_string(),
+            |host| host.trim_end_matches('.').to_owned(),
+        )
     }
 
     fn process(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
@@ -133,7 +165,14 @@ impl Relay {
         let digest = Sha256::digest(fs::read(&self.ca)?);
         let digest: Vec<String> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
         let (ip, digest) = (self.ip, digest.join(":"));
-        Ok(format!("{ip}:443:\t{SHA256}\t{digest}\t\n"))
+        let names = self
+            .host
+            .map(str::to_owned)
+            .into_iter()
+            .chain([ip.to_string()]);
+        Ok(names
+            .map(|name| format!("{name}:443:\t{SHA256}\t{digest}\t\n"))
+            .collect())
     }
 
     /// What the server counted, which it tells only on its own computer.

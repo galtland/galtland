@@ -5,6 +5,7 @@
 // every thirtieth.
 
 import { Watch } from "./galtweb.js";
+import { attempts } from "./steps.js";
 
 const CELLS = 16;
 const report = (report) => fetch("/report", { method: "POST", body: JSON.stringify(report) });
@@ -118,7 +119,7 @@ setInterval(async () => {
   // Those that are closed count too.
   const received = [...got.values()].reduce((sum, bytes) => sum + bytes, 0);
   payload = state?.payloadBytes ?? 0;
-  const sent = { now: Date.now(), first_ms, arrivals, pictures, pieces, beeps, payload, received, ways };
+  const sent = { now: Date.now(), begun: performance.timeOrigin, first_ms, attempts, arrivals, pictures, pieces, beeps, payload, received, ways };
   [arrivals, pictures, pieces, beeps] = [[], [], [], []];
   report({ ...sent, message: document.getElementById("message").textContent, needs_press: !document.getElementById("begin").hidden, sound: context?.state, stops: video.getVideoPlaybackQuality().droppedVideoFrames });
 }, 1000);

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use super::broadcast::Broadcast;
+use super::broadcast::{Broadcast, publisher};
 use super::browser::{Browser, Kind, Report, View};
 use super::home;
 use super::watch::{busiest, longest_gap_ms, now_ms, serving_at};
@@ -99,7 +99,8 @@ pub async fn run(
     for (name, ca) in names.iter().zip(&ca) {
         args.extend(["--server", name, "--relay-ca", ca].map(str::to_owned));
     }
-    let mut broadcast = Broadcast::start(&network, &args, 0, None, galt, dir).await?;
+    let publisher = publisher(&network, dir).await?;
+    let mut broadcast = Broadcast::start(publisher, &args, 0, None, galt, dir).await?;
     // The link names the servers, so nobody else has to.
     let link = broadcast.publisher.link().await?;
     let mut links = Vec::new();
