@@ -65,8 +65,12 @@ pub fn open(key_file: Option<&Path>) -> anyhow::Result<(ChannelKey, BroadcastId)
                         key_file.display()
                     )
                 })?;
-            file.write_all(&secret)?;
-            file.sync_all()?;
+            let written = file.write_all(&secret).and_then(|()| file.sync_all());
+            if written.is_err() {
+                // Half a key would be in the way when there is room again.
+                let _ = fs::remove_file(key_file);
+            }
+            written.context("could not write the channel's key")?;
             secret
         }
         Err(error) => return Err(error).context("could not read the channel key"),

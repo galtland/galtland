@@ -39,9 +39,9 @@ impl Guide<'_> {
 
     fn print_obs(&self, addr: SocketAddr, stream_key: &str) {
         let host = if addr.ip().is_unspecified() {
-            "ADDRESS-OF-THIS-COMPUTER".into()
+            format!("ADDRESS-OF-THIS-COMPUTER:{}", addr.port())
         } else {
-            addr.ip().to_string()
+            addr.to_string()
         };
         let next_time = if self.key_file.is_some() {
             "It is the same next time."
@@ -50,10 +50,9 @@ impl Guide<'_> {
         };
         eprintln!(
             "1. In OBS, open Settings > Stream, and enter\n     Service:     Custom...\n     Server:      \
-             rtmp://{host}:{}/live\n     Stream Key:  {stream_key}\n   Show the stream key to nobody. {next_time}\n\n\
+             rtmp://{host}/live\n     Stream Key:  {stream_key}\n   Show the stream key to nobody. {next_time}\n\n\
              2. In OBS, open Settings > Output, set Output Mode to Advanced, and enter\n     Bitrate:            {} Kbps \
              or less\n     Keyframe Interval:  1 s\n",
-            addr.port(),
             video_kbit(self.link.bitrate)
         );
         if !addr.ip().is_loopback() {
