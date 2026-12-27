@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "galtcli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "galtcore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "galtserver"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "galtsim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "galtweb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "data-encoding",
