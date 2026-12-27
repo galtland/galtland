@@ -149,6 +149,13 @@ for the newer one does not stop the older one. The version before is kept, and o
 
 On NixOS it is `nixos-rebuild switch`, and `nixos-rebuild switch --rollback` to go back.
 
+To switch it off, so that it stays off after a restart, and on again with the same certificate:
+
+```sh
+sudo systemctl disable --now galt-server
+sudo /opt/galt-server/current/install.sh live.example.org
+```
+
 It does not update by itself. Whoever could make it do so could run anything on every server.
 
 ## What it learns

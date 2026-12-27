@@ -239,11 +239,11 @@ outside is contacted. "In time" means within three seconds of publishing.
 | What the page loads | 3 MB compressed | 1.14 MB | yes |
 | WebKit for Linux | tried and reported | [cannot connect](#what-was-not-tested) | - |
 | Android's emulator with Chrome | no stop over 2 s | [not run](#what-was-not-tested) | open |
-| [Two real networks](#between-two-real-homes), 10 minutes | direct, 99.9% in time | direct, 100% of 47,107 frames | yes |
+| [Two real networks](#between-a-home-and-a-data-centre), 10 minutes | direct, 99.9% in time | direct, 100% of 47,107 frames | yes |
 
 ### The first picture, from far away
 
-Between two real homes the first picture took 7 to 8 s, and the simulator showed 2.8 s. It had left out what is far away.
+Between a home and a data centre the first picture took 7 to 8 s, and the simulator showed 2.8 s. It had left out what is far away.
 `web-far` has it: names of relays that lead to stand-ins 60, 100 and 700 ms away and to one that never answers, a page
 that looks them up, two browsers at home and two on a phone's link, and five rounds with new browsers. Seconds from the
 start of loading to the first picture, 20 starts each, seed 201, one after the other on 2026-12-27:
@@ -325,11 +325,11 @@ last ten may be 5% above the ten before at most:
 Chromium stays where it is. Firefox goes up and down by about as much as it rose, so half an hour does not show whether
 it would rise further.
 
-### Between two real homes
+### Between a home and a data centre
 
-On 2026-12-26 OBS and the publisher ran in one home and a headless Chromium in another, on another network. Both were
-behind their own routers. The browser learned its address from two public STUN servers, no router was asked for a port,
-and iroh's public relays made the introduction. The stream took the direct path over the internet.
+On 2026-12-26 OBS and the publisher ran in a home, behind its router, and a headless Chromium on a computer in a data
+centre, which has a public address of its own. The browser learned its address from two public STUN servers, no router was
+asked for a port, and iroh's public relays made the introduction. The stream took the direct path over the internet.
 
 | 10 minutes | |
 |---|---|
@@ -339,7 +339,8 @@ and iroh's public relays made the introduction. The stream took the direct path 
 | First verified frame | 6.8 s after the page was opened, 7.9 s in two shorter runs. The simulator has 2.8 s |
 | Received per payload | 1.085 |
 
-It shows one pair of good home connections, and says nothing about other routers or crowds.
+It shows one good home connection, and says nothing about other routers or crowds. A browser behind a router of its own is
+harder to reach, and that was only simulated.
 
 **The first two attempts failed.** Both computers were also on the same VPN, so there were two paths. The gateway
 listened to a browser only on the one that the gateway had chosen, and Chromium sent by the other. Now a gateway hears a
@@ -630,7 +631,7 @@ A browser on a network with only IPv6 cannot watch now, unless its provider tran
 - **Chrome on Android.** The emulator comes only with the Android SDK, whose license somebody has to accept, and an
   image of the system with Chrome comes under Google's terms too. With both, it should be possible to try the page there
   without an account.
-- More than one pair of real networks, and Firefox between them.
+- Two real homes, each behind its own router. Also more than one pair of real networks, and Firefox between them.
 - Real home routers. Ports were opened only by miniupnpd, on a simulated router.
 - IPv6. The socket for browsers uses IPv4 only.
 - More than 11 browsers at once, and more than 10 at one gateway.

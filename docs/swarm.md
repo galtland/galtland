@@ -518,9 +518,11 @@ and expects it to ask its old parent, and in `vanish` a build that does not noti
 `galt` also builds for 64-bit ARM Linux (`nix build .#galt`). That program published to one on another processor, but only
 in an emulator: it was not run on such a machine.
 
-### Real home networks
+### Over the real internet
 
-On 2026-12-25 a viewer in one home network watched a publisher in another, over the internet and with the public relays,
+All of this was between one home, behind its router, and a computer in a data centre with a public address of its own.
+
+On 2026-12-25 a viewer on one side watched a publisher on the other, over the internet and with the public relays,
 for 10 minutes of the test signal. All 18,160 frames arrived, over a direct path, with a longest gap of 0.08 seconds.
 
 ### Real video
@@ -532,7 +534,7 @@ publish --rtmp`, to `galt play` in a window on a virtual display.
 window go on. OBS with its default key frame setting is refused within about 3.5 seconds of connecting, with the setting
 to change. In what the player gets, the sound is 20 to 37 ms ahead of the picture, as OBS sends it.
 
-**Between two real home networks**, 30 minutes over the public relays. OBS, the publisher and the player were on one
+**Between a home and a data centre**, 30 minutes over the public relays. OBS, the publisher and the player were on one
 network, and the viewer that serves the player on the other. So each frame of the player crossed the internet twice,
 until that viewer was killed half way. A minute later a viewer started there again and got the stream from the player:
 
@@ -806,7 +808,7 @@ over all versions it was seen once, with 2.22 seconds.
 
 ## What was not tested
 
-- Many real networks and routers. Only the pair of [real home networks](#real-home-networks) was. Everything else ran on
+- Many real networks and routers. Only [one home and one data centre](#over-the-real-internet) were, and never two homes. Everything else ran on
   simulated links on one machine, with one shared clock and over IPv4. The routers there are models of common kinds.
 - A real phone, its battery, and mobile operating systems, which stop programs in the background.
 - Routers that open a port on request (UPnP and the like). Nodes do not ask for it.

@@ -13,7 +13,8 @@ Every picture is signed, so nobody on the way can change your stream.
   a browser shows theirs to the server and to those who pass the stream to them.
 - Whoever has the link can watch. There is no list of streams, no recording and no chat.
 - The page is made for phones too, but **no real phone and no Safari has tried it yet**.
-- Most of what is known about it was measured on a simulated network, and between two real homes.
+- Most of what is known about it was measured on a simulated network. Over the real internet it was tried only between one
+  home and a computer in a data centre. **Two homes, each behind its own router, have not been tried yet.**
 
 ## Download
 
