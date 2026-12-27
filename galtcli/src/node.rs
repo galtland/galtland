@@ -234,8 +234,9 @@ struct Node {
     track: Track,
     upload: Arc<Upload>,
     judge: Judge,
-    /// Whether the user knows that the line is too small.
-    is_told: bool,
+    /// Whether the user knows that the line carries less than they said, and that the only child gets too little.
+    knows_full: bool,
+    knows_only_one: bool,
     swarm: Swarm,
     timeline: Timeline,
     cache: Arc<LiveCache>,
@@ -298,7 +299,8 @@ impl Node {
             swarm: Swarm::new(me, root, judge.slots(), now_us()),
             upload,
             judge,
-            is_told: false,
+            knows_full: false,
+            knows_only_one: false,
             timeline: Timeline::default(),
             cache,
             shared,
@@ -341,28 +343,28 @@ impl Node {
             return;
         };
         let (slots, need) = (self.judge.slots(), self.cache.rate() as f64 / 1e6);
-        let is_new = !mem::replace(&mut self.is_told, true);
         match finding {
-            Finding::Full(carries) if !self.upload.is_told() => {
-                self.is_told = !is_new;
-                info!(
-                    "the upload is full at {:.1} Mbit/s, so {slots} at a time get the stream from here now",
-                    carries as f64 / 1e6
-                );
-            }
-            Finding::Full(carries) if is_new => warn!(
+            Finding::Full(carries) if !self.upload.is_told() => info!(
+                "the upload is full at {:.1} Mbit/s, so {slots} at a time get the stream from here now",
+                carries as f64 / 1e6
+            ),
+            Finding::Full(carries) if !mem::replace(&mut self.knows_full, true) => warn!(
                 "the upload is full at {:.1} Mbit/s, which is less than --upload-kbit says. Everyone who watches gets \
                  the stream late. Give a lower number, or none, and galt finds out by itself",
                 carries as f64 / 1e6
             ),
-            Finding::OnlyOne(carries) if is_new && self.root.is_none() => warn!(
-                "the only one who gets the stream from here gets {:.1} Mbit/s, and it takes {need:.1}. Their line may be \
+            Finding::OnlyOne(carries)
+                if self.root.is_none() && !mem::replace(&mut self.knows_only_one, true) =>
+            {
+                warn!(
+                    "the only one who gets the stream from here gets {:.1} Mbit/s, and it takes {need:.1}. Their line may be \
                  slow. If others see it stop and jump too, it is your upload. Then set a lower video bitrate in OBS, under \
                  Settings > Output: {:.0} Kbps or less",
-                carries as f64 / 1e6,
-                // Some room for the sound, and for what is lost on the way.
-                ((carries as f64 / 1e5 / 1.2).floor() - 2.0).max(3.0) * 100.0
-            ),
+                    carries as f64 / 1e6,
+                    // Some room for the sound, and for what is lost on the way.
+                    ((carries as f64 / 1e5 / 1.2).floor() - 2.0).max(3.0) * 100.0
+                );
+            }
             _ => {}
         }
     }
