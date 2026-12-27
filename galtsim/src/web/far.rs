@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! How long people wait for the picture with a page and a publisher that name no server of their own. Stand-ins for the
-//! public relays are as far away as the real ones. One answers late, and one not at all.
+//! How long people wait for the picture with a page that names no server, and a publisher that uses the public relays of
+//! the iroh project, as the page does then. Stand-ins for them are as far away as the real ones. One answers late, and
+//! one not at all.
 
 use std::collections::BTreeMap;
 use std::net::ToSocketAddrs;
@@ -90,6 +91,8 @@ pub async fn run(
     }
     let mut args = vec!["--no-port-mapping".to_owned()];
     for relay in &relays {
+        let host = relay.host.context("each has one")?;
+        args.extend(["--relay".to_owned(), format!("https://{host}/")]);
         args.extend(["--relay-ca".to_owned(), relay.ca.display().to_string()]);
     }
     let mut broadcast = Broadcast::start(publisher, &args, 4, None, galt, dir).await?;
