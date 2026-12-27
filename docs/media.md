@@ -88,7 +88,8 @@ without the user's configuration, scripts, its own network helpers or a terminal
    `galt` does this itself with Landlock and seccomp, and nothing has to be installed. A kernel without Landlock (before
    5.13, or where it is turned off) plays nothing, and `galt` says so.
 2. The other one shows them in a window. It needs the display and the sound, so it has the rights of the user. It takes
-   only raw pictures and PCM sound, in the simple container NUT. That is all it parses, and every decoder is refused.
+   only raw pictures and PCM sound, in the simple container NUT. That is all it parses, and every other
+   decoder is refused.
 
 One locked process would not do: it would need the sockets of the display and of the sound, and with those come the
 session bus, which starts programs, and on X11 all other windows. `galtcli/tests/decoder.rs` tries 19 ways out in the

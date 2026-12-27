@@ -65,7 +65,7 @@ cargo run --release --bin galt -- watch 'galt:...' --no-relay --bind 127.0.0.1:0
 
 ## Make a release
 
-Anybody can build the files that people download, on any computer with Nix, and gets the same bytes from the same commit:
+Anybody can build the files that people download, on any x86-64 computer with Nix, and gets the same bytes from the same commit:
 
 ```sh
 # One archive for each kind of processor, in a new folder.

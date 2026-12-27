@@ -17,7 +17,10 @@ cd "$2"
 [ "$(echo $(ls -A))" = "galt-aarch64-linux.tar.gz galt-x86_64-linux.tar.gz" ] ||
     { echo "$2 has to hold the two archives of a build and nothing else" >&2; exit 2; }
 
+# All or nothing, so that it can be tried again.
+trap 'rm -f SHA256SUMS galt-*.tar.gz.sig' EXIT
 sha256sum galt-*.tar.gz >SHA256SUMS
 for file in galt-*.tar.gz; do
     ssh-keygen -Y sign -f "$key" -n file "$file"
 done
+trap - EXIT
