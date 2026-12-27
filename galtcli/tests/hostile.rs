@@ -22,9 +22,10 @@ use galtcore::link::Candidate;
 use galtcore::receive::{CLOCK_SKEW_US, FORWARD_AGE_US, MAX_AGE_US, Violation};
 use galtcore::wire::{ALPN, Ask, Notice, NoticeKind, Reach, Request, Want, encode_group_header};
 use iroh::endpoint::{
-    Connection, ConnectionError, ReadError, ReadToEndError, RecvStream, SendStream,
+    Connection, ConnectionError, QuicTransportConfig, ReadError, ReadToEndError, RecvStream,
+    SendStream, presets,
 };
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, RelayMode};
 use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -42,11 +43,31 @@ fn track() -> Track {
 }
 
 async fn endpoint() -> anyhow::Result<Endpoint> {
+    endpoint_at([127, 0, 0, 1]).await
+}
+
+async fn endpoint_at(ip: [u8; 4]) -> anyhow::Result<Endpoint> {
     bind(NetConfig {
-        bind: Some(([127, 0, 0, 1], 0).into()),
+        bind: Some((ip, 0).into()),
         ..NetConfig::default()
     })
     .await
+}
+
+/// Its peers may open this many control streams, and never send a byte on them.
+async fn deaf_endpoint(streams: u8) -> anyhow::Result<Endpoint> {
+    let transport = QuicTransportConfig::builder()
+        .stream_receive_window(0u8.into())
+        .max_concurrent_bidi_streams(streams.into())
+        .keep_alive_interval(Duration::from_secs(1))
+        .build();
+    let builder = Endpoint::builder(presets::Minimal)
+        .alpns(vec![ALPN.to_vec()])
+        .transport_config(transport)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?;
+    Ok(builder.bind().await?)
 }
 
 fn candidate(endpoint: &Endpoint) -> Candidate {
@@ -95,19 +116,30 @@ fn subscribe() -> Vec<u8> {
 }
 
 fn request(slots: u8, accused: Vec<PeerId>) -> Vec<u8> {
+    request_for(track(), Want::Stream, slots, accused)
+}
+
+fn request_for(track: Track, want: Want, slots: u8, accused: Vec<PeerId>) -> Vec<u8> {
     let ask = Ask {
-        want: Want::Stream,
+        want,
         slots,
         reach: Reach::Usual,
         relay: None,
         accused,
     };
     Request {
-        track: track(),
+        track,
         ask,
         resume: None,
     }
     .encode()
+}
+
+fn wrong_track() -> Track {
+    Track {
+        broadcast: BroadcastId(8),
+        ..track()
+    }
 }
 
 fn frame(group: u64, frame: u32, flags: Flags) -> Frame {
@@ -1076,4 +1108,158 @@ async fn a_parent_that_withholds_a_part_is_left() -> anyhow::Result<()> {
         anyhow::bail!("a node stopped")
     })
     .await?
+}
+
+/// How long somebody who does not do their part may stay.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// A child that never reads would otherwise hold its place, and whatever it sends, for as long as it likes.
+#[tokio::test]
+async fn a_child_that_never_reads_an_answer_has_to_leave() -> anyhow::Result<()> {
+    let publisher = endpoint().await?;
+    let cache = Arc::new(LiveCache::default());
+    cache.push(frame(0, 0, Flags::NONE));
+    let stays = async |track, want| {
+        let deaf = deaf_endpoint(1).await?;
+        let conn = dial(&deaf, &publisher).await?;
+        let (mut requests, _answers) = conn.open_bi().await?;
+        write_control(&mut requests, &request_for(track, want, 0, Vec::new())).await?;
+        let closed = timeout(PATIENCE, conn.closed()).await;
+        closed.with_context(|| format!("{want:?} of {track:?} may stay"))?;
+        anyhow::Ok(())
+    };
+    let test = async {
+        tokio::try_join!(
+            stays(track(), Want::Stream),
+            stays(track(), Want::Slot),
+            stays(wrong_track(), Want::Stream),
+        )
+    };
+    tokio::select! {
+        result = publish(&publisher, &cache, 2) => anyhow::bail!("stopped too soon: {result:?}"),
+        result = test => result.map(|_| ()),
+    }
+}
+
+#[tokio::test]
+async fn a_parent_that_never_reads_a_request_is_left() -> anyhow::Result<()> {
+    let is_left = async |streams| {
+        let (deaf, viewer) = (deaf_endpoint(streams).await?, endpoint().await?);
+        let test = async {
+            let conn = deaf.accept().await.context("closed")?.accept()?.await?;
+            let closed = timeout(PATIENCE, conn.closed()).await;
+            closed.with_context(|| format!("the viewer stays with {streams} streams"))?;
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            result = watch(&viewer, candidate(&deaf), 0, |_| {}) => anyhow::bail!("gave up: {result:?}"),
+            result = test => result,
+        }
+    };
+    tokio::try_join!(is_left(1), is_left(0))?;
+    Ok(())
+}
+
+/// Asking again must not buy a stranger more time, nor take more of the node's than a few answers.
+#[tokio::test]
+async fn a_refused_stranger_that_keeps_asking_has_to_leave() -> anyhow::Result<()> {
+    let (publisher, stranger) = (endpoint().await?, endpoint().await?);
+    let request = request_for(wrong_track(), Want::Stream, 0, Vec::new());
+    let cache = Arc::default();
+    let mut answers = 0;
+    let test = async {
+        let conn = dial(&stranger, &publisher).await?;
+        let (mut requests, mut reply) = conn.open_bi().await?;
+        let asking = async { while write_control(&mut requests, &request).await.is_ok() {} };
+        let reading = async {
+            while read_control(&mut reply).await.is_ok() {
+                answers += 1;
+            }
+        };
+        let left = timeout(PATIENCE, async { tokio::join!(asking, reading) }).await;
+        left.context("the stranger may stay")?;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        result = publish(&publisher, &cache, 2) => anyhow::bail!("stopped too soon: {result:?}"),
+        result = test => result?,
+    }
+    assert!((1..100).contains(&answers), "{answers} answers");
+    Ok(())
+}
+
+/// A standby that is refused, or asks for a slot, is none any more. It must not stay as something that nobody counts.
+#[tokio::test]
+async fn a_former_standby_has_to_leave() -> anyhow::Result<()> {
+    let (publisher, former) = (endpoint().await?, endpoint().await?);
+    let cache = Arc::new(LiveCache::default());
+    cache.push(frame(0, 0, Flags::NONE));
+    let test = async {
+        let standby = request_for(track(), Want::Standby, 0, Vec::new());
+        let (conn, (mut requests, _reply), answer) = ask(&former, &publisher, standby).await?;
+        assert_eq!(answer, NoticeKind::Ready);
+        let slot = request_for(track(), Want::Slot, 0, Vec::new());
+        let asking = async {
+            while write_control(&mut requests, &slot).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let left = timeout(PATIENCE, async { tokio::join!(asking, conn.closed()) }).await;
+        left.context("the former standby may stay")?;
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        result = publish(&publisher, &cache, 2) => anyhow::bail!("stopped too soon: {result:?}"),
+        result = test => result,
+    }
+}
+
+/// Six addresses open as many connections as they can and say nothing. Someone from another address still gets in while
+/// those are held.
+#[tokio::test]
+async fn a_few_addresses_keep_nobody_out() -> anyhow::Result<()> {
+    const EACH: usize = 12;
+    const AT_ONCE: Duration = Duration::from_secs(3);
+
+    let (publisher, viewer) = (endpoint().await?, endpoint().await?);
+    let cache = Arc::new(LiveCache::default());
+    let test = async {
+        let mut flood = tokio::task::JoinSet::new();
+        let mut flooders = Vec::new();
+        for host in 2..8 {
+            let flooder = endpoint_at([127, 0, 0, host]).await?;
+            for _ in 0..EACH {
+                let (flooder, publisher) = (flooder.clone(), publisher.clone());
+                flood.spawn(async move { dial(&flooder, &publisher).await });
+            }
+            // Its connections would end with it.
+            flooders.push(flooder);
+        }
+        let mut held = Vec::new();
+        // Those that find no place keep trying.
+        let filling = async {
+            while let Some(conn) = flood.join_next().await {
+                held.extend(conn.into_iter().flatten());
+            }
+        };
+        let _ = timeout(Duration::from_secs(1), filling).await;
+        cache.push(frame(0, 0, Flags::NONE));
+        let (played, mut plays) = tokio::sync::mpsc::unbounded_channel();
+        let play = |_: &Frame| {
+            let _ = played.send(());
+        };
+        tokio::select! {
+            result = watch(&viewer, candidate(&publisher), 0, play) => anyhow::bail!("gave up: {result:?}"),
+            first = timeout(AT_ONCE, plays.recv()) => first.context("the viewer is kept out")?,
+        };
+        let holding = held.iter().filter(|conn| conn.close_reason().is_none());
+        let holding = holding.count();
+        // Of 64 places.
+        assert!((60..=64).contains(&holding), "{holding} were held");
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        result = publish(&publisher, &cache, 2) => anyhow::bail!("stopped too soon: {result:?}"),
+        result = test => result,
+    }
 }

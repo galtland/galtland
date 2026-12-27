@@ -250,6 +250,67 @@ async fn the_stream_needs_a_direct_path_that_a_relay_helps_to_find() -> anyhow::
     anyhow::bail!("a node stopped too early")
 }
 
+/// Somebody at the viewer's own address has taken all places for direct connections, so it cannot have one. It gets in
+/// through the relay, without being refused because of the other way.
+#[tokio::test]
+async fn a_flood_does_not_stop_who_comes_directly_and_through_a_relay() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let (publisher, viewer) = (node(&url).await?, node(&url).await?);
+    let cache = Arc::new(LiveCache::default());
+    let addrs = publisher.bound_sockets();
+    let floods = async {
+        let mut flood = tokio::task::JoinSet::new();
+        let flooder = bind(NetConfig {
+            bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
+            ..NetConfig::default()
+        });
+        let flooder = flooder.await?;
+        for _ in 0..80 {
+            let to = addrs.iter().copied();
+            let to = to.fold(
+                EndpointAddr::new(publisher.id()),
+                EndpointAddr::with_ip_addr,
+            );
+            let flooder = flooder.clone();
+            flood.spawn(async move { flooder.connect(to, ALPN).await });
+        }
+        let mut held = Vec::new();
+        // Those that find no place keep trying.
+        let filling = async {
+            while let Some(conn) = flood.join_next().await {
+                held.extend(conn.into_iter().flatten());
+            }
+        };
+        let _ = timeout(Duration::from_secs(1), filling).await;
+        let holding = held.iter().filter(|conn| conn.close_reason().is_none());
+        assert_eq!(holding.count(), 64);
+        anyhow::Ok((flooder, held, flood))
+    };
+    let test = async {
+        let _flood = floods.await?;
+        cache.push(frame());
+        let mut config = config(&url, Some(&publisher));
+        if let Some(root) = &mut config.root {
+            root.addrs = addrs.clone();
+        }
+        let (first, mut played) = tokio::sync::mpsc::unbounded_channel();
+        let watches = node::run(&viewer, config, Arc::default(), |seen| {
+            if matches!(seen, Observed::Frame(_)) {
+                let _ = first.send(());
+            }
+        });
+        tokio::select! {
+            ended = watches => anyhow::bail!("stopped too early: {ended:?}"),
+            played = timeout(Duration::from_secs(4), played.recv()) => played.context("kept out")?,
+        };
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = node::run(&publisher, config(&url, None), cache.clone(), |_| {}) => anyhow::bail!("stopped too early: {ended:?}"),
+        done = test => done,
+    }
+}
+
 #[test]
 fn a_relay_outside_the_list_has_no_address() -> anyhow::Result<()> {
     let known: RelayUrl = "https://relay.example/".parse()?;
