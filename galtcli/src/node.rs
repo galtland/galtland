@@ -355,9 +355,10 @@ impl Node {
                  the stream late. Give a lower number, or none, and galt finds out by itself",
                 carries as f64 / 1e6
             ),
-            Finding::TooSmall(carries) if is_new && self.root.is_none() => warn!(
-                "the upload carries {:.1} Mbit/s, and the stream takes {need:.1}. People will see it stop and jump. Set \
-                 a lower video bitrate in OBS, under Settings > Output: {:.0} Kbps or less",
+            Finding::OnlyOne(carries) if is_new && self.root.is_none() => warn!(
+                "the only one who gets the stream from here gets {:.1} Mbit/s, and it takes {need:.1}. Their line may be \
+                 slow. If others see it stop and jump too, it is your upload. Then set a lower video bitrate in OBS, under \
+                 Settings > Output: {:.0} Kbps or less",
                 carries as f64 / 1e6,
                 // Some room for the sound, and for what is lost on the way.
                 ((carries as f64 / 1e5 / 1.2).floor() - 2.0).max(3.0) * 100.0

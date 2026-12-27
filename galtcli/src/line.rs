@@ -218,8 +218,8 @@ struct Look {
 pub enum Finding {
     /// It carries so many bits per second, which is less than was sent.
     Full(u64),
-    /// Not even one copy fits.
-    TooSmall(u64),
+    /// The only copy gets no more than this through, which is too little. That may as well be the line of whoever gets it.
+    OnlyOne(u64),
 }
 
 /// Decides how many copies are sent.
@@ -292,19 +292,20 @@ impl Judge {
         if carries * 100 > need * seen.copies as u64 * percent {
             return None;
         }
+        // Nothing changes then, or a single child with a slow line would keep others from coming. If there are two, it shows
+        // whose line it is.
+        if seen.copies == 1 {
+            return Some(Finding::OnlyOne(carries));
+        }
         if self.full_at.is_some() {
             self.patience = (2 * self.patience).min(Self::PATIENCE_MAX);
         }
         self.full_at = Some(now);
         let left = u8::try_from(seen.copies - 1).unwrap_or(u8::MAX);
         if !self.is_told {
-            self.slots = self.slots.min(fits(carries).clamp(1, left.max(1)));
+            self.slots = self.slots.min(fits(carries).clamp(1, left));
         }
-        Some(if left == 0 {
-            Finding::TooSmall(carries)
-        } else {
-            Finding::Full(carries)
-        })
+        Some(Finding::Full(carries))
     }
 }
 
@@ -391,13 +392,31 @@ mod tests {
         assert_eq!((told.divide(4, 0), *told.for_browsers().borrow()), (3, 1));
     }
 
+    /// Whoever comes first may have a slow line, and stay for long.
     #[test]
-    fn the_last_copy_stays() {
-        let mut judge = Judge::new(1, false);
-        let found = run(&mut judge, Instant::now(), 4 * MBIT, 3 * MBIT, 1);
-        assert_eq!(
-            (found, judge.slots()),
-            (Some(Finding::TooSmall(3 * MBIT)), 1)
-        );
+    fn a_single_slow_child_changes_nothing() {
+        let mut now = Instant::now();
+        let mut judge = Judge::new(2, false);
+        let alone = |judge: &mut Judge, now| {
+            (0..=20).find_map(|second| {
+                let seen = Look {
+                    copies: 1,
+                    late: 1,
+                    arrived: 2 * MBIT / 8 * second,
+                };
+                let after = Duration::from_secs(second);
+                judge.judge(seen, now + after, 4 * MBIT, |_| 0)
+            })
+        };
+        assert_eq!(alone(&mut judge, now), Some(Finding::OnlyOne(2 * MBIT)));
+        assert_eq!(judge.slots(), 2);
+        // Nor does it put off the next try of a line that was full once.
+        assert!(run(&mut judge, now, 4 * MBIT, 5 * MBIT, 2).is_some());
+        assert_eq!(judge.slots(), 1);
+        for _ in 0..7 {
+            now += Duration::from_secs(20);
+            alone(&mut judge, now);
+        }
+        assert_eq!(judge.slots(), 2);
     }
 }
