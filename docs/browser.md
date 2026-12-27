@@ -128,11 +128,12 @@ is made, and counts as half a second at most. On a line slower than the stream t
 else on that line waits behind them.
 
 A phone's line often holds packets back for a while and then lets them through at once, or loses all of them for a
-moment. The gateway takes everything on the way for lost, and repeats it, only when nothing new was confirmed for three
-round trips, and for 400 ms at least. After that it sends a single packet until one is confirmed. The library for this,
-dcsctp, did not get going again after two such pauses in a row, so `galt` carries [a changed copy](../vendor/README.md).
-These are simulations of 30 to 60 seconds of a stream of 4 Mbit/s between two ends of the gateway's own code, without a
-browser or a player. They show how late the bytes arrive, compared to when they were made:
+moment. The gateway takes everything on the way for lost, and repeats it, only when nothing new was confirmed for at
+least three of the round trips measured at the start, and for 400 ms at least. A longer pause still has that effect.
+After that it sends a single packet until one is confirmed. The library for this, dcsctp, did not get going again after
+two such pauses in a row, so `galt` carries [a changed copy](../vendor/README.md). These are simulations of 30 to 60
+seconds of a stream of 4 Mbit/s between two ends of the gateway's own code, without a browser or a player. They show how
+late the bytes arrive, compared to when they were made:
 
 | Line | Before the last two changes | Now |
 |---|---|---|

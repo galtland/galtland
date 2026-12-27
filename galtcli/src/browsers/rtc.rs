@@ -375,7 +375,7 @@ fn channel(end: End, window: u64, round_trip: Duration) -> Box<dyn DcSctpSocket>
         cwnd_mtus_initial: MIN_WINDOW as usize,
         cwnd_mtus_min: window as usize,
         max_burst: 32,
-        rto_initial: Duration::from_millis(500),
+        rto_initial: (PATIENCE * round_trip).max(Duration::from_millis(500)),
         rto_min: (PATIENCE * round_trip).max(Duration::from_millis(400)),
         max_retransmissions: None,
         max_init_retransmits: None,
@@ -581,11 +581,11 @@ mod tests {
         let mut route = Route::new(Duration::from_millis(195))?;
         route.open(|_| false)?;
         route.hold = Duration::from_millis(500);
-        let sent = route.sent;
         let (behind, _) = stream(&mut route, Duration::from_secs(30), |_| false)?;
         assert!(behind < Duration::from_millis(1_500), "{behind:?}");
         // Nothing was lost, so nothing has to be repeated.
-        assert!(route.sent - sent < 40_000, "{}", route.sent - sent);
+        let metrics = route.ends[0].sctp.get_metrics().context("it is open")?;
+        assert_eq!(metrics.rtx_packets_count, 0);
         Ok(())
     }
 
