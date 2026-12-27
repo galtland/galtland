@@ -318,8 +318,8 @@ async fn main() -> anyhow::Result<()> {
     if let Ok(filter) = EnvFilter::try_from_default_env() {
         log.with_env_filter(filter).init();
     } else {
-        // For people.
-        log.with_env_filter("warn,galtcli=info")
+        // For people, who can do nothing with what the libraries warn about.
+        log.with_env_filter("error,galt=info,galtcli=info")
             .with_target(false)
             .without_time()
             .init();

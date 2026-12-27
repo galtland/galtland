@@ -250,10 +250,13 @@ gets itself.
 Not every long round trip is a queue that this node can shorten. Others can fill it, for example with an upload to
 somewhere else, and a route can get longer for good, as when a phone moves on. The library remembers the shortest round
 trip for as long as the path lives, so the node cannot tell. Therefore a queue alone never takes a sender below one
-stream, 4.8 Mbit/s at the round trip of the moment, and a window that is smaller than that grows in spite of a queue.
+stream with what it needs beside it, 4.8 Mbit/s for a stream of 4 at the round trip of the moment, and a window that is
+smaller than that grows in spite of a queue.
 Two children at this rate leave room on a link that has just enough for them, so a queue of their own does get shorter.
 
-A connection starts with a window of 128 KiB, since a node takes a child only if it has the upload for it.
+A connection starts with a window of a quarter of a second, 128 KiB for a stream of 4 Mbit/s and never less than 14,000
+bytes, since a node takes a child only if it has the upload for it. Until 2026-12-26 it was 128 KiB for any stream, and
+newcomers of a small one filled the line of a publisher with many of them.
 
 ## Measured results
 

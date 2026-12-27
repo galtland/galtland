@@ -1,154 +1,104 @@
 # galtland
 
-galtland is an experiment in peer-to-peer live streaming: viewers carry a signed stream to each other, without
-trusting each other. It is a research prototype. Do not rely on it for anything.
+Stream live from your computer to other people, without a streaming company in between. You stream with
+[OBS](https://obsproject.com) as usual and send people a link. They watch in a browser, or in a window with the same
+program. Those who watch in a window can pass the stream on, so your own connection does not have to carry it to everybody.
+Every picture is signed, so nobody on the way can change your stream.
 
-You stream from OBS, share a link, and others watch it in a window. Viewers on ordinary connections and behind home
-routers pass the stream on among themselves, so the publisher uploads it only two or three times. How well that works
-was measured mostly on a simulated network, and between two real homes. It runs on Linux, and viewers can also watch in
-a browser. The page is made for phones too, but **no real phone has tried it yet**. There is no app for phones, no
-discovery, recording or payment.
+**This is a prototype.** Do not rely on it for anything. What you should know first:
 
-## Stream from OBS
+- **You stream from Linux only for now.** Others can watch in a browser on any system.
+- **People who stream or watch the same thing see each other's IP addresses.** The link has yours in it.
+- Whoever has the link can watch. There is no list of streams, no recording and no chat.
+- The page is made for phones too, but **no real phone and no Safari has tried it yet**.
+- Most of what is known about it was measured on a simulated network, and between two real homes.
 
-You need [Nix](https://nixos.org/download/) with flakes, and OBS. In this repository:
+## Download
 
+<!-- RELEASE: put the address of the files here, and take the next paragraph out. -->
+**There is no download yet.** Until then, build it yourself with [Nix](https://nixos.org/download/): `nix build .#galt`
+puts the archives into `result/`. They have no signature.
+
+Take `galt-x86_64-linux.tar.gz`, or `galt-aarch64-linux.tar.gz` for 64-bit ARM. It is one program for any Linux, and needs
+nothing else. Take the file with the same name and `.sig` too, and check that both are ours. In the folder where they are:
+
+<!-- RELEASE: put the public key in place of PUBLIC-KEY: ssh-ed25519 and what follows it, without the name. -->
 ```sh
-nix develop
-cargo run --release --bin galt -- publish --rtmp --key ~/my-channel.key
+echo 'galtland PUBLIC-KEY' >galtland.signer
+ssh-keygen -Y verify -f galtland.signer -I galtland -n file \
+    -s galt-x86_64-linux.tar.gz.sig <galt-x86_64-linux.tar.gz
 ```
 
-It prints the link to share, and the server and stream key to enter in OBS under Settings > Stream, with the service
-"Custom...". Then open Settings > Output, choose the Output Mode "Advanced", and set the Keyframe Interval to 1 s. Press
-Start Streaming.
+This must say `Good "file" signature for galtland`. If not, delete the file. `SHA256SUMS` has checksums for
+`sha256sum --check --ignore-missing SHA256SUMS`, which only show that nothing broke on the way. Then unpack it:
 
-The link stays the same when OBS stops and starts again. With `--key FILE` the stream key does too, even after a restart
-of `galt`. The video has to be H.264 and the audio AAC, which are the defaults of OBS. `galt` says so if something does
-not fit. Say `--bitrate` if you send more than 4 Mbit/s, and `--upload-kbit` if you can upload more or less than 12
-Mbit/s.
+```sh
+tar -xzf galt-x86_64-linux.tar.gz
+cd galt
+```
 
-Without `--rtmp`, `publish` sends a generated test signal without a picture.
+## Stream
+
+For people to watch in a browser, you need a server that has the page and introduces them to you. It never has your
+video. **None runs in public yet**, so for now take [one of your own](docs/server.md), or of somebody you know, in place
+of `live.example.org`:
+
+```sh
+./galt publish --server live.example.org
+```
+
+`galt` then says, step by step:
+
+1. what to enter in OBS, once: the server, the stream key, the bitrate and the keyframe interval,
+2. which link to send to the people who should watch,
+3. what it does on your computer and network, such as asking your router to open a port for browsers, and what came of it.
+
+Then press Start Streaming in OBS. The links are good until you stop `galt` with Ctrl+C. OBS may stop and start meanwhile.
+
+Without `--server`, `./galt publish` uses the public relays of the iroh project to introduce people to you. Then there is
+no link for browsers, and everybody watches with `galt`.
+
+**How many can watch** depends on your upload. Each person in a browser takes a whole copy from somebody with `galt`: of the
+12 Mbit/s that `galt` takes at most by itself, a stream of 4 Mbit/s fits in twice. If you have more, say so with
+`--upload-kbit`. People with `galt` who give upload make room for more.
+
+**If something does not work**, `galt` says what, and mostly what to do. If people see the stream stop and jump, your
+upload is too small for it: choose a lower bitrate in OBS. `./galt publish --help` has everything that can be set:
+
+| Option | What for |
+|---|---|
+| `--bitrate 6000000` | A stream of up to 6 Mbit/s in place of 4 |
+| `--upload-kbit 20000` | How much of your upload `galt` may take, in place of 12,000 kbit/s |
+| `--no-port-mapping` | Ask the router for nothing. People in some networks cannot watch then |
+| `--no-browsers` | Only for people with `galt` |
+| `--key FILE`, `--new-channel` | Another stream key than the one that is kept, or one for this time only |
 
 ## Watch
 
-```sh
-nix develop
-cargo run --release --bin galt -- play 'galt:...'
-```
+**In a browser**, open the link. There is nothing to install.
 
-A window opens with the first picture. Close it to stop. `galt` shows the picture with `mpv`, which the dev shell brings
-along.
-
-A viewer that says how much it can upload also passes the stream on to others. `watch` does the same without a window
-and prints how many frames arrived in time, and `relay` only passes on:
+**In a window on Linux**, download `galt` as above, and install `mpv` with the package manager of your system. Quote the
+link:
 
 ```sh
-cargo run --release --bin galt -- play 'galt:...' --upload-kbit 10000
-cargo run --release --bin galt -- watch 'galt:...'
-cargo run --release --bin galt -- relay 'galt:...' --upload-kbit 10000
+./galt play 'galt:...'
 ```
 
-The link contains the publisher's IP addresses, and nodes that serve or watch the same stream see each other's.
+If you have upload to give, `--upload-kbit 10000` passes the stream on to others. `./galt relay` does that without a
+window. The part that decodes what others send is locked in: it has no network and none of your files.
 
-### Behind home routers
+Some networks let nobody through, such as those of some companies. `galt` and the page say so. The clocks of all computers
+must be right to about 2 seconds.
 
-Nodes find each other through relay servers, by default the public ones of the iroh project. Those only introduce
-nodes: they see addresses, and video never goes through them. Many networks then allow a direct
-connection. If yours allows none, `galt` says so and exits.
+## More
 
-`--server HOST` uses [a server of your own](#a-server-of-your-own) instead, and the link says so to everybody else.
-`--no-relay` contacts none, for nodes with public addresses or on one network. The clocks of all computers must be
-right to about 2 seconds.
-
-### In a browser
-
-```sh
-cargo run --release --bin galt -- publish --rtmp --browsers=2
-scripts/build-page.sh      # writes the page to target/page, for any web server
-```
-
-`--browsers` lets any node serve browsers too, and prints a link for the page. The page takes the stream straight from
-such nodes over WebRTC, checks every frame, and plays it in the browser's own player. It uses the same relays to meet
-them, and no other servers.
-
-**With `--browsers`, `galt` asks your router to open one UDP port**, so that browsers get through without anybody's
-public address, and closes it when it stops. `--no-port-mapping` turns that off. Whoever passes the stream to a browser
-sees its IP address. Trust the page only as far as whoever serves it: see [docs/browser.md](docs/browser.md).
-
-### A server of your own
-
-```sh
-nix build .#server-archive      # a program for any Linux with systemd, the page, and what installs both
-```
-
-`galt-server` introduces nodes and browsers to each other and serves the page, so that a broadcast needs nobody else's
-servers. It never has media, limits what each address may take, and writes no address down. A small virtual server and a
-domain name are enough. A broadcast can name up to three, and goes on when one of them fails. Updating it is one step,
-and so is going back. [docs/server.md](docs/server.md) says how to set it up, what its owner could learn, and what was
-measured. **No such server runs in public yet.**
-
-## Layout
-
-- `galtcore`: identifiers, signing, wire and media formats, and per-peer checks. No I/O, and it builds for
-  `wasm32-unknown-unknown`.
-- `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
-- `galtweb`: the web page and its player, with `galtcore` and iroh compiled to WebAssembly.
-- `galtserver`: the `galt-server` program. `packaging` has its service, and tests of it on virtual machines.
-- `galtsim`: runs real `galt` processes and browsers on a simulated network and judges what they measured. It needs
-  unprivileged user namespaces, not root.
-- [docs/media.md](docs/media.md): what is taken from OBS, the media format, the player, and what a hostile publisher can
-  do.
-- [docs/browser.md](docs/browser.md): watching in a browser: how it works, what a hostile gateway, browser or page can
-  do, and measured results.
-- [docs/server.md](docs/server.md): a server of your own.
-- [docs/swarm.md](docs/swarm.md): the protocol, what it protects against, what it does not, and measured results.
-
-## Development
-
-Everything runs in the Nix dev shell:
-
-```sh
-nix develop
-scripts/ci-local.sh        # formatting, clippy, tests and the checks for the browser
-scripts/sim.sh links       # do the simulated links limit rate, delay and loss?
-scripts/sim.sh control     # 50 viewers on one publisher: must fail to get the full stream
-scripts/sim.sh small       # 2 viewers on one publisher: must get it in time
-scripts/sim.sh tree        # 6 viewers that serve each other: a quick check
-scripts/sim.sh base        # 50 viewers that serve each other
-scripts/sim.sh vanish      # nodes with children fall silent, first one and then five at once
-scripts/sim.sh leeches     # 10 of 50 cannot upload, and join first
-scripts/sim.sh farther     # routes get 100 ms longer in mid-stream
-scripts/sim.sh hostile     # 5 of 50 alter, reorder, replay, forge or withhold frames
-scripts/sim.sh hostile-top # the same with two of them next to the publisher
-scripts/sim.sh pairs       # which routers let two nodes connect directly, and how fast?
-scripts/sim.sh nat         # 20 viewers behind home, carrier-grade and symmetric NAT
-scripts/sim.sh phone       # the same with six phone-class viewers, one of which changes networks
-scripts/sim.sh narrow      # a publisher whose line carries less than it assumes
-scripts/sim.sh web         # 10 real browsers behind routers, while two of their gateways vanish
-scripts/sim.sh web-hostile # the same with gateways that cheat, and browsers that attack
-scripts/sim.sh web-crowd   # one address with 50 browsers at a gateway with 4 slots, and people who come later
-scripts/sim.sh web-pairs   # which routers let a browser reach a gateway?
-scripts/sim.sh web-play    # do browsers show the right pictures in time, with the sound that belongs to them?
-scripts/sim.sh web-phone   # the same on a phone's link with a quarter of the speed
-scripts/sim.sh web-touch   # a phone's screen: touch, turning, another tab, a locked phone, a line that breaks
-scripts/sim.sh web-slow    # a line slower than the stream, and what else is on it
-scripts/sim.sh web-far     # the first picture, over relays as far away as the public ones
-scripts/sim.sh ports       # does a router open its port, and close it in the end?
-scripts/sim.sh web-server  # two servers of our own, killed in turn while people watch
-scripts/sim.sh server-crowd # 200 viewers come to a server within a minute
-scripts/sim.sh server-abuse # somebody sends media through a server, and floods a node with introductions
-nix flake check            # sets the server up on virtual machines, updates it and goes back
-```
-
-Those with browsers fetch Chromium and Firefox from nixpkgs first. `web-pairs` takes four minutes, and the others up to
-three. A scenario prints a verdict and writes its measurements to `results/` as JSON. Run one at a time on a quiet
-machine: a run is invalid if the simulator itself fell behind. `phone` and most of those with browsers use cgroups,
-which works without root in a unit of your own: `systemd-run --user --pty -d -p Delegate=yes scripts/sim.sh phone`.
-
-## The 2022 code
-
-galtland began in 2022 as a libp2p application with desktop and browser frontends. That code was replaced, not
-ported. It is kept on the branch `archive/2022`.
+- [docs/browser.md](docs/browser.md): the page: how it works, what a hostile node, browser or page can do, and what was
+  measured.
+- [docs/media.md](docs/media.md): what is taken from OBS, the player, and what a hostile publisher can do.
+- [docs/server.md](docs/server.md): a server of your own, what its owner could learn, and what was measured.
+- [docs/swarm.md](docs/swarm.md): how nodes pass the stream on, what that protects against, what it does not, and what was
+  measured.
+- [docs/development.md](docs/development.md): building, testing, the simulator, and making a release.
 
 ## License
 

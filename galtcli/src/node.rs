@@ -165,7 +165,12 @@ pub async fn run(
         needs_relay &= home_relay(endpoint).is_none();
         if needs_relay && node.started.elapsed() > NO_RELAY {
             needs_relay = false;
-            warn!("no relay answers. Nodes behind other routers may be out of reach");
+            // A publisher heard it before the link was made.
+            if !is_publisher {
+                warn!(
+                    "no server that introduces nodes answers. Those on other networks may be out of reach"
+                );
+            }
         }
         node.decide(&mut observe);
         if let Some(ahead_us) = node.clock_error_us {
