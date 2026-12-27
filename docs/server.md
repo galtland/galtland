@@ -97,7 +97,10 @@ With a single server, those who watch go on without it, and nobody new gets in u
 
 ### Public servers, and what is the default
 
-Without `--server` and `--relay`, `galt` uses the public relays of the iroh project, as before. To change that:
+Without `--server` and `--relay`, `galt` uses the public relays of the iroh project, and has no page for browsers. Once a
+server runs in public, `PUBLIC_SERVER` in `galtcli/src/main.rs` is the place for its name: publishers who name none then
+use it, and their links name it, so that older versions of `galt` can watch too. To take the relays of the iroh project out
+altogether:
 
 1. `Relays::public()` in `galtcli/src/relays.rs` is the only place that names them for nodes. Links from then on would
    not have to name the new ones, but **versions before and after would not find each other** without `--server`.

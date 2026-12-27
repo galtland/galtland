@@ -240,6 +240,47 @@ outside is contacted. "In time" means within three seconds of publishing.
 | Android's emulator with Chrome | no stop over 2 s | [not run](#what-was-not-tested) | open |
 | [Two real networks](#between-two-real-homes), 10 minutes | direct, 99.9% in time | direct, 100% of 47,107 frames | yes |
 
+### The first picture, from far away
+
+Between two real homes the first picture took 7 to 8 s, and the simulator showed 2.8 s. It had left out what is far away.
+`web-far` has it: names of relays that lead to stand-ins 60, 100 and 700 ms away and to one that never answers, a page
+that looks them up, two browsers at home and two on a phone's link, and five rounds with new browsers. Seconds from the
+start of loading to the first picture, 20 starts each, seed 201, one after the other on 2026-12-27:
+
+| | Median | 95% within | Worst |
+|---|---|---|---|
+| The program and the page before | 4.2 | 6.1 | 6.3 |
+| Now | 2.9 | 4.8 | 5.2 |
+| Aim | | 5 | |
+
+At home it takes 2.1 to 2.9 s now, and on a phone's link 3.2 to 5.2 s. Of that, 0.4 to 0.8 s pass before the first line of
+the page's script runs, 1.0 to 1.9 s (2.6 and 3.1 s in two starts) until the browser knows its own address and asks for
+the stream, 0.3 to 0.6 s more until the publisher has answered over the relay, and 0.3 to 1.2 s until a direct way
+carries the first frame.
+
+**The aim is met narrowly, and not always.** On the same day, on a busier computer and before the last of the changes,
+five runs had 95% within 5.4 to 10.5 s or left up to 3 of 20 without a picture for 12 s. Most of these had lost one packet
+of DNS, which Linux asks for again only after 5 s, and the page cannot change that. Once a Chromium on a phone's link took
+5.1 s to reach the publisher, for a reason that was not found. Nobody has measured the new version over the real internet.
+
+### The version that can be installed
+
+One run of each scenario on 2026-12-27, seed 201. All passed: `web`, `web-hostile`, `web-crowd`, `web-pairs`, `web-play`,
+`web-phone`, `web-touch`, `web-slow`, `web-server`, `web-far` and `ports`.
+
+| | First frame, median / worst | Otherwise |
+|---|---|---|
+| `web` | 2.5 / 8.5 s, the worst with a quarter of a core | 0.014% of the traffic through relays |
+| `web-hostile` | 2.3 / 8.1 s, the same | |
+| `web-crowd` | 2.4 / 2.5 s | both people who came later got the stream |
+| `web-pairs` | 2.3 / 3.2 s | the same pairs as [below](#router-pairs) |
+| `web-play` | 1.5 / 1.6 s | 100% in time, longest stop 0.09 s, 1.15 to 1.23 s behind the publisher |
+| `web-phone` | 4.1 / 6.6 s | |
+| `web-server` | 2.0 / 4.2 s | both servers killed in turn |
+
+A router that opens ports did so after 1.1 s over UPnP, 1.6 s over NAT-PMP and 5.1 s over PCP, and again after a new start
+of the router in 12.4, 14.3 and 3.1 s in one run of `ports`. `galt` said each time what it asked for and what came of it.
+
 ### Playing
 
 `scripts/sim.sh web-play` streams a generated clip with picture and sound, and compares what the browser shows and plays

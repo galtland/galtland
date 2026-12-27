@@ -689,6 +689,33 @@ In every passed round the median of `base` was 2.13 times the payload in upload,
 1.48 seconds. The longest gap below one silent node was 0.97 seconds. Below five it was 2.28 seconds, but
 4.44 in the first round and 7.35 in the review.
 
+### The version that can be installed
+
+One run of each scenario on 2026-12-27, all with seed 201 and one program. Every required check was met. Seconds are the
+median, 95% and the worst:
+
+| Scenario | Result | Viewers with the full stream | Delay of the frames | First frame | Upload over payload |
+|---|---|---|---|---|---|
+| `hostile-top` | pass | 45 of 45 | 0.95 / 2.19 / 3.60 | 1.35 / 2.22 / 2.95 | 1.24 |
+| `hostile` | pass | 45 of 45 | 0.75 / 1.30 / 2.53 | 1.50 / 2.50 / 3.21 | 2.14 |
+| `phone` | pass | 20 of 20 | 0.38 / 0.98 / 2.08 | 2.54 / 4.80 / 5.21 | 2.16 |
+| `nat` | pass | 20 of 20 | 0.40 / 0.93 / 1.24 | 2.05 / 2.84 / 3.19 | 2.14 |
+| `base` | pass | 50 of 50 | 0.67 / 1.21 / 1.78 | 1.36 / 2.04 / 2.59 | 2.14 |
+| `vanish` | pass | 44 of 44 | 0.70 / 1.35 / 3.00 | 1.26 / 2.21 / 2.50 | 2.14 |
+| `leeches` | pass | 50 of 50 | 0.73 / 1.13 / 1.80 | 1.76 / 4.37 / 5.83 | 2.14 |
+| `farther` | pass | 50 of 50 | 0.93 / 1.98 / 3.27 | 1.23 / 2.25 / 3.17 | 2.13 |
+| `narrow` | pass | 20 of 20 | 0.69 / 1.28 / 1.71 | 2.74 / 4.05 / 4.09 | 1.09 |
+| `small` | pass | 2 of 2 | 0.06 / 0.13 / 0.26 | 0.68 / 1.00 / 1.00 | 2.14 |
+| `tree` | pass | 6 of 6 | 0.17 / 0.38 / 0.59 | 0.95 / 1.18 / 1.18 | 2.14 |
+| `control` | pass | 0 of 50 | missing | missing | 3.00 |
+| `links` | pass | | | | |
+
+The phone that got another network went on after 1.76 s. One run per scenario says less than the rounds above: some of
+the known limits show in one run of several.
+
+**`narrow`** is a publisher whose line carries 5 Mbit/s while it assumes 12. Before it [found that
+out](#the-tree), none of the 20 viewers got the full stream with seed 201.
+
 ### Runs with other seeds
 
 A review ran the same program with seeds that its development had not used: `nat` and `phone` 51 to 53, `hostile` 51 and
