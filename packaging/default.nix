@@ -14,6 +14,7 @@ let
       ../galtserver
       ../galtsim
       ../galtweb
+      ../vendor
       ../LICENSE
       ../scripts/build-page.sh
       ./galt-server.service
@@ -79,6 +80,7 @@ let
     installPhase = ''
       mkdir -p $out
       cp target/${arch}-unknown-linux-musl/release/galt LICENSE $out
+      cp vendor/dcsctp/LICENSE $out/LICENSE-dcsctp
       llvm-strip $out/galt
     '';
   };

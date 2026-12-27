@@ -21,7 +21,7 @@ pub const MAX_BROWSERS: u8 = 32;
 /// What a node gives, to other nodes and to browsers. Each kind is served by a task of its own.
 pub struct Upload {
     /// Bits per second of the stream, as its link says.
-    bitrate: u32,
+    pub bitrate: u32,
     slots: u8,
     /// Whether the user said how much there is. Then it is given, whatever the line shows.
     is_told: bool,

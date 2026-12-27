@@ -13,7 +13,7 @@ use dcsctp::api::{
     DcSctpSocket, Message, Options, PpId, SendOptions, SocketEvent, SocketTime, StreamId,
 };
 use dimpl::{Dtls, DtlsCertificate, Output};
-use galtcore::browser::{Description, MAX_CHUNK};
+use galtcore::browser::{Description, MAX_CHUNK, WINDOW};
 use is::stun::{StunMessage, StunPacket};
 use is::{Candidate, IceAgent, IceAgentEvent, IceConnectionState, IceCreds, Protocol};
 use rcgen::{CertificateParams, KeyPair};
@@ -23,8 +23,18 @@ use sha2::{Digest, Sha256};
 const MTU: usize = 1200;
 /// What encryption adds to a packet.
 const DTLS_OVERHEAD: usize = 37;
+/// The largest packet inside the encryption.
+const PACKET: usize = MTU - DTLS_OVERHEAD;
 /// How many packets [`Rtc::receive`] may get before [`Rtc::poll`].
 pub const BATCH: usize = 32;
+/// Packets that may always be on the way to a browser. By default the window halves whenever a loss is noticed, and 1% of
+/// loss leaves an eighth of what a stream needs. A node takes a browser only if it has the upload for it, as with other children.
+const MIN_WINDOW: u64 = 100;
+/// How soon everything on the way may count as lost, in round trips. A phone's line often holds packets back that long, and
+/// repeating them all makes it worse.
+const PATIENCE: u32 = 3;
+/// A round trip counts as no longer than this. Whoever answers late to look far away gets no more than that.
+const FARTHEST: Duration = Duration::from_millis(500);
 /// How many ways to a browser are remembered.
 const MAX_PATHS: usize = 16;
 /// What both sides agree on beforehand for the only channel.
@@ -94,6 +104,8 @@ pub struct Rtc {
     is_secure: bool,
     is_open: bool,
     dtls_due: Instant,
+    /// Bits per second that the browser should get.
+    bitrate: u32,
 }
 
 /// What came of [`Rtc::poll`].
@@ -113,6 +125,7 @@ impl Rtc {
         remote: Description,
         local: SocketAddr,
         random: [u8; 32],
+        bitrate: u32,
         now: Instant,
     ) -> anyhow::Result<Self> {
         let description = identity.describe(&random);
@@ -132,25 +145,11 @@ impl Rtc {
         }
         let mut dtls = Dtls::new_12(identity.config.clone(), identity.certificate.clone(), now);
         dtls.set_active(end == End::Gateway);
-        let options = Options {
-            mtu: MTU - DTLS_OVERHEAD,
-            max_message_size: MAX_CHUNK,
-            max_receiver_window_buffer_size: 64 * 1024,
-            // By default, each lost packet halves the rate, and 1% of loss leaves an eighth of what a stream needs. A
-            // node takes a browser only if it has the upload for it, as with other children.
-            cwnd_mtus_initial: 100,
-            cwnd_mtus_min: 100,
-            max_burst: 32,
-            rto_initial: Duration::from_millis(500),
-            max_retransmissions: None,
-            max_init_retransmits: None,
-            ..Options::default()
-        };
         Ok(Self {
             end,
             ice,
             dtls,
-            sctp: dcsctp::new_socket("browser", &options),
+            sctp: channel(end, MIN_WINDOW, Duration::ZERO),
             description,
             expected: remote.fingerprint,
             local,
@@ -160,6 +159,7 @@ impl Rtc {
             is_secure: false,
             is_open: false,
             dtls_due: now,
+            bitrate,
         })
     }
 
@@ -202,6 +202,7 @@ impl Rtc {
         self.sctp.buffered_amount(CHANNEL)
     }
 
+    /// Only once it is open. What is given before may never arrive.
     pub fn send(&mut self, message: Bytes) -> anyhow::Result<()> {
         let message = Message::new(CHANNEL, BINARY, message);
         let sent = self.sctp.send(message, &SendOptions::default());
@@ -283,6 +284,13 @@ impl Rtc {
                 }
                 Output::Connected => {
                     anyhow::ensure!(self.is_secure, "no certificate");
+                    // Too much does little harm, and with too little there is no picture.
+                    let round_trip = self.ice.nominated_pair_rtt().unwrap_or(FARTHEST);
+                    let round_trip = round_trip.min(FARTHEST);
+                    let window = window(self.bitrate, round_trip);
+                    self.sctp = channel(self.end, window, round_trip);
+                    self.sctp
+                        .advance_time(SocketTime::zero() + (now - self.created));
                     // A browser does the same, but repeats a lost packet only after a second. Both at once need no repeat.
                     self.sctp.connect();
                 }
@@ -343,64 +351,260 @@ impl Rtc {
     }
 }
 
+/// How many packets have to be on the way for a browser to get the stream, whatever is lost.
+fn window(bitrate: u32, round_trip: Duration) -> u64 {
+    /// Of the stream. For headers and repeats, to catch up, and for a round trip that gets longer, as on phones.
+    const PERCENT: u64 = 200;
+
+    let bytes = u64::from(bitrate) * PERCENT / 100 * round_trip.as_millis() as u64 / 8_000;
+    // More than the browser has to confirm is never on the way.
+    let most = WINDOW.div_ceil(PACKET as u64);
+    bytes.div_ceil(PACKET as u64).clamp(MIN_WINDOW, most)
+}
+
+/// The part that repeats what is lost. At least `window` packets may be on the way, as soon as the first ones arrived.
+fn channel(end: End, window: u64, round_trip: Duration) -> Box<dyn DcSctpSocket> {
+    let options = Options {
+        mtu: PACKET,
+        max_message_size: MAX_CHUNK,
+        max_receiver_window_buffer_size: match end {
+            End::Gateway => 64 * 1024,
+            // As Chromium has it.
+            End::Browser => 5 * 1024 * 1024,
+        },
+        cwnd_mtus_initial: MIN_WINDOW as usize,
+        cwnd_mtus_min: window as usize,
+        max_burst: 32,
+        rto_initial: Duration::from_millis(500),
+        rto_min: (PATIENCE * round_trip).max(Duration::from_millis(400)),
+        max_retransmissions: None,
+        max_init_retransmits: None,
+        ..Options::default()
+    };
+    dcsctp::new_socket("browser", &options)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
 
     use anyhow::Context;
+    use galtcore::random::Random;
 
     use super::*;
 
-    const WAY: Duration = Duration::from_millis(50);
+    const BITRATE: u32 = 4_000_000;
 
-    /// How long two ends that are [`WAY`] apart need to open the channel if packet `lost` is lost, and how many are sent.
-    fn open(lost: usize) -> anyhow::Result<(Duration, usize)> {
-        let begin = Instant::now();
-        let identities = [Identity::generate()?, Identity::generate()?];
-        let addrs = [1, 2].map(|port| SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), port)));
-        let make = |own: usize, end| {
-            let mut remote = identities[1 - own].describe(&[2 - own as u8; 32]);
-            remote.addrs.push(addrs[1 - own]);
-            let random = [1 + own as u8; 32];
-            Rtc::new(end, &identities[own], remote, addrs[own], random, begin)
-        };
-        let mut ends = [make(0, End::Gateway)?, make(1, End::Browser)?];
-        let mut on_the_way = VecDeque::<(Instant, usize, Vec<u8>)>::new();
-        let (mut now, mut sent) = (begin, 0);
-        while now < begin + Duration::from_secs(10) {
-            for (own, end) in ends.iter_mut().enumerate() {
-                for (_, packet) in end.poll(now)?.packets {
-                    if sent != lost {
-                        on_the_way.push_back((now + WAY, 1 - own, packet));
+    /// Two ends, and what is on the way between them. No time passes but what is simulated.
+    struct Route {
+        ends: [Rtc; 2],
+        addrs: [SocketAddr; 2],
+        way: Duration,
+        /// How long nothing goes to the browser from the begin of every two seconds on. It arrives afterwards.
+        hold: Duration,
+        on_the_way: VecDeque<(Instant, usize, Vec<u8>)>,
+        begin: Instant,
+        now: Instant,
+        sent: usize,
+    }
+
+    impl Route {
+        fn new(way: Duration) -> anyhow::Result<Self> {
+            let begin = Instant::now();
+            let identities = [Identity::generate()?, Identity::generate()?];
+            let addrs = [1, 2].map(|port| SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), port)));
+            let make = |own: usize, end| {
+                let mut remote = identities[1 - own].describe(&[2 - own as u8; 32]);
+                remote.addrs.push(addrs[1 - own]);
+                let random = [1 + own as u8; 32];
+                Rtc::new(
+                    end,
+                    &identities[own],
+                    remote,
+                    addrs[own],
+                    random,
+                    BITRATE,
+                    begin,
+                )
+            };
+            Ok(Self {
+                ends: [make(0, End::Gateway)?, make(1, End::Browser)?],
+                addrs,
+                way,
+                hold: Duration::ZERO,
+                on_the_way: VecDeque::new(),
+                begin,
+                now: begin,
+                sent: 0,
+            })
+        }
+
+        /// Lets both do what is due. Returns the messages that the browser got.
+        fn poll(&mut self, is_lost: &mut impl FnMut(usize) -> bool) -> anyhow::Result<Vec<Bytes>> {
+            let mut messages = Vec::new();
+            let held = self.held();
+            for (own, end) in self.ends.iter_mut().enumerate() {
+                let progress = end.poll(self.now)?;
+                for (_, packet) in progress.packets {
+                    if !is_lost(self.sent) {
+                        let mut arrives = self.now + self.way;
+                        if own == 0 {
+                            arrives += held;
+                        }
+                        let later = |(at, ..): &(Instant, usize, Vec<u8>)| *at <= arrives;
+                        let place = self.on_the_way.partition_point(later);
+                        self.on_the_way.insert(place, (arrives, 1 - own, packet));
                     }
-                    sent += 1;
+                    self.sent += 1;
+                }
+                if own == 1 {
+                    messages = progress.messages;
                 }
             }
-            if ends.iter().all(Rtc::is_open) {
-                return Ok((now - begin, sent));
-            }
-            let due = ends.iter_mut().map(Rtc::due).min().context("two ends")?;
-            now = match on_the_way.pop_front_if(|(at, ..)| *at <= due) {
+            Ok(messages)
+        }
+
+        fn held(&self) -> Duration {
+            let at = (self.now - self.begin).as_millis() % 2_000;
+            self.hold.saturating_sub(Duration::from_millis(at as u64))
+        }
+
+        /// Goes on to the next thing that happens, `until` at the latest.
+        fn wait(&mut self, until: Instant) -> anyhow::Result<()> {
+            let due = self.ends.iter_mut().map(Rtc::due).min();
+            let due = due.context("two ends")?.min(until);
+            self.now = match self.on_the_way.pop_front_if(|(at, ..)| *at <= due) {
                 Some((at, to, packet)) => {
-                    ends[to].receive(&packet, addrs[1 - to], at)?;
+                    self.ends[to].receive(&packet, self.addrs[1 - to], at)?;
                     at
                 }
-                None => due.max(now + Duration::from_millis(1)),
+                None => due.max(self.now + Duration::from_millis(1)),
             };
+            Ok(())
         }
-        anyhow::bail!("it does not open")
+
+        /// Returns how long it took to open the channel.
+        fn open(&mut self, mut is_lost: impl FnMut(usize) -> bool) -> anyhow::Result<Duration> {
+            let until = self.begin + Duration::from_secs(10);
+            while self.now < until {
+                self.poll(&mut is_lost)?;
+                if self.ends.iter().all(Rtc::is_open) {
+                    return Ok(self.now - self.begin);
+                }
+                self.wait(until)?;
+            }
+            anyhow::bail!("it does not open")
+        }
     }
 
     #[test]
     fn no_lost_packet_holds_the_opening_up_for_long() -> anyhow::Result<()> {
-        let (usual, sent) = open(usize::MAX)?;
+        const WAY: Duration = Duration::from_millis(50);
+
+        let mut route = Route::new(WAY)?;
+        let (usual, sent) = (route.open(|_| false)?, route.sent);
         for lost in 0..sent {
-            let (took, _) = open(lost)?;
+            let took = Route::new(WAY)?.open(|packet| packet == lost)?;
             assert!(
                 took < usual + Duration::from_millis(600),
                 "{lost} of {sent}: {took:?}, not {usual:?}"
             );
         }
         Ok(())
+    }
+
+    /// Sends a stream to the browser for `time`. Returns how far behind it was at worst, and how far in the end.
+    fn stream(
+        route: &mut Route,
+        time: Duration,
+        mut is_lost: impl FnMut(Duration) -> bool,
+    ) -> anyhow::Result<(Duration, Duration)> {
+        const EVERY: Duration = Duration::from_millis(25);
+
+        let begin = route.now;
+        let size = BITRATE as usize / 8 * EVERY.as_millis() as usize / 1_000;
+        let (mut made, mut arrived) = (0, 0);
+        let mut waiting = VecDeque::new();
+        let (mut worst, mut behind) = (Duration::ZERO, Duration::ZERO);
+        while route.now < begin + time {
+            while begin + EVERY * made <= route.now {
+                waiting.push_back(Bytes::from(vec![0; size]));
+                made += 1;
+            }
+            // Like the gateway, which keeps the rest for itself.
+            while route.ends[0].queued() < 64 * 1024
+                && let Some(message) = waiting.pop_front()
+            {
+                route.ends[0].send(message)?;
+            }
+            let elapsed = route.now - begin;
+            arrived += route.poll(&mut |_| is_lost(elapsed))?.len() as u32;
+            behind = route.now - (begin + EVERY * arrived).min(route.now);
+            worst = worst.max(behind);
+            route.wait(begin + EVERY * made)?;
+        }
+        Ok((worst, behind))
+    }
+
+    /// As measured between a home and a data centre on another continent: 330 ms there and back, and 1.5% lost.
+    #[test]
+    fn a_long_route_that_loses_some_carries_the_stream() -> anyhow::Result<()> {
+        for seed in 1..=3 {
+            let mut random = Random(seed);
+            let mut route = Route::new(Duration::from_millis(165))?;
+            route.open(|_| random.below(1_000) < 15)?;
+            let is_lost = |_| random.below(1_000) < 15;
+            let (behind, _) = stream(&mut route, Duration::from_secs(30), is_lost)?;
+            assert!(behind < Duration::from_millis(1_500), "{seed}: {behind:?}");
+        }
+        Ok(())
+    }
+
+    /// A phone's line now and then carries nothing at all for a moment.
+    #[test]
+    fn the_stream_catches_up_after_outages() -> anyhow::Result<()> {
+        for way in [25, 50, 100, 165] {
+            let mut route = Route::new(Duration::from_millis(way))?;
+            route.open(|_| false)?;
+            let is_lost =
+                |elapsed: Duration| (1_000..1_800).contains(&(elapsed.as_millis() % 5_000));
+            let (behind, last) = stream(&mut route, Duration::from_secs(25), is_lost)?;
+            assert!(behind < Duration::from_secs(3), "{way}: {behind:?}");
+            assert!(last < Duration::from_millis(way + 50), "{way}: {last:?}");
+        }
+        Ok(())
+    }
+
+    /// It also holds everything back for a moment, and then lets it all through at once.
+    #[test]
+    fn the_stream_keeps_up_on_a_line_that_holds_it_back() -> anyhow::Result<()> {
+        let mut route = Route::new(Duration::from_millis(195))?;
+        route.open(|_| false)?;
+        route.hold = Duration::from_millis(500);
+        let sent = route.sent;
+        let (behind, _) = stream(&mut route, Duration::from_secs(30), |_| false)?;
+        assert!(behind < Duration::from_millis(1_500), "{behind:?}");
+        // Nothing was lost, so nothing has to be repeated.
+        assert!(route.sent - sent < 40_000, "{}", route.sent - sent);
+        Ok(())
+    }
+
+    /// The first packets take longer than the time after which the transport repeats them.
+    #[test]
+    fn the_stream_gets_going_far_away() -> anyhow::Result<()> {
+        let mut route = Route::new(Duration::from_millis(250))?;
+        route.open(|_| false)?;
+        let (behind, last) = stream(&mut route, Duration::from_secs(15), |_| false)?;
+        assert!(behind < Duration::from_millis(1_500), "{behind:?}");
+        assert!(last < Duration::from_millis(300), "{last:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_window_has_bounds() {
+        let far = Duration::from_millis(330);
+        assert_eq!(window(4_000_000, far), 284);
+        assert_eq!(window(0, far), MIN_WINDOW);
+        assert!(window(u32::MAX, FARTHEST) * PACKET as u64 <= WINDOW + PACKET as u64);
     }
 }

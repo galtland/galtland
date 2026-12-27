@@ -1,7 +1,7 @@
 # Watching in a browser
 
 How a web page plays a broadcast that it gets from ordinary galtland nodes, what that protects against, and what was
-measured. The page checks every frame before it plays it. It was never tried on a real phone, see [what was not
+measured. The page checks every frame before it plays it. Only one real phone tried it, see [what was not
 tested](#what-was-not-tested).
 
 The words of [the swarm](swarm.md#terms) apply here too. In addition:
@@ -112,7 +112,7 @@ There is no TURN, so no server ever forwards media.
 - **Memory.** At most 16 MB of frames wait for something before them. The browser keeps up to ten seconds of what was
   played.
 - **A button** when the browser wants somebody to press one before it plays sound, and a plain message when nobody
-  answers, everybody is full, the network lets nothing through, the device's clock is wrong, the connection is too slow,
+  answers, everybody is full, the network or the browser itself lets nothing through, the device's clock is wrong, the connection is too slow,
   the link is wrong, or the browser cannot play this.
 - **Nobody watching.** After ten seconds in the background without sound, paused, or before the first press, the page
   leaves its gateway and downloads nothing. It goes on with what is live when somebody comes back. **A tab in the
@@ -121,9 +121,27 @@ There is no TURN, so no server ever forwards media.
 
 ### A connection that is too slow
 
-A gateway always keeps at least 100 packets on the way to a browser, about 120 kB. On a line slower than the stream they
-wait in front of it, and everything else on that line waits behind them. The page finds out within 8 to 16 seconds,
-stops, and says "Your connection is too slow for this broadcast, or whoever passes it on is." Then it downloads nothing
+A gateway always lets at least 100 packets be on the way to a browser, about 120 kB, however many losses there are. On a
+long route that is less than the stream needs: 2.8 Mbit/s with 330 ms there and back. So once the first packets arrived,
+it lets twice the stream's bytes of one round trip be on the way there. The round trip is measured when the connection
+is made, and counts as half a second at most. On a line slower than the stream they wait in front of it, and everything
+else on that line waits behind them.
+
+A phone's line often holds packets back for a while and then lets them through at once, or loses all of them for a
+moment. The gateway takes everything on the way for lost, and repeats it, only when nothing new was confirmed for three
+round trips, and for 400 ms at least. After that it sends a single packet until one is confirmed. The library for this,
+dcsctp, did not get going again after two such pauses in a row, so `galt` carries [a changed copy](../vendor/README.md).
+These are simulations of 30 to 60 seconds of a stream of 4 Mbit/s between two ends of the gateway's own code, without a
+browser or a player. They show how late the bytes arrive, compared to when they were made:
+
+| Line | Before the last two changes | Now |
+|---|---|---|
+| 390 ms there and back, holds everything back for 0.5 s every 2 s | up to 6.0 s late | up to 1.1 s |
+| 390 ms there and back, holds everything back for 2 s every 10 s | up to 6.4 s late | up to 4.5 s |
+| 330 ms there and back, loses everything for 0.8 s every 10 s | up to 2.5 s late | up to 2.3 s |
+| 330 ms there and back, loses 1.5% | up to 0.9 s late | up to 1.2 s |
+
+If too little arrives in time, the page finds out within 8 to 16 seconds, stops, and says "Your connection is too slow for this broadcast, or whoever passes it on is." Then it downloads nothing
 until somebody presses "Try again". There is one quality, so it has nothing smaller to offer.
 
 ### Leaving and finding
@@ -621,14 +639,18 @@ A browser on a network with only IPv6 cannot watch now, unless its provider tran
 
 ## What was not tested
 
-- **No real phone, neither an iPhone nor one with Android**, and no battery. The page has what iPhones need, as far as
-  that is known: `ManagedMediaSource`, a start with the press of a button, and their own full screen. Nobody has seen it
-  work there. What stands in for a phone is Chromium with a phone's screen and touch, and browsers with a quarter of a
-  fast core on a phone-class link.
+- **Only one real phone**, with Android, for less than a minute on 2026-12-27, and no battery. Chrome played over mobile
+  data, about nine seconds behind, which was before [long routes](#a-connection-that-is-too-slow) got a larger window.
+  On the Wi-Fi of the publisher no packet of Chrome arrived there, though others did. Vanadium showed nothing on any
+  network. It is said to block direct connections unless told otherwise, and Chromium with that setting fails in the
+  same way.
+- **No iPhone.** The page has what iPhones need, as far as that is known: `ManagedMediaSource`, a start with the press
+  of a button, and their own full screen. Nobody has seen it work there. What stands in for a phone is Chromium with a
+  phone's screen and touch, and browsers with a quarter of a fast core on a phone-class link.
 - **Safari.** WebKitGTK 2.54.3, the build of WebKit for Linux, is not Safari. The one of nixpkgs has no WebRTC, so the
   page cannot connect there, and says that this browser cannot show the broadcast. Fragments as the page makes them did
   play in it through `ManagedMediaSource`, 22 seconds and about 640 pictures in the right order.
-- **Chrome on Android.** The emulator comes only with the Android SDK, whose license somebody has to accept, and an
+- **Chrome on Android in a simulation.** The emulator comes only with the Android SDK, whose license somebody has to accept, and an
   image of the system with Chrome comes under Google's terms too. With both, it should be possible to try the page there
   without an account.
 - Two real homes, each behind its own router. Also more than one pair of real networks, and Firefox between them.

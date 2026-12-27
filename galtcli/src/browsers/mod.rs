@@ -811,6 +811,7 @@ impl Browsers {
             offer,
             local,
             random,
+            self.config.upload.bitrate,
             now.into_std(),
         )?;
         let description = Description {

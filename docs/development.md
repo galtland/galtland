@@ -7,6 +7,7 @@
 - `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
 - `galtweb`: the web page and its player, with `galtcore` and iroh compiled to WebAssembly.
 - `galtserver`: the `galt-server` program. `packaging` has its service, and tests of it on virtual machines.
+- `vendor`: dcsctp 0.1.18 with [a change of ours](../vendor/README.md).
 - `galtsim`: runs real `galt` processes and browsers on a simulated network and judges what they measured. It needs
   unprivileged user namespaces, not root.
 

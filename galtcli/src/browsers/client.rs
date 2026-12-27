@@ -107,7 +107,7 @@ impl Browser {
         route.connect(addr)?;
         let local = (route.local_addr()?.ip(), socket.local_addr()?.port()).into();
         let now = Instant::now().into_std();
-        let rtc = Rtc::new(End::Browser, &identity, answer, local, random, now)?;
+        let rtc = Rtc::new(End::Browser, &identity, answer, local, random, 0, now)?;
         let mut browser = Self {
             rtc,
             socket,

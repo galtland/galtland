@@ -671,8 +671,6 @@ dependencies = [
 [[package]]
 name = "dcsctp"
 version = "0.1.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dfcd59db998bb8dfba4238b5c71390a52389714b1d108a9f8cfb163dca671de"
 dependencies = [
  "bytes",
  "fastrand",
