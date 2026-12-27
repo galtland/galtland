@@ -79,19 +79,36 @@ The signature on a frame only proves who published it. So a player checks everyt
 whole NAL units with a picture in them, and that a key frame is one. It does so without copying or decoding. What is
 wrong ends `galt play` with an error, since no other node could have the stream in a better state.
 
-**The player.** Decoders are large and what they get comes from strangers. `galt play` runs `mpv`, a process of its own,
-and feeds it one pipe. It starts `mpv` without the user's configuration, scripts, its own network helpers or a terminal,
-with a fixed input format, and with a limit on the size of the picture. Closing the window ends `galt`.
+**The player.** Decoders are large and what they get comes from strangers. So `galt play` runs `mpv` twice, both times
+without the user's configuration, scripts, its own network helpers or a terminal, and with a fixed input format:
+
+1. One decodes, and writes raw pictures and sound to a pipe. It is locked in before it sees anything: no sockets and so
+   no network and no other program, no file of the user to read, nothing to write or change, no signals, no variables of
+   the shell. It can read programs and libraries (`/usr`, `/lib`, `/bin`, `/nix/store`), and see whether a file exists.
+   `galt` does this itself with Landlock and seccomp, and nothing has to be installed. A kernel without Landlock (before
+   5.13, or where it is turned off) plays nothing, and `galt` says so.
+2. The other one shows them in a window. It needs the display and the sound, so it has the rights of the user. It takes
+   only raw pictures and PCM sound. Parsers are off, and every decoder is refused.
+
+One locked process would not do: it would need the sockets of the display and of the sound, and with those come the
+session bus, which starts programs, and on X11 all other windows. `galtcli/tests/decoder.rs` tries 16 ways out in the
+place of the first `mpv`. Closing the window ends `galt`.
+
+Measured on a virtual display without a graphics card, 1080p with 60 pictures a second: the same delay as with a single
+`mpv` (after 6 s both showed the picture of 3.02 s), 8.2 s of processor time in place of 6.4 s for 6 s of playing, and
+0.92 GB of memory in both processes in place of 0.51 GB. Picture and sound came through with `mpv` 0.35, 0.39 and 0.42.
 
 **Slow players.** Frames wait for the player for at most 4 seconds and 64 MiB. Then it goes on with the newest group.
-`mpv` holds at most 2 seconds and 32 MiB more. A paused window thus costs no memory, and is live again when it goes on.
+The first `mpv` holds at most a second or 32 MiB more, and the second a second or 192 MiB of raw pictures. A paused window
+thus costs no more memory, and is live again when it goes on.
 A frame that is missing may still come up to 1.5 seconds after the next group began. Then that group is next.
 
 ## What this does not protect against
 
 - **A hostile publisher.** It can sign any picture and sound. It can also sign data that looks right on the outside and
-  attacks a defect in the decoder. That would hit the `mpv` process of everyone who plays the stream, with the rights of
-  the user: `mpv` is not in a sandbox. Nodes that only watch or relay decode nothing. A publisher can also change the
+  attacks a defect in the decoder. That would hit the locked `mpv` of everyone who plays the stream. From there it could
+  show what it likes in the window, use the processor, and attack the kernel or how the second `mpv` reads raw pictures.
+  Nodes that only watch or relay decode nothing. A publisher can also change the
   configuration with every key frame, and then the window opens anew each time.
 - **A hostile sender.** Without the stream key it can hold the 8 connections open, 5 seconds each, and keep OBS out for
   as long as it goes on. With the key it is the publisher's source, and what it sends is signed. It cannot crash the

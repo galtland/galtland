@@ -7,6 +7,7 @@ pub mod cache;
 pub mod channel;
 pub mod child;
 mod congestion;
+pub mod decoder;
 pub mod ingest;
 pub mod line;
 pub mod log;

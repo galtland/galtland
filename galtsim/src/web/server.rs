@@ -108,7 +108,12 @@ pub async fn run(
         let mut args = vec!["relay", &link, "--upload-kbit", "60000", "--browsers=10"];
         args.extend(trust);
         gateway.start(galt, &args)?;
-        links.push(gateway.web_link().await?);
+        let (page, link) = gateway.page_and_link().await?;
+        anyhow::ensure!(
+            page.is_empty(),
+            "vouches for {page}, which only the link named"
+        );
+        links.push(link);
     }
     let mut args = vec!["watch", &link, "--upload-kbit", "10000"];
     args.extend(trust);

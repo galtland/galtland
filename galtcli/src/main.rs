@@ -15,6 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use data_encoding::HEXLOWER;
 use galtcli::browsers::{self, Router};
 use galtcli::cache::LiveCache;
+use galtcli::decoder::become_decoder;
 use galtcli::line::{MAX_BROWSERS, Upload};
 use galtcli::log::Log;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us, reach};
@@ -63,6 +64,12 @@ enum Command {
     Watch(Watch),
     /// Pass a broadcast on without watching it.
     Relay(Relay),
+    /// What `play` starts to decode in.
+    #[command(hide = true)]
+    Decode {
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Args)]
@@ -180,21 +187,16 @@ fn server(name: &str) -> Result<String, &'static str> {
 }
 
 impl Node {
-    /// Those servers that the link names count only if the command line says nothing else.
-    fn take_servers(&mut self, link: &Link) {
-        if self.servers.is_empty() && self.relays.is_empty() && !self.no_relay {
-            self.servers.clone_from(&link.servers);
-        }
-    }
-
-    fn net(&self, bitrate: u32) -> anyhow::Result<NetConfig> {
+    /// Those servers that a link names count only if the command line says nothing else.
+    fn net(&self, bitrate: u32, of_link: &[String]) -> anyhow::Result<NetConfig> {
+        let says_nothing = self.servers.is_empty() && self.relays.is_empty();
         let relays = if self.no_relay {
             Relays::default()
-        } else if self.servers.is_empty() && self.relays.is_empty() {
+        } else if says_nothing && of_link.is_empty() {
             Relays::public()
         } else {
-            let servers = self
-                .servers
+            let servers = if says_nothing { of_link } else { &self.servers };
+            let servers = servers
                 .iter()
                 .map(|name| format!("https://{name}/").parse());
             let servers = servers.collect::<Result<Vec<RelayUrl>, _>>()?;
@@ -345,6 +347,7 @@ async fn main() -> anyhow::Result<()> {
             let followed = follow(link, upload_kbit, node, &log, |_| {}, interrupted());
             followed.await?.1
         }
+        Command::Decode { check } => become_decoder(check).map(|never| match never {}),
     }
 }
 
@@ -456,7 +459,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         broadcast,
         track: MEDIA_TRACK,
     };
-    let net = node.net(bitrate)?;
+    let net = node.net(bitrate, &[])?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
     if !relays.is_empty() {
@@ -564,13 +567,12 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
 async fn follow(
     link: Link,
     upload_kbit: u32,
-    mut node: Node,
+    node: Node,
     log: &RefCell<Log>,
     show: impl Fn(&Frame),
     until: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<(Summary, anyhow::Result<()>)> {
-    node.take_servers(&link);
-    let net = node.net(link.bitrate)?;
+    let net = node.net(link.bitrate, &link.servers)?;
     let relays = net.relays.clone();
     let endpoint = bind(net).await?;
     let upload = node.upload(&link, Some(upload_kbit))?;
@@ -585,7 +587,15 @@ async fn follow(
         track: MEDIA_TRACK,
     };
     if node.browsers.is_some() {
-        eprintln!("For browsers that watch through this node:");
+        // Whoever made the link can have named any server, and its page can be anything.
+        eprintln!(
+            "For browsers that watch through this node{}:",
+            if node.servers.is_empty() {
+                ", behind the address of a page that you trust"
+            } else {
+                ""
+            }
+        );
         for page in pages(&endpoint, track, Some(&link.root), &node.servers) {
             println!("{page}");
         }

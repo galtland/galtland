@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Shows a broadcast in the window of `mpv`, a process of its own.
+//! Shows a broadcast in a window of `mpv`.
 //!
-//! Decoders are large, and what they get comes from strangers. So `mpv` gets one pipe with checked media and nothing
-//! else: no configuration, no scripts and no address to open.
+//! There are two. One decodes, and is locked in, see [`crate::decoder`]. The other has the window, and so all rights of
+//! the user. It gets raw pictures and sound from the first, and has to take nothing else, in case that somebody took that
+//! one over. Both get one pipe, and no configuration, scripts or address to open.
 
 use std::cell::RefCell;
-use std::io;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -18,9 +18,10 @@ use galtcore::playout::{Clock, Next, Playout, Take};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Notify;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::info;
 
+use crate::decoder;
 use crate::net::now_us;
 
 /// Verified frames on their way to the player.
@@ -71,13 +72,10 @@ impl Queue {
     }
 }
 
-/// Fails with advice if there is no `mpv`.
+/// Fails if there is no `mpv`, or if it cannot be locked in. The reason is on the screen then.
 pub async fn check() -> anyhow::Result<()> {
-    let mut mpv = Command::new("mpv");
-    let mpv = mpv.args(["--no-config", "--version"]).stdout(Stdio::null());
-    mpv.status().await.context(
-        "galt shows the picture with mpv, which could not be started. Install mpv, and try again",
-    )?;
+    let status = decoder::command(true).status().await?;
+    anyhow::ensure!(status.success(), "nothing here can play the stream");
     Ok(())
 }
 
@@ -89,8 +87,8 @@ pub async fn run(queue: &Queue, mut played: impl FnMut(Position, &Media)) -> any
     loop {
         let next = tokio::select! {
             next = queue.next() => next,
-            status = async { window.as_mut().expect("checked below").child.wait().await }, if window.is_some() => {
-                return judge(status?);
+            ended = async { window.as_mut().expect("checked below").players.end().await }, if window.is_some() => {
+                return ended;
             }
         };
         let Some(next) = next else { break };
@@ -112,33 +110,57 @@ pub async fn run(queue: &Queue, mut played: impl FnMut(Position, &Media)) -> any
         let tag = window.tag(&media);
         let is_written = tokio::select! {
             written = window.input.write_all(&tag) => written.is_ok(),
-            _ = window.child.wait() => false,
+            _ = window.players.screen.wait() => false,
         };
         if !is_written {
-            return judge(window.child.wait().await?);
+            return window.players.end().await;
         }
         if media != Media::Nothing {
             played(next.position, &media);
         }
     }
     if let Some(Window {
-        mut child, input, ..
+        mut players, input, ..
     }) = window
     {
         drop(input);
-        return judge(child.wait().await?);
+        return players.end().await;
     }
     Ok(())
 }
 
-fn judge(status: ExitStatus) -> anyhow::Result<()> {
-    anyhow::ensure!(status.success(), "mpv failed: {status}");
-    Ok(())
+/// The two processes. They are killed when this is dropped.
+struct Players {
+    decoder: Child,
+    screen: Child,
 }
 
-/// A running player. It is killed when this is dropped.
+impl Players {
+    /// Waits until the user closes the window, or everything is played. Fails if one of the two does.
+    async fn end(&mut self) -> anyhow::Result<()> {
+        /// When the window is gone, so is the decoder, which nobody listens to any more. If the window stays longer, the
+        /// decoder has another reason.
+        const BOTH: Duration = Duration::from_millis(500);
+
+        let decoded = tokio::select! {
+            biased;
+            _ = self.screen.wait() => None,
+            status = self.decoder.wait() => Some(status?),
+        };
+        if decoded.is_some_and(|status| !status.success())
+            && timeout(BOTH, self.screen.wait()).await.is_err()
+        {
+            anyhow::bail!("mpv could not decode this stream");
+        }
+        let status = self.screen.wait().await?;
+        anyhow::ensure!(status.success(), "mpv failed: {status}");
+        Ok(())
+    }
+}
+
+/// A running player.
 struct Window {
-    child: Child,
+    players: Players,
     input: ChildStdin,
     config: Config,
     clock: Clock,
@@ -147,7 +169,7 @@ struct Window {
 }
 
 impl Window {
-    fn open(config: Config) -> io::Result<Self> {
+    fn open(config: Config) -> anyhow::Result<Self> {
         const ARGS: &[&str] = &[
             "--no-config",
             "--load-scripts=no",
@@ -160,29 +182,39 @@ impl Window {
             "--force-window=yes",
             "--idle=no",
             "--keep-open=no",
+            "--sid=no",
+            // Raw pictures and sound, and nothing that has to be parsed or decoded.
             "--demuxer=lavf",
-            "--demuxer-lavf-format=flv",
-            "--demuxer-lavf-analyzeduration=1",
-            // Enough to bridge small hiccups. What it does not take in waits here, where it can be skipped.
+            "--demuxer-lavf-format=nut",
+            "--demuxer-lavf-probe-info=no",
+            "--demuxer-lavf-o=fflags=+noparse",
+            "--vd-lavc-o=codec_whitelist=rawvideo",
+            "--ad-lavc-o=codec_whitelist=pcm_s16le",
+            // Enough to bridge small hiccups. The size is for a second of 1080p with 60 pictures.
             "--cache=yes",
-            "--cache-secs=2",
+            "--cache-secs=1",
             "--cache-pause-initial=yes",
             "--cache-pause-wait=0.7",
-            "--demuxer-max-bytes=32MiB",
+            "--demuxer-max-bytes=192MiB",
             "--demuxer-max-back-bytes=0",
-            // Four times 4K. A small stream can claim to be a huge picture.
-            "--vd-lavc-o=max_pixels=33177600",
+            // Not "-": where it finds no graphics driver, mpv 0.39 closes the standard input by mistake while it looks
+            // for another one. This opens it once more.
             "--",
-            "-",
+            "/dev/stdin",
         ];
 
-        let mut mpv = Command::new("mpv");
-        let mpv = mpv.args(ARGS).stdin(Stdio::piped()).stdout(Stdio::null());
-        let mut child = mpv.kill_on_drop(true).spawn()?;
-        let input = child.stdin.take().expect("it is piped");
+        let mut decoder = decoder::command(false);
+        // Its words can come from whoever took it over, and the terminal obeys some.
+        let decoder = decoder.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut decoder = decoder.stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+        let input = decoder.stdin.take().expect("it is piped");
+        let raw: Stdio = decoder.stdout.take().expect("it is piped").try_into()?;
+        let mut screen = Command::new("mpv");
+        let screen = screen.args(ARGS).stdin(raw).stdout(Stdio::null());
+        let screen = screen.kill_on_drop(true).spawn()?;
         info!("the picture is here. Close its window to stop");
         Ok(Self {
-            child,
+            players: Players { decoder, screen },
             input,
             head: head(&config),
             config,

@@ -343,10 +343,18 @@ impl Node {
 
     /// What a link for browsers has behind the address of its page.
     pub async fn web_link(&self) -> anyhow::Result<String> {
+        let (_, link) = self.page_and_link().await?;
+        Ok(link)
+    }
+
+    /// Both, and the address is empty if the program knows none.
+    pub async fn page_and_link(&self) -> anyhow::Result<(String, String)> {
         let printed = timeout(Duration::from_secs(15), async {
             loop {
-                if let Some(link) = self.line(|line| line.contains('#')) {
-                    return link.rsplit('#').next().unwrap_or_default().to_owned();
+                if let Some(line) = self.line(|line| line.contains('#'))
+                    && let Some((page, link)) = line.split_once('#')
+                {
+                    return (page.to_owned(), link.to_owned());
                 }
                 sleep(Duration::from_millis(10)).await;
             }
