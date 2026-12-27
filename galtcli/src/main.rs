@@ -418,14 +418,13 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         mut node,
     } = args;
     let signal = Signal::new(bitrate, frames_per_second)?;
-    if let Some(told) = upload_kbit {
-        let takes = copy_takes(bitrate).div_ceil(1000);
-        anyhow::ensure!(
-            u64::from(told) >= takes,
-            "an upload of {told} kbit/s is too small for this stream: a single viewer takes {takes}. Give a lower \
-             --bitrate, and enter it in OBS too"
-        );
-    }
+    let gives = upload_kbit.unwrap_or(USUAL_KBIT);
+    let takes = copy_takes(bitrate).div_ceil(1000);
+    anyhow::ensure!(
+        u64::from(gives) >= takes,
+        "an upload of {gives} kbit/s is too small for this stream: a single viewer takes {takes}. If your line has more, \
+         say so with --upload-kbit. If not, give a lower --bitrate, and enter it in OBS too"
+    );
     if node.servers.is_empty() && node.relays.is_empty() && !node.no_relay {
         node.servers
             .extend(PUBLIC_SERVER.into_iter().map(str::to_owned));
@@ -508,7 +507,7 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
         asks_public_relays: !node.no_relay && node.servers.is_empty() && node.relays.is_empty(),
         obs: obs.transpose()?,
         key_file,
-        upload_kbit: upload_kbit.unwrap_or(USUAL_KBIT),
+        upload_kbit: gives,
         asks_router: router.is_some(),
     };
     guide.print();

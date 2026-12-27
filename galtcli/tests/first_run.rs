@@ -46,11 +46,13 @@ fn a_streamer_enters_the_key_once_and_hears_what_does_not_fit() -> anyhow::Resul
     assert_eq!(after(&second, "Stream Key:"), Some(key));
     let (other, _) = publish(&home, &["--new-channel"])?;
     assert_ne!(after(&other, "Stream Key:"), Some(key));
-    let (refused, links) = publish(&home, &["--upload-kbit=4000"])?;
-    assert!(
-        refused.contains("too small for this stream") && links.is_empty(),
-        "{refused}"
-    );
+    for more in ["--upload-kbit=4000", "--bitrate=12000000"] {
+        let (refused, links) = publish(&home, &[more])?;
+        assert!(
+            refused.contains("too small for this stream") && links.is_empty(),
+            "{refused}"
+        );
+    }
     std::fs::remove_dir_all(&home)?;
     Ok(())
 }
