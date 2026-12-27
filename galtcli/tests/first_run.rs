@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const ALONE: [&str; 5] = [
     "publish",
@@ -64,15 +65,15 @@ fn no_link_goes_out_while_the_server_is_down() -> anyhow::Result<()> {
     galt.args(["publish", "--test-signal", "--new-channel"]);
     // Nobody answers there: the name leads nowhere by definition.
     galt.args(["--bind=127.0.0.1:0", "--server=server.invalid"]);
-    let mut process = galt.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let mut says = BufReader::new(process.stderr.take().unwrap()).lines();
-    let waits = says.find(|line| line.as_ref().is_ok_and(|line| line.contains("No answer from server.invalid")));
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let process = galt.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut process = process.spawn()?;
+    // It waits 10 seconds for an answer before it says so.
+    std::thread::sleep(Duration::from_secs(13));
     process.kill()?;
-    let mut links = String::new();
-    process.stdout.take().unwrap().read_to_string(&mut links)?;
-    process.wait()?;
-    assert!(waits.is_some() && links.is_empty(), "{links}");
+    let ended = process.wait_with_output()?;
+    let text = String::from_utf8(ended.stderr)?;
+    assert!(text.contains("cannot reach server.invalid"), "{text}");
+    assert!(ended.stdout.is_empty(), "{:?}", ended.stdout);
     Ok(())
 }
 

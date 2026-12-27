@@ -72,7 +72,7 @@ impl Guide<'_> {
                 "   No link for browsers. That needs a server with the page: leave out --no-browsers, --no-relay and --relay."
             );
         } else {
-            eprintln!("   In a browser, on any system:\n");
+            eprintln!("   In a browser that has WebRTC, H.264 and AAC, as most do:\n");
             for page in self.pages {
                 println!("{page}");
             }

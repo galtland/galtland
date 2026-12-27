@@ -7,9 +7,10 @@ Every picture is signed, so nobody on the way can change your stream.
 
 **This is a prototype.** Do not rely on it for anything. What you should know first:
 
-- **You stream from Linux only for now.** Others can watch in a current browser. Chromium and Firefox on Linux were tried.
-  A network with only IPv6 is not enough.
-- **People who stream or watch the same thing can see each other's IP addresses.** The link for `galt` has yours in it.
+- **You stream from Linux only for now.** Others can watch in a browser that has WebRTC, H.264 and AAC, over IPv4.
+  Chromium and Firefox on Linux were tried.
+- **Whoever is connected to you sees your IP address, and you theirs.** The link for `galt` has yours in it. Who watches in
+  a browser shows theirs to the server and to those who pass the stream to them.
 - Whoever has the link can watch. There is no list of streams, no recording and no chat.
 - The page is made for phones too, but **no real phone and no Safari has tried it yet**.
 - Most of what is known about it was measured on a simulated network, and between two real homes.
@@ -17,9 +18,9 @@ Every picture is signed, so nobody on the way can change your stream.
 ## Download
 
 From [the newest release](https://github.com/galtland/galtland/releases/latest), take `galt-x86_64-linux.tar.gz`, or
-`galt-aarch64-linux.tar.gz` for 64-bit ARM. It is one program for any Linux, and needs nothing else to stream. Take the
-file with the same name and `.sig` too, and check that both are ours. On ARM, write `aarch64` in place of `x86_64` in the
-commands from here on. In the folder where the files are:
+`galt-aarch64-linux.tar.gz` for 64-bit ARM. It is one program for Linux on these two kinds of processor, and needs nothing
+else to stream. Take the file with the same name and `.sig` too, and check that both are ours. On ARM, write `aarch64` in
+place of `x86_64` in the commands from here on. In the folder where the files are:
 
 <!-- RELEASE: put the public key in place of PUBLIC-KEY: ssh-ed25519 and what follows it, without the name. -->
 ```sh
@@ -29,8 +30,8 @@ ssh-keygen -Y verify -f galtland.signer -I galtland -n file \
 ```
 
 This must say `Good "file" signature for galtland`. If not, delete the file. `ssh-keygen` is a part of OpenSSH, and has to
-be from 2020 or later. `SHA256SUMS`, if you take that too, has checksums for `sha256sum --check --ignore-missing
-SHA256SUMS`, which only show that nothing broke on the way. Then unpack it:
+be from 2020 or later. `SHA256SUMS`, if you take that too, has checksums for
+`sha256sum --check --ignore-missing SHA256SUMS`, which only show that nothing broke on the way. Then unpack it:
 
 ```sh
 tar -xzf galt-x86_64-linux.tar.gz
@@ -52,17 +53,17 @@ cd galt
 Then press Start Streaming in OBS. The links are good until you stop `galt` with Ctrl+C. OBS may stop and start meanwhile.
 
 **A server of ours, `live.galtland.network`, introduces people to you** and has the page for browsers. It never has your
-video, and writes down nobody's address. It is a single small one, for trying this out: while it is down, `galt` waits for
-it before it gives you links, hardly anybody new gets in, and those who watch go on. You can [run your
-own](docs/server.md), and name it with `--server`.
+video, and writes down nobody's address. It is a single small one, for trying this out. While it is down, `galt` waits for
+it before it gives you links, the page does not open, and whoever loses their connection may have to wait too. Connections
+that are there can go on. You can [run a server of your own](docs/server.md), and name it with `--server`.
 
 **How many can watch** depends on your upload. Each person in a browser takes a whole copy from somebody with `galt`: of the
 12 Mbit/s that `galt` takes at most by itself, a stream of 4 Mbit/s fits in twice. If you have more, say so with
 `--upload-kbit`. People with `galt` who give upload make room for more.
 
 **If something does not work**, `galt` says what, and mostly what to do. If many people see the stream stop and jump, your
-upload is probably too small for it: choose a lower bitrate in OBS. If it is one person, it can be their line. `./galt
-publish --help` has everything that can be set:
+upload is probably too small for it: choose a lower bitrate in OBS. If it is one person, it can be their line.
+`./galt publish --help` has everything that can be set:
 
 | Option | What for |
 |---|---|
@@ -74,7 +75,7 @@ publish --help` has everything that can be set:
 
 ## Watch
 
-**In a browser**, open the link. There is nothing to install. It needs WebRTC and H.264, which nearly all have.
+**In a browser**, open the link. There is nothing to install. If the browser lacks something, the page says so.
 
 **In a window on Linux**, download `galt` as above, and install `mpv` with the package manager of your system. Your kernel
 needs Landlock, as those of most systems have it since 2022. `galt` says so if it is missing. It asks for the link that

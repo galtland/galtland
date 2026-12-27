@@ -493,8 +493,8 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
             } else {
                 // The links say at which server this node can be found, so without one they would never work.
                 eprintln!(
-                    "No answer from {}. Is this computer online? If it is, the server is down. galt waits for it, and \
-                     then goes on. Another server can be named with --server.",
+                    "This computer cannot reach {}. Is it online? Then the server may be down, or this network may \
+                     not let you through. galt goes on trying. Another server can be named with --server.",
                     node.servers.join(", ")
                 );
                 is_located(&endpoint).await;

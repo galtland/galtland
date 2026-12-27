@@ -87,15 +87,15 @@ plain relay of iroh, without the page.
 
 ### When a server fails
 
-- **Who watches keeps the stream.** It never came from the server.
+- **Who watches keeps the stream**, as long as their connection lasts. It never came from the server.
 - **Who comes** is introduced by another server. For a few seconds after the failure it can take a little longer.
 - **Nodes** notice after a second and move to another server. By itself iroh would take up to 50 seconds.
 - **A page** that is open goes on, and finds other gateways through the other servers. But the address of a server that
   is gone opens nothing. Give people both.
 
-With a single server, those who watch go on without it. Until it is back, the page does not open, nobody is introduced, and
-`galt publish` waits for it before it prints links. Only somebody with `galt` whom the publisher's network lets in
-directly still gets in.
+With a single server, connections that are there can go on without it. Whoever loses theirs may have to wait. Until it
+is back, the page does not open, nobody is introduced, and `galt publish` waits for it before it prints links. Only
+somebody with `galt` whom the publisher's network lets in directly still gets in.
 
 ### Public servers, and what is the default
 
