@@ -3,9 +3,7 @@
 #
 # Signs the files that people download, and writes their checksums.
 #
-#   nix build .#galt
-#   mkdir release && cp result/* release
-#   scripts/sign-release.sh KEY release
+#   nix build .#galt && mkdir release && cp result/* release && scripts/sign-release.sh KEY release
 #
 # KEY is an SSH key only for this: ssh-keygen -t ed25519 -C galtland -f KEY
 # README.md says how people check a file, and has the place for the public half.
@@ -15,8 +13,10 @@ set -eu
 key=$(realpath -e "$1")
 cd "$2"
 
-# Signatures of before would be left alone by ssh-keygen.
-rm -f galt-*.tar.gz.sig SHA256SUMS
+# Everything in the folder is for the public, so it has what one build made and nothing else: no key, and no older file.
+[ "$(echo $(ls -A))" = "galt-aarch64-linux.tar.gz galt-x86_64-linux.tar.gz" ] ||
+    { echo "$2 has to hold the two archives of a build and nothing else" >&2; exit 2; }
+
 sha256sum galt-*.tar.gz >SHA256SUMS
 for file in galt-*.tar.gz; do
     ssh-keygen -Y sign -f "$key" -n file "$file"

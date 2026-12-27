@@ -128,8 +128,9 @@ Every node applies these rules on its own. Nobody sees the whole tree.
 - **A line that carries less.** A publisher who gives no number is taken to have 12 Mbit/s, until the line shows
   otherwise. It is full if most copies are over half a second late for 0.6 seconds while less gets through than they
   need. One slow child does not count, since its own line may be the reason. If it is the only one, the publisher cannot
-  tell, so it says so and changes nothing. If the line is full, the publisher keeps as many copies as fit into what got through, and tells the other children to move to their standbys. It tries one more after two calm
-  minutes, and waits twice as long whenever that was wrong. The [congestion control](#congestion-control) leaves room
+  tell, so it says so and changes nothing. If the line is full, the publisher keeps as many copies as fit into what got
+  through, and tells the other children to move to their standbys. It tries one more after two calm minutes, and waits
+  twice as long whenever that was wrong. The [congestion control](#congestion-control) leaves room
   for the introductions of newcomers, which go over the same line. Whoever gives a number with `--upload-kbit` is
   believed, and warned if it is wrong.
 - **Referral.** A refusal names children of the node that can serve others, and the node's own standbys, which hang from

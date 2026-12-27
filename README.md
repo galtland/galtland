@@ -20,7 +20,8 @@ Every picture is signed, so nobody on the way can change your stream.
 puts the archives into `result/`. They have no signature.
 
 Take `galt-x86_64-linux.tar.gz`, or `galt-aarch64-linux.tar.gz` for 64-bit ARM. It is one program for any Linux, and needs
-nothing else. Take the file with the same name and `.sig` too, and check that both are ours. In the folder where they are:
+nothing else. Take the file with the same name and `.sig` too, and check that both are ours. On ARM, write `aarch64` in
+place of `x86_64` in the commands from here on. In the folder where the files are:
 
 <!-- RELEASE: put the public key in place of PUBLIC-KEY: ssh-ed25519 and what follows it, without the name. -->
 ```sh
@@ -78,7 +79,7 @@ upload is too small for it: choose a lower bitrate in OBS. `./galt publish --hel
 **In a browser**, open the link. There is nothing to install.
 
 **In a window on Linux**, download `galt` as above, and install `mpv` with the package manager of your system. Quote the
-link:
+link. It has only letters, digits, `-`, `_` and one colon. Paste nothing else that somebody sends you:
 
 ```sh
 ./galt play 'galt:...'

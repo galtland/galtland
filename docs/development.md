@@ -68,9 +68,8 @@ cargo run --release --bin galt -- watch 'galt:...' --no-relay --bind 127.0.0.1:0
 Anybody can build the files that people download, on any computer with Nix, and gets the same bytes from the same commit:
 
 ```sh
-nix build .#galt                # one archive for each kind of processor
-mkdir release && cp result/* release
-scripts/sign-release.sh KEY release
+# One archive for each kind of processor, in a new folder.
+nix build .#galt && mkdir release && cp result/* release && scripts/sign-release.sh KEY release
 ```
 
 `KEY` is an SSH key that signs nothing else: `ssh-keygen -t ed25519 -C galtland -f KEY`. It stays away from the internet,
