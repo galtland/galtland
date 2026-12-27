@@ -50,8 +50,9 @@ impl Guide<'_> {
         eprintln!(
             "1. In OBS, open Settings > Stream, and enter\n     Service:     Custom...\n     Server:      \
              rtmp://{host}/live\n     Stream Key:  {stream_key}\n   Show the stream key to nobody. {next_time}\n\n\
-             2. In OBS, open Settings > Output, set Output Mode to Advanced, and enter\n     Bitrate:            {} Kbps \
-             or less\n     Keyframe Interval:  1 s\n",
+             2. In OBS, open Settings > Output, set Output Mode to Advanced, and enter\n     Video Encoder:      one for \
+             H.264, such as x264\n     Audio Encoder:      one for AAC\n     Bitrate:            {} Kbps or less\n     \
+             Keyframe Interval:  1 s\n",
             video_kbit(self.link.bitrate)
         );
         if !addr.ip().is_loopback() {

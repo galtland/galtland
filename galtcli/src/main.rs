@@ -483,12 +483,22 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
     let endpoint = bind(net).await?;
     if !relays.is_empty() {
         eprintln!("Finding out how others can reach this computer. This takes up to 10 seconds.");
-        if timeout(LOCATE, is_located(&endpoint)).await.is_err() && home_relay(&endpoint).is_none()
-        {
-            warn!(
-                "no server that introduces viewers answers. Is this computer online? People on other networks may not \
-                 get the stream"
-            );
+        let is_late = timeout(LOCATE, is_located(&endpoint)).await.is_err();
+        if is_late && home_relay(&endpoint).is_none() {
+            if node.servers.is_empty() {
+                warn!(
+                    "no server that introduces viewers answers. Is this computer online? People on other networks may \
+                     not get the stream"
+                );
+            } else {
+                // The links say at which server this node can be found, so without one they would never work.
+                eprintln!(
+                    "No answer from {}. Is this computer online? If it is, the server is down. galt waits for it, and \
+                     then goes on. Another server can be named with --server.",
+                    node.servers.join(", ")
+                );
+                is_located(&endpoint).await;
+            }
         }
     }
     let report = endpoint.net_report().get();

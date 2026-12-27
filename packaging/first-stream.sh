@@ -22,7 +22,8 @@ systemd-run --unit=galt-server /copied/server/galt-server run "$PWD/server.toml"
 
 : the commands of the instructions, each block in a file
 awk '/^```sh$/ { file = "/tmp/block" ++n; next } /^```$/ { file = "" } file { print >file }' /copied/README.md
-sed -i "s|PUBLIC-KEY|$(cut -d ' ' -f 1,2 /copied/key.pub)|" /tmp/block1
+# These files are signed with a key for this test, in place of the one that the README has.
+sed -i "s|^echo 'galtland .*'|echo 'galtland $(cut -d ' ' -f 1,2 /copied/key.pub)'|" /tmp/block1
 grep -qF "$(cut -d ' ' -f 2 /copied/key.pub)" /tmp/block1
 # Only that the certificate comes from no public authority has to be said.
 sed -i "s|galt publish|& --relay-ca /copied/ca.der|" /tmp/block3

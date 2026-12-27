@@ -93,7 +93,9 @@ plain relay of iroh, without the page.
 - **A page** that is open goes on, and finds other gateways through the other servers. But the address of a server that
   is gone opens nothing. Give people both.
 
-With a single server, those who watch go on without it, and nobody new gets in until it is back.
+With a single server, those who watch go on without it. Until it is back, the page does not open, nobody is introduced, and
+`galt publish` waits for it before it prints links. Only somebody with `galt` whom the publisher's network lets in
+directly still gets in.
 
 ### Public servers, and what is the default
 
@@ -244,8 +246,8 @@ The page is read once at the start and served from memory. Its headers let it co
 ## Measured results
 
 All of it with the server as it is, on one computer without the internet. One run of each on 2026-12-26, with [simulated
-home connections](swarm.md#measured-results), and with virtual machines for the setup. **No such server has run in
-public, and none has a certificate from a public authority.**
+home connections](swarm.md#measured-results), and with virtual machines for the setup. **At that time no such server
+had run in public, and none had a certificate from a public authority.**
 
 ### Only this server, and it fails
 

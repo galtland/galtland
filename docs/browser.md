@@ -21,8 +21,9 @@ galt publish --server live.example.org
 galt relay 'galt:...' --upload-kbit 60000 --browsers
 ```
 
-With `--server`, each prints the whole address of the page on [a server of your own](server.md). Without it, `--browsers`
-prints what belongs behind the address of the page, `#...`. Then build the page and serve the folder with any web server:
+Each prints the whole address of the page on [the server](server.md) that is named. A publisher who names none takes
+`live.galtland.network`. Without any server, as with `--relay`, `--browsers` prints what belongs behind the address of the
+page, `#...`. Then build the page and serve the folder with any web server:
 
 ```sh
 scripts/build-page.sh             # writes target/page
