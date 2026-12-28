@@ -124,8 +124,11 @@ configuration is not `/etc/galt-server.toml`, tell `health` with `--port` where 
 are connected, how many bytes were passed on, and how often each limit turned somebody away. They name nobody. If
 `limited` grows on a normal day, that limit is too low.
 
-`/healthz` turns to 503 when a certificate could not be renewed. That is weeks before the old one ends, so there is
-time.
+`/healthz` turns to 503 when a certificate could not be renewed. With one from Let's Encrypt that is weeks before the old
+one ends, so there is time. Certificates from files are read again at least every hour. They are trouble when only a sixth
+of their time is left, when they do not count yet or any more, and when they cannot be read or do not fit their key.
+While the files hold nothing that counts, the server goes on with what it read before. It does not start with files that
+it cannot read or that do not fit. Whether browsers trust the certificate is for `galt-server check` to say.
 
 The log has a few lines for each start and each certificate, and no address.
 
@@ -186,7 +189,8 @@ The company that rents out the computer, and whoever controls the domain name, c
 ## Limits
 
 It is open to everybody, and asks nobody who they are. So it limits what an address can take, and what all can take
-together. An IPv6 address counts with all others that have the same first 56 bits.
+together. An IPv6 address counts with all others that have the same first 56 bits, and those with the same first 48 bits
+get at most four times as much together.
 
 | | One address | All together | Setting |
 |---|---|---|---|
@@ -200,9 +204,11 @@ together. An IPv6 address counts with all others that have the same first 56 bit
 | Answers to STUN | 200, then 10/s | 10,000, then 2,000/s | `stun_each`, `stun_all` |
 
 When few connections are left, one address gets an eighth of those, and four in any case. So it takes many addresses to
-keep others out. Whoever has sent too much is not cut off: the server reads no more from them until they may send again.
-What is too much for one receiver gets lost instead. So somebody who floods a gateway with introductions cannot make the
-gateway's answers to everybody else wait.
+keep others out. A connection over HTTP or HTTPS ends after 200 requests or five minutes, unless it becomes one to the relay.
+
+Who sends too much through the relay is not cut off: the server reads no more from them until they may send again. What is
+too much for one receiver gets lost instead. So somebody who floods a gateway with introductions cannot make the gateway's
+answers to everybody else wait for that limit.
 
 A viewer needs about 130 kB of introductions, both ways, in its first minutes, and in a browser 1.1 MB for the page. The
 limits for one address leave room for many who share one: 20 viewers who came from one home within six seconds needed
@@ -219,9 +225,19 @@ choice.
 **An answer to STUN has 32 bytes for a question of 20 or more.** Whoever forges the address of somebody else makes the
 server send them at most 200 such answers at once and then ten per second.
 
-**What the limits do not stop:** somebody with very many addresses can use up what is there for all together, and then
-nobody new gets in. Those who watch are not affected. More traffic than the line of the server carries stops it too, as
-any server.
+**What the limits do not stop:** somebody with several addresses can use up what is there for all together. With the
+limits above it takes so many:
+
+| | IPv4 addresses | IPv6 networks of 48 bits |
+|---|---|---|
+| The bytes of the page, at once and for as long as they go on | 10 | 3 |
+| New connections, at once | 10 | 3 |
+| New connections, for as long as they go on | 40 | 10 |
+| Bytes passed on, at once | 11 | 3 |
+| Bytes passed on, for as long as they go on | 200 | 50 |
+
+Then nobody new gets in, or only slowly. Those who watch keep their stream, which does not come through the server, but may
+have to wait if they lose it. More traffic than the line of the server carries stops it too, as any server.
 
 Fewer are enough against one broadcast. A node answers an introduction with up to three times as much, and has 6 MB for
 all of its answers. A single address cannot use that up. About ten that flood one publisher or gateway can, and then that
@@ -246,7 +262,7 @@ page speak it. A program with an older iroh gets a refusal.
 
 Certificates come from Let's Encrypt over port 443 (ACME with TLS-ALPN-01), and are renewed by themselves. The name has
 to lead to the server before it starts, or else it tries again and again, more and more slowly. `[certificate]` in the
-configuration names files instead, which the server reads again every day.
+configuration names files instead, which the server reads again at least every hour.
 
 **Such a key has to be readable for the service**, which has a user of its own, and by nobody else. Give the key and the
 folders above it a group (`chgrp`, mode 0640 for the key, 0750 for the folders). Then `sudo systemctl edit galt-server`

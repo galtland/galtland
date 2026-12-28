@@ -28,6 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 const HERE: &str = "127.0.0.1";
 /// Fits in a packet, as whatever nodes send each other.
@@ -195,15 +196,14 @@ async fn send(server: &Server, count: usize, during: Duration) -> anyhow::Result
     Ok(arrived)
 }
 
+const UPGRADE: &str = "GET /relay HTTP/1.1\r\nhost: here\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+                       sec-websocket-version: 13\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
+                       sec-websocket-protocol: iroh-relay-v3\r\n\r\n";
+
 /// Whether the server ends a connection to the relay as soon as it hears how long the next message is.
 async fn refuses_message(server: &Server, len: usize) -> anyhow::Result<bool> {
-    let tls = TlsConnector::from(Arc::new(server.tls.clone()));
-    let stream = TcpStream::connect((HERE, server.ports[0])).await?;
-    let mut stream = tls.connect(ServerName::try_from(HERE)?, stream).await?;
-    let request = "GET /relay HTTP/1.1\r\nhost: here\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
-                   sec-websocket-version: 13\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
-                   sec-websocket-protocol: iroh-relay-v3\r\n\r\n";
-    stream.write_all(request.as_bytes()).await?;
+    let mut stream = connect_tls(server).await?;
+    stream.write_all(UPGRADE.as_bytes()).await?;
     let mut answer = [0; 1_000];
     let read = stream.read(&mut answer).await?;
     anyhow::ensure!(answer[..read].starts_with(b"HTTP/1.1 101"));
@@ -214,6 +214,34 @@ async fn refuses_message(server: &Server, len: usize) -> anyhow::Result<bool> {
     stream.write_all(&begin).await?;
     let end = async { while stream.read(&mut answer).await.is_ok_and(|read| read > 0) {} };
     Ok(timeout(Duration::from_secs(2), end).await.is_ok())
+}
+
+/// The heads of the answers to 199 requests and then this one, on one connection, and how many bytes come then. None if it
+/// ends.
+async fn last_of_200(server: &Server, last: &str) -> anyhow::Result<(Vec<String>, usize)> {
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    let mut stream = connect_tls(server).await?;
+    let mut heads = Vec::new();
+    for number in 1..=200 {
+        let ping = "GET /ping HTTP/1.1\r\nhost: here\r\n\r\n";
+        let request = if number == 200 { last } else { ping };
+        stream.write_all(request.as_bytes()).await?;
+        let mut head = Vec::new();
+        // None of these answers has a body.
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(timeout(PATIENCE, stream.read_u8()).await??);
+        }
+        heads.push(String::from_utf8(head)?.to_lowercase());
+    }
+    let more = timeout(PATIENCE, stream.read(&mut [0; 100])).await??;
+    Ok((heads, more))
+}
+
+async fn connect_tls(server: &Server) -> anyhow::Result<TlsStream<TcpStream>> {
+    let tls = TlsConnector::from(Arc::new(server.tls.clone()));
+    let stream = TcpStream::connect((HERE, server.ports[0])).await?;
+    Ok(tls.connect(ServerName::try_from(HERE)?, stream).await?)
 }
 
 /// Uses every part once.
@@ -337,6 +365,17 @@ async fn an_address_gets_no_more_than_its_share() -> anyhow::Result<()> {
     let arrived = send(&server, 200, Duration::from_secs(3)).await?;
     assert!((60..=110).contains(&arrived), "{arrived}");
     assert_eq!(ask(&server, 8).await?, 5);
+
+    let ping = "GET /ping HTTP/1.1\r\nhost: here\r\n\r\n";
+    let (heads, more) = last_of_200(&server, ping).await?;
+    let says_so = |head: &String| head.contains("connection: close");
+    assert!(heads.iter().all(|head| head.starts_with("http/1.1 200")));
+    assert_eq!(heads.iter().position(says_so), Some(199));
+    assert_eq!(more, 0);
+    let (heads, more) = last_of_200(&server, UPGRADE).await?;
+    assert!(heads[199].starts_with("http/1.1 101") && heads[199].contains("connection: upgrade"));
+    // The relay speaks first.
+    assert!(more > 0);
 
     // Whatever waits for its turn is in memory, so it has to be short.
     assert!(!refuses_message(&server, MAX_PACKET_SIZE).await?);

@@ -73,7 +73,9 @@ impl Relay {
     }
 
     pub fn connected(&self) -> u64 {
-        self.metrics.accepts.get() - self.metrics.disconnects.get()
+        let gone = self.metrics.disconnects.get();
+        // Read one after the other, so somebody can come and go in between.
+        self.metrics.accepts.get().saturating_sub(gone)
     }
 
     /// Answers a request to become a WebSocket. What comes after that holds the seat.

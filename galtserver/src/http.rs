@@ -5,10 +5,13 @@
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION};
+use http::header::{
+    ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -232,16 +235,26 @@ impl Server {
     }
 }
 
-/// Answers every request on a connection, until the other side is quiet for too long.
+/// Answers the requests on a connection, until there were many or the other side is quiet for too long. Small answers count
+/// against no limit, but new connections do.
 async fn converse(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     answer: impl Fn(Request<Incoming>) -> Response<Body>,
 ) -> anyhow::Result<()> {
     const QUIET: Duration = Duration::from_secs(20);
     const LONGEST_HEAD: usize = 16 << 10;
+    /// The page needs fewer than ten.
+    const MOST: u32 = 200;
 
+    let count = AtomicU32::new(1);
     let service = service_fn(|request| {
-        let answer = answer(request);
+        let mut answer = answer(request);
+        // A connection to the relay is no longer one for requests.
+        let is_upgrade = answer.status() == StatusCode::SWITCHING_PROTOCOLS;
+        if count.fetch_add(1, Ordering::Relaxed) >= MOST && !is_upgrade {
+            let close = HeaderValue::from_static("close");
+            answer.headers_mut().insert(CONNECTION, close);
+        }
         async move { Ok::<_, Infallible>(answer) }
     });
     http1::Builder::new()

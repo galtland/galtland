@@ -44,6 +44,7 @@ tokio-websockets = { version = "0.13", default-features = false, features = ["se
 toml = "1"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+x509-parser = "0.18"
 
 [dev-dependencies]
 rcgen = "0.14"
