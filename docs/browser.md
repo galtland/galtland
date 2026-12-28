@@ -650,12 +650,16 @@ A browser on a network with only IPv6 cannot watch now, unless its provider tran
   On the Wi-Fi of the publisher no packet of Chrome arrived there, though others did. Vanadium showed nothing on any
   network. It is said to block direct connections unless told otherwise, and Chromium with that setting fails in the
   same way.
-- **No iPhone.** The page has what iPhones need, as far as that is known: `ManagedMediaSource`, a start with the press
-  of a button, and their own full screen. Nobody has seen it work there. What stands in for a phone is Chromium with a
-  phone's screen and touch, and browsers with a quarter of a fast core on a phone-class link.
-- **Safari.** WebKitGTK 2.54.3, the build of WebKit for Linux, is not Safari. The one of nixpkgs has no WebRTC, so the
-  page cannot connect there, and says that this browser cannot show the broadcast. Fragments as the page makes them did
-  play in it through `ManagedMediaSource`, 22 seconds and about 640 pictures in the right order.
+- **No real iPhone.** On 2026-12-28 the public page of version 0.1.2 ran in Apple's simulator, with the publisher on the
+  same Mac. In an app with nothing but a web view, a simulated iPhone 16 Pro with iOS 18.5 and an iPhone 17 Pro with iOS
+  26.5 played for over a minute after Play was pressed by a script. In an earlier run, on the second, something paused the
+  picture after five seconds, and the page did not notice. What it was is not known. Now the page offers Play again. In
+  the simulated Safari itself the page connected and offered Play, but nobody pressed it with success there. Sound was not
+  measured, and neither was any network but the Mac's own.
+- **Safari on a Mac**, 27.0.1 and 27.2, played the same page for 20 seconds at a time, the first picture after 2.8 to 4.4
+  seconds. Over the internet it played from some rented Macs and not from others, whose network let nothing through.
+  WebKitGTK 2.54.3, the build of WebKit for Linux, is not Safari. The one of nixpkgs has no WebRTC, so the page says there
+  that this browser cannot show the broadcast.
 - **Chrome on Android in a simulation.** The emulator comes only with the Android SDK, whose license somebody has to accept, and an
   image of the system with Chrome comes under Google's terms too. With both, it should be possible to try the page there
   without an account.
