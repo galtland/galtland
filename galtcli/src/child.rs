@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at};
 use tracing::debug;
 
-use crate::cache::{GroupFrames, LiveCache, Updates};
+use crate::cache::{GroupFrames, LiveCache};
 use crate::line::{Line, Owed};
 use crate::net::{
     CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, direct_addr, now_us,
@@ -312,9 +312,10 @@ async fn send_groups(
     owed: &Arc<Owed>,
 ) -> Result<(), SessionError> {
     let mut updates = shared.cache.updates();
-    if let Some(begin) = begin {
-        wait_for_group(&mut updates, begin).await;
-    }
+    let begin = match begin {
+        Some(begin) => Some(updates.wait_for(begin).await),
+        None => None,
+    };
     let start = resume.map_or_else(
         || begin.unwrap_or_else(|| updates.entry()),
         |(group, _)| group,
@@ -352,12 +353,6 @@ async fn send_groups(
             }
             else => return Ok(()),
         }
-    }
-}
-
-async fn wait_for_group(updates: &mut Updates, group: u64) {
-    while updates.newest().is_none_or(|newest| newest < group) {
-        updates.changed().await;
     }
 }
 

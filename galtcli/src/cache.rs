@@ -103,11 +103,13 @@ impl LiveCache {
 
     /// The next frame for somebody who gets one after the other: the oldest group from `start` on that has one more than
     /// `taken` counts. As on other connections, the rest of a group is given up with the first frame that is too old.
-    pub fn take(&self, start: u64, taken: &mut BTreeMap<u64, u32>) -> Option<Frame> {
+    /// `start` is a group and the first frame of it that is wanted, which may still be on its way here.
+    pub fn take(&self, start: (u64, u32), taken: &mut BTreeMap<u64, u32>) -> Option<Frame> {
         let state = self.state.borrow();
         taken.retain(|group, _| state.groups.contains_key(group));
-        state.groups.range(start..).find_map(|(number, group)| {
-            let next = taken.entry(*number).or_insert(0);
+        state.groups.range(start.0..).find_map(|(number, group)| {
+            let first = if *number == start.0 { start.1 } else { 0 };
+            let next = taken.entry(*number).or_insert(first);
             let frame = group.frames.borrow().get(*next as usize).cloned()?;
             if frame.position().timestamp_us.saturating_add(FORWARD_AGE_US) < now_us() {
                 *next = u32::MAX;
@@ -204,6 +206,22 @@ impl Updates {
         })
     }
 
+    /// Waits for a group, and returns it. If the broadcast ends before it comes, that is the last one if it is still
+    /// here, which says so.
+    pub async fn wait_for(&mut self, group: u64) -> u64 {
+        loop {
+            let (newest, finished) = {
+                let state = self.0.borrow();
+                let newest = state.groups.last_key_value();
+                (newest.map(|(group, _)| *group), state.finished)
+            };
+            if finished || newest >= Some(group) {
+                return newest.map_or(group, |newest| newest.min(group));
+            }
+            self.changed().await;
+        }
+    }
+
     /// The groups held from `start` on, and whether the broadcast has ended.
     pub fn groups(&mut self, start: u64) -> (Vec<(u64, GroupFrames)>, bool) {
         let state = self.0.borrow_and_update();
@@ -238,27 +256,64 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn nobody_waits_long_for_a_long_group() {
-        const SECOND: u64 = 1_000_000;
-
+    fn frame(group: u64, frame: u32, timestamp_us: u64, flags: Flags) -> Frame {
         let key = ChannelKey::from_bytes(&[1; 32]);
         let track = Track {
             channel: key.id(),
             broadcast: BroadcastId(7),
             track: 0,
         };
+        let position = Position {
+            group,
+            frame,
+            timestamp_us,
+            flags,
+        };
+        Frame::sign(&key, &track, position, Bytes::new())
+    }
+
+    #[test]
+    fn a_group_that_comes_later_goes_on_where_it_was_asked_to() {
+        let cache = LiveCache::default();
+        let mut taken = BTreeMap::new();
+        let mut push_and_take = |group, frames| {
+            for number in 0..frames {
+                cache.push(frame(group, number, now_us(), Flags::NONE));
+            }
+            let next = || cache.take((5, 3), &mut taken).map(|frame| frame.position());
+            let got = std::iter::from_fn(next).map(|at| (at.group, at.frame));
+            got.collect::<Vec<_>>()
+        };
+        assert_eq!(push_and_take(4, 1), []);
+        // Groups can overtake each other.
+        assert_eq!(push_and_take(6, 1), [(6, 0)]);
+        assert_eq!(push_and_take(5, 5), [(5, 3), (5, 4)]);
+    }
+
+    #[tokio::test]
+    async fn whoever_waits_for_a_group_hears_of_the_end() {
+        let cache = LiveCache::default();
+        cache.push(frame(1, 0, now_us(), Flags::NONE));
+        let mut updates = cache.updates();
+        let waiting = updates.wait_for(3);
+        let ending = async { cache.push(frame(1, 1, now_us(), Flags::END_OF_BROADCAST)) };
+        assert_eq!(tokio::join!(waiting, ending).0, 1);
+        // The end can come so late that nothing is kept.
+        let cache = LiveCache::default();
+        cache.push(frame(1, 0, 1, Flags::END_OF_BROADCAST));
+        assert_eq!(cache.updates().wait_for(3).await, 3);
+    }
+
+    #[test]
+    fn nobody_waits_long_for_a_long_group() {
+        const SECOND: u64 = 1_000_000;
+
         let begun_us = now_us();
         let caches = [1, 2].map(|group_s| {
             let cache = LiveCache::default();
             for group in 0..2 {
-                let position = Position {
-                    group,
-                    frame: 0,
-                    timestamp_us: begun_us - (1 - group) * group_s * SECOND,
-                    flags: Flags::END_OF_GROUP,
-                };
-                cache.push(Frame::sign(&key, &track, position, Bytes::new()));
+                let timestamp_us = begun_us - (1 - group) * group_s * SECOND;
+                cache.push(frame(group, 0, timestamp_us, Flags::END_OF_GROUP));
             }
             cache
         });

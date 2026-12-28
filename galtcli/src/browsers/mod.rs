@@ -285,7 +285,8 @@ struct Browser {
 }
 
 struct Serving {
-    start: u64,
+    /// The group and the frame that it wants first.
+    start: (u64, u32),
     taken: BTreeMap<u64, u32>,
     chunks: Option<Chunks>,
     sent: u64,
@@ -354,11 +355,11 @@ impl Browser {
         match (Up::decode(message), &mut self.serving) {
             (Some(Up::Start(resume)), serving @ None) => {
                 // Nobody depends on a browser, so it does not matter to others if it starts in the middle of a group.
-                let newest = || cache.updates().newest().unwrap_or(0);
-                let start = resume.map_or_else(newest, |(group, _)| group);
+                let newest = || (cache.updates().newest().unwrap_or(0), 0);
+                let start = resume.unwrap_or_else(newest);
                 *serving = Some(Serving {
                     start,
-                    taken: resume.into_iter().collect(),
+                    taken: BTreeMap::new(),
                     chunks: None,
                     sent: 0,
                     confirmed: 0,
