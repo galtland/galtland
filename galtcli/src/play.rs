@@ -104,6 +104,9 @@ pub async fn run(queue: &Queue, mut played: impl FnMut(Position, &Media)) -> any
                 window = Some(Window::open(config.clone())?);
             }
         }
+        if let Some(window) = window.as_mut().filter(|_| !next.follows) {
+            window.clock.skip();
+        }
         let Some(window) = window.as_mut().filter(|_| can_decode) else {
             continue;
         };

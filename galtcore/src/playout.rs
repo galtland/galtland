@@ -152,14 +152,24 @@ impl Playout {
 pub struct Clock {
     /// The broadcast's time and the player's of the newest frame.
     newest: Option<(u32, u32)>,
+    /// Whether frames before the next one are missing.
+    has_hole: bool,
 }
 
 impl Clock {
+    /// Frames before the next one are missing.
+    pub fn skip(&mut self) {
+        self.has_hole = true;
+    }
+
     pub fn time(&mut self, time_ms: u32) -> u32 {
         /// Audio and video may arrive in turns of about this length.
         const MAX_STEP_MS: i32 = 500;
+        /// If nothing is missing, the pictures are that far apart. A little more than may lie between key frames.
+        const MAX_PAUSE_MS: i32 = 2_500;
         const NEXT_MS: u32 = 33;
 
+        let has_hole = std::mem::take(&mut self.has_hole);
         let Some((newest_ms, shown_ms)) = self.newest else {
             // Room for what belongs a little earlier.
             let begin_ms = MAX_STEP_MS.unsigned_abs();
@@ -167,7 +177,8 @@ impl Clock {
             return begin_ms;
         };
         let step = time_ms.wrapping_sub(newest_ms).cast_signed();
-        let shown = if step.abs() <= MAX_STEP_MS {
+        let longest = if has_hole { MAX_STEP_MS } else { MAX_PAUSE_MS };
+        let shown = if (-MAX_STEP_MS..=longest).contains(&step) {
             shown_ms.saturating_add_signed(step)
         } else {
             shown_ms.saturating_add(NEXT_MS)
@@ -261,5 +272,15 @@ mod tests {
         let times = [1000, 1033, 1020, 9000, 9010, 9033, 40, 80];
         let shown = times.map(|time_ms| clock.time(time_ms));
         assert_eq!(shown, [500, 533, 520, 566, 576, 599, 632, 672]);
+        // Whatever is missing before the first one does not matter to the second.
+        let mut clock = Clock::default();
+        clock.skip();
+        assert_eq!([80, 1_080].map(|time_ms| clock.time(time_ms)), [500, 1_500]);
+        // Slides, one of which got lost.
+        clock.skip();
+        assert_eq!(
+            [3_080, 4_080].map(|time_ms| clock.time(time_ms)),
+            [1_533, 2_533]
+        );
     }
 }

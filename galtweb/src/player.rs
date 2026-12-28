@@ -111,6 +111,9 @@ impl Player {
     fn add(&mut self, next: Next) -> Result<(), InvalidMedia> {
         let media = Media::decode(&next.payload)?;
         self.can_decode &= next.follows;
+        if !next.follows {
+            self.clock.skip();
+        }
         if let Media::Key(config, _) = &media {
             self.can_decode = true;
             if self.config.as_ref() != Some(config) {
