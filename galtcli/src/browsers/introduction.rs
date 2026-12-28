@@ -67,7 +67,7 @@ pub async fn run(conn: Connection, events: mpsc::Sender<Event>) {
 }
 
 async fn talk(conn: &Connection, events: &mpsc::Sender<Event>) -> Result<(), SessionError> {
-    /// A greeting, an offer, and as many addresses as a browser can have.
+    /// A greeting, an offer, and more addresses than most browsers have.
     const MAX_ASKS: usize = 10;
 
     let (mut answers, mut asks) = conn.accept_bi().await.context("no question")?;
@@ -98,7 +98,9 @@ async fn talk(conn: &Connection, events: &mpsc::Sender<Event>) -> Result<(), Ses
             return Ok(send(Event::Announced { ask, peer, source }).await?);
         }
     }
-    Err(Violation::Oversized.into())
+    // What else it says does not matter, and it may still be reading the answer to its offer.
+    conn.closed().await;
+    Ok(())
 }
 
 /// Tells the publisher again and again that this gateway is there, and learns of the others.

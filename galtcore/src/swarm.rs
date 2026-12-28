@@ -830,6 +830,8 @@ impl Swarm {
         notice: Notice,
         now: Millis,
     ) -> Result<(), Violation> {
+        const MAX_NAMED: usize = 64;
+
         let Some(up) = &mut self.up else {
             return Ok(());
         };
@@ -851,10 +853,12 @@ impl Swarm {
             match kind {
                 NoticeKind::Alive if parent.link.path.contains(&self.me) => {
                     let peer = parent.link.peer;
-                    up.parent.take_if(|parent| parent.link.peer == peer);
-                    up.former.take_if(|(former, _)| former.link.peer == peer);
+                    let parent = up.parent.take_if(|parent| parent.link.peer == peer);
+                    let former = up.former.take_if(|(former, _)| former.link.peer == peer);
                     up.wrong(peer, now);
-                    self.actions.push(Action::Leave(session));
+                    for parent in parent.into_iter().chain(former.map(|(former, _)| former)) {
+                        self.actions.push(Action::Leave(parent.link.session));
+                    }
                     self.avoid(peer, now);
                 }
                 NoticeKind::Alive => {
@@ -871,7 +875,13 @@ impl Swarm {
                     if parent.link.peer == root
                         && let Some(to) = &to
                     {
-                        up.records.entry(root).or_default().named.push(to.peer);
+                        let named = &mut up.records.entry(root).or_default().named;
+                        // Each time it sends this node to one. The latest say most.
+                        named.retain(|peer| *peer != to.peer);
+                        if named.len() >= MAX_NAMED {
+                            named.remove(0);
+                        }
+                        named.push(to.peer);
                     }
                     up.handover = to.map(|to| (to, now + HANDOVER));
                 }
