@@ -77,6 +77,7 @@ class Session {
     const now = Date.now();
     if (video.ended) {
       $("live").textContent = "";
+      $("begin").hidden = true;
       return show("The broadcast has ended.");
     }
     if (document.hidden) {
@@ -86,7 +87,8 @@ class Session {
       else this.unseenAt ??= now;
     } else if (this.isPaused || !$("begin").hidden) this.unseenAt ??= now;
     else this.unseenAt = undefined;
-    if (this.unseenAt !== undefined && now > this.unseenAt + REST_MS) this.rest();
+    // After the end there is nothing left to download, only the last seconds to play.
+    if (this.unseenAt !== undefined && now > this.unseenAt + REST_MS && !state.hasEnded) this.rest();
     if (this.isResting) return;
 
     if (state.trouble === "tooSlow") {
@@ -127,6 +129,7 @@ class Session {
     this.isPaused = false;
     this.unseenAt = undefined;
     $("begin").hidden = true;
+    label();
     if (this.isResting) {
       this.isResting = false;
       this.stoppedAt = Date.now();
@@ -170,7 +173,7 @@ const open = () => {
   session.start();
 };
 
-$("begin").onclick = () => session?.wake();
+$("begin").onclick = () => video.ended || session?.wake();
 $("again").onclick = () => (session?.isOver ? open() : session?.wake());
 $("pause").onclick = () => {
   if (!session?.player) return;
@@ -191,6 +194,11 @@ $("full").onclick = () => {
   else if (main.requestFullscreen) main.requestFullscreen().catch(() => {});
   else video.webkitEnterFullscreen?.();
 };
+// The phone or the browser can pause it too. Then somebody has to be able to go on.
+video.addEventListener("pause", () => {
+  if (video.paused && !video.ended && session && !session.isOver && !session.isResting && !session.isPaused) $("begin").hidden = false;
+});
+for (const goes of ["playing", "ended"]) video.addEventListener(goes, () => ($("begin").hidden = true));
 // Phones pause the picture when they are locked. Whoever comes back wants to go on.
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && session && !session.isOver && !session.isPaused && !video.ended && (session.isResting || video.paused)) session.wake();

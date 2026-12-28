@@ -111,11 +111,13 @@ There is no TURN, so no server ever forwards media.
   whole group that is lost is left out, and a shorter hole shows as a picture that stands still.
 - **Memory.** At most 16 MB of frames wait for something before them. The browser keeps up to ten seconds of what was
   played.
-- **A button** when the browser wants somebody to press one before it plays sound, and a plain message when nobody
-  answers, everybody is full, the network or the browser itself lets nothing through, the device's clock is wrong, the connection is too slow,
-  the link is wrong, or the browser cannot play this.
+- **A button** when the browser wants somebody to press one before it plays sound, or reports a pause that did not come
+  from the page's own button. In the full screen of an iPhone it is not visible: leave that to press it.
+- **A plain message** when nobody answers, everybody is full, the network or the browser itself lets nothing through, the
+  device's clock is wrong, the connection is too slow, the link is wrong, or the browser cannot play this.
 - **Nobody watching.** After ten seconds in the background without sound, paused, or before the first press, the page
-  leaves its gateway and downloads nothing. It goes on with what is live when somebody comes back. **A tab in the
+  leaves its gateway and downloads nothing. It goes on with what is live when somebody comes back, if the
+  broadcast is still on. If it ended before the page left, the last seconds are still there. **A tab in the
   background that can be heard goes on and takes its 4 Mbit/s**, picture included, since the two are one stream.
 - **A connection slower than the stream.** See [below](#a-connection-that-is-too-slow).
 

@@ -32,6 +32,8 @@ export class Player {
     video.disableRemotePlayback = true;
     video.addEventListener("error", () => this.#fail("decode", video.error?.message), { signal });
     video.addEventListener("waiting", () => this.#ranDry(), { signal });
+    // Somebody can go on without the page's button, too.
+    video.addEventListener("playing", () => (this.isHeld = false), { signal });
     video.addEventListener("timeupdate", () => this.tick(), { signal });
     // For when nothing else happens.
     this.timer = setInterval(() => this.tick(), 500);
@@ -62,6 +64,7 @@ export class Player {
 
   // Plays, if there is enough to begin with. Call it when somebody presses the button.
   async play() {
+    this.isHeld = false;
     // Whoever paused it wants what is live now.
     if (this.hasBegun && this.#behind() > this.buffer) this.#goLive();
     try {
@@ -103,6 +106,8 @@ export class Player {
     const source = new Source();
     const lanes = mimes.map(() => ({ queue: [] }));
     const url = URL.createObjectURL(source);
+    // Another format is no reason to go on for somebody who paused.
+    this.isHeld ||= Boolean(this.hasBegun) && this.video.paused;
     source.addEventListener("sourceopen", () => {
       URL.revokeObjectURL(url);
       if (this.source !== source) return;
@@ -149,7 +154,7 @@ export class Player {
       if (buffered.end(last) - buffered.start(last) < this.buffer && !this.hasEnded) return;
       this.hasBegun = true;
       video.currentTime = buffered.start(last);
-      return void this.play();
+      return this.isHeld ? undefined : void this.play();
     }
     // Somebody paused it.
     if (video.paused) return;

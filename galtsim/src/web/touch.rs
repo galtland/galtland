@@ -38,6 +38,10 @@ const FITS: &str = "(() => {
   return all.length >= 3 && fits && document.documentElement.scrollWidth <= innerWidth;
 })()";
 
+const PAUSE: &str = "document.querySelector('video').pause()";
+const TIME: &str = "document.querySelector('video').currentTime";
+const PLAY: &str = "void document.querySelector('video').play()";
+
 struct Phone {
     browser: Browser,
     remote: Remote,
@@ -123,11 +127,11 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
 
     // A browser plays no sound until somebody has touched the page.
     let begun = Instant::now();
-    let is_asked = |phone: &Phone| phone.browser.last().is_some_and(|r| r.sight.needs_press);
-    while begun.elapsed() < Duration::from_secs(15) && !is_asked(&phone) {
+    let is_needed = |phone: &Phone| phone.browser.last().is_some_and(|r| r.sight.needs_press);
+    while begun.elapsed() < Duration::from_secs(15) && !is_needed(&phone) {
         sleep(Duration::from_millis(200)).await;
     }
-    let is_asked = is_asked(&phone);
+    let is_asked = is_needed(&phone);
     phone
         .checks
         .insert("it offers a button when it may not play", is_asked);
@@ -150,6 +154,28 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     phone.checks.insert("a touch pauses it", still);
     phone.remote.tap("pause").await?;
     phone.expect_picture("pause").await?;
+
+    // Something else than the page's own button pauses it.
+    phone.remote.ask(PAUSE).await?;
+    sleep(Duration::from_secs(2)).await;
+    let is_asked = is_needed(&phone);
+    phone.checks.insert(
+        "it offers the button when something else pauses it",
+        is_asked,
+    );
+    if is_asked {
+        phone.remote.tap("begin").await?;
+    }
+    phone.expect_picture("pause by something else").await?;
+    phone.remote.ask(PAUSE).await?;
+    sleep(Duration::from_secs(2)).await;
+    let was_there = is_needed(&phone);
+    phone.remote.ask(PLAY).await?;
+    sleep(Duration::from_secs(2)).await;
+    let is_gone = was_there && !is_needed(&phone);
+    phone
+        .checks
+        .insert("the button goes when something else goes on", is_gone);
 
     // Somebody listens while another tab is in front.
     phone.remote.hide().await?;
@@ -175,10 +201,7 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
 
     // A phone that is locked pauses the picture by itself.
     phone.remote.hide().await?;
-    phone
-        .remote
-        .ask("document.querySelector('video').pause()")
-        .await?;
+    phone.remote.ask(PAUSE).await?;
     sleep(LONG).await;
     let rests = phone.downloads().await == 0.0;
     phone
@@ -192,8 +215,18 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     restore(&phone.browser.device, link).await?;
     phone.expect_picture(BREAK).await?;
 
+    // It ends while it is paused. The last seconds are still there for whoever goes on later.
+    phone.remote.ask(PAUSE).await?;
     broadcast.publisher.interrupt().await?;
+    sleep(LONG).await;
+    let paused_at = phone.remote.ask(TIME).await?.as_f64();
+    phone.remote.tap("begin").await?;
     sleep(SOON).await;
+    let ended_at = phone.remote.ask(TIME).await?.as_f64();
+    let is_played = paused_at.is_some() && ended_at > paused_at && !is_needed(&phone);
+    phone
+        .checks
+        .insert("the last seconds play after a pause", is_played);
     let ended = phone.message().await?;
     phone.remote.hide().await?;
     sleep(LONG).await;
