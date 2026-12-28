@@ -62,6 +62,8 @@ pub enum Refused {
     TooManyFrames,
     #[error("the stream comes faster than real time. With ffmpeg, put -re before the input")]
     TooFast,
+    #[error("this broadcast can carry no more: its clock ends after 49 days. Start a new one")]
+    TooLong,
     #[error("the sender fell silent")]
     Silent,
     #[error("the connection broke: {0}")]
@@ -75,8 +77,8 @@ pub struct Source {
     audio: Option<AacConfig>,
     /// Whether the last key frame came with the present configuration of the audio.
     announced_audio: bool,
-    /// The source's time of the first key frame, and the broadcast's.
-    origin: Option<(u32, u32)>,
+    /// What to add to the source's time, which begins anew after 49 days, and the broadcast's time of the first key frame.
+    origin: Option<(u32, u64)>,
     /// The source's time of the last key frame, or of the first tag if there was none yet.
     key_ms: Option<u32>,
     frames: u32,
@@ -88,7 +90,7 @@ impl Source {
         &mut self,
         time_ms: u32,
         mut tag: Bytes,
-        now_ms: u32,
+        now_ms: u64,
     ) -> Result<Option<Media>, Refused> {
         const AVC: u8 = 7;
         /// Not a picture, but a command to a player.
@@ -127,7 +129,8 @@ impl Source {
         let is_key = starts_decoding(&tag)?;
         if is_key {
             (self.key_ms, self.frames) = (Some(time_ms), 0);
-            self.origin.get_or_insert((time_ms, now_ms));
+            self.origin
+                .get_or_insert(((now_ms as u32).wrapping_sub(time_ms), now_ms));
             self.announced_audio = self.audio.is_some();
         }
         self.check_key_interval(time_ms, Refused::KeyInterval)?;
@@ -155,7 +158,7 @@ impl Source {
         &mut self,
         time_ms: u32,
         mut tag: Bytes,
-        now_ms: u32,
+        now_ms: u64,
     ) -> Result<Option<Media>, Refused> {
         let Ok(first) = tag.try_get_u8() else {
             return Ok(None);
@@ -209,20 +212,22 @@ impl Source {
     }
 
     /// The broadcast's time for a time of the source. `None` for what comes before the first key frame.
-    fn time(&self, time_ms: u32, now_ms: u32) -> Result<Option<u32>, Refused> {
-        const MAX_AHEAD_MS: u32 = 5_000;
+    fn time(&self, time_ms: u32, now_ms: u64) -> Result<Option<u32>, Refused> {
+        const MAX_AHEAD_MS: i32 = 5_000;
 
-        let Some((source_ms, broadcast_ms)) = self.origin else {
+        let Some((offset_ms, first_ms)) = self.origin else {
             return Ok(None);
         };
-        let elapsed_ms = time_ms.wrapping_sub(source_ms).cast_signed();
-        let Some(time_ms) = broadcast_ms.checked_add_signed(elapsed_ms) else {
-            return Ok(None);
-        };
-        if time_ms > now_ms.saturating_add(MAX_AHEAD_MS) {
+        // Compared with now, not with the first key frame, which can be longer ago than the difference can say.
+        let time_ms = time_ms.wrapping_add(offset_ms);
+        let ahead_ms = time_ms.wrapping_sub(now_ms as u32).cast_signed();
+        if ahead_ms > MAX_AHEAD_MS {
             return Err(Refused::TooFast);
         }
-        Ok(Some(time_ms).filter(|_| elapsed_ms >= 0))
+        let time_ms = now_ms.checked_add_signed(ahead_ms.into());
+        let time_ms = time_ms.filter(|time_ms| *time_ms >= first_ms);
+        let time_ms = time_ms.map(u32::try_from).transpose();
+        time_ms.map_err(|_| Refused::TooLong)
     }
 }
 
@@ -334,7 +339,7 @@ impl Gate {
         source: &mut Option<(Source, OwnedMutexGuard<()>)>,
     ) -> Result<bool, Refused> {
         while let Some(event) = session.next_event()? {
-            let now_ms = self.started.elapsed().as_millis() as u32;
+            let now_ms = self.started.elapsed().as_millis() as u64;
             let media = match (event, &mut *source) {
                 (Event::Publish(key), _) => {
                     let refused = if blake3::hash(key.as_bytes()) != self.key {
@@ -385,7 +390,7 @@ mod tests {
     fn feed(source: &mut Source, tags: &[(u32, &'static [u8])]) -> Result<Vec<Media>, Refused> {
         let mut out = Vec::new();
         for (time_ms, tag) in tags {
-            let (tag, now_ms) = (Bytes::from_static(tag), time_ms.wrapping_add(10_000));
+            let (tag, now_ms) = (Bytes::from_static(tag), time_ms.wrapping_add(10_000).into());
             let is_audio = tag[0] >> 4 == 10 || tag[0] >> 4 == 2 && tag.len() == 1;
             out.extend(if is_audio {
                 source.audio(*time_ms, tag, now_ms)?
@@ -467,6 +472,32 @@ mod tests {
             feed(&mut source, &still),
             Err(Refused::TooManyFrames)
         ));
+    }
+
+    #[test]
+    fn a_source_may_stay_for_weeks() {
+        const DAY_MS: u32 = 24 * 3_600 * 1_000;
+
+        let mut source = Source::default();
+        let begin = [(0, AVC_CONFIG), (0, AAC_CONFIG), (0, KEY)];
+        feed(&mut source, &begin).expect("a good start");
+        for time_ms in (1..=49).map(|day| day * DAY_MS) {
+            // Sound can come after a picture that belongs a little later.
+            let media = feed(&mut source, &[(time_ms, KEY), (time_ms - 10, SOUND)]);
+            let media = media.expect("a good stream");
+            let [Media::Key(_, video), Media::Audio(sound)] = &media[..] else {
+                panic!("{media:?}")
+            };
+            let shown_ms = time_ms + 10_000;
+            assert_eq!((video.time_ms, sound.time_ms), (shown_ms, shown_ms - 10));
+        }
+        let day_50_ms = 50 * u64::from(DAY_MS);
+        let key = source.video(
+            day_50_ms as u32,
+            Bytes::from_static(KEY),
+            day_50_ms + 10_000,
+        );
+        assert!(matches!(key, Err(Refused::TooLong)));
     }
 
     #[test]
