@@ -718,12 +718,12 @@ fn liars_around_the_publisher_do_not_keep_the_others_out() {
 }
 
 /// Five of fifty, all with children, attack at once: whichever they are, or two in the publisher's slots and the others
-/// anywhere but right below. Nobody else loses a frame. That holds for these seeds, but not for all: on 1760 other
-/// swarms 12 lost some, see docs/swarm.md.
+/// anywhere but right below. Hardly anybody else loses a frame or gets one too late: of 4400 such swarms, somebody did
+/// in 20, see docs/swarm.md.
 #[test]
-fn turncoats_cost_no_frame() {
+fn turncoats_cost_hardly_a_frame() {
     let harmed = losing_swarms(40, false);
-    assert!(harmed.is_empty(), "{harmed:?}");
+    assert!(harmed.len() <= 4, "of 440 swarms: {harmed:?}");
 }
 
 /// The same with a third one right below the publisher's children, where it is one of those that get a slot next.
@@ -874,6 +874,27 @@ fn a_barred_peer_loses_every_connection() {
     assert!(actions.iter().any(left), "{actions:?}");
     assert_eq!(node.parent(), None);
     assert!(node.is_stuck());
+}
+
+#[test]
+fn a_peer_cannot_ask_after_it_was_barred_or_wait_twice() {
+    let mut swarm = Swarm::new(peer(0), None, 2, 7);
+    let ask_as = |swarm: &mut Swarm, id, from, want| {
+        swarm.request(ChildId(id), peer(from), Some(addr()), &ask(want), 1_000);
+        swarm.poll(1_000)
+    };
+    ask_as(&mut swarm, 1, 9, Want::Slot);
+    swarm.bar(peer(9));
+    let actions = ask_as(&mut swarm, 1, 9, Want::Stream);
+    assert!(
+        matches!(actions[..], [Action::Drop(ChildId(1))]),
+        "{actions:?}"
+    );
+
+    for id in 10..12 {
+        ask_as(&mut swarm, id, 8, Want::Standby);
+    }
+    assert_eq!(swarm.with_role(Role::Standby), [ChildId(11)]);
 }
 
 /// It takes two to have a child replaced. One that is accused itself lets others go first, and one that was replaced

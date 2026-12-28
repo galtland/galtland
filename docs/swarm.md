@@ -645,10 +645,12 @@ Other ideas were tried in the replay below or thought through, and not used:
 | More children of the publisher, each with a part of the stream | A third whole copy does not fit in its upload. Parts of the stream need another protocol |
 | Trials before somebody may be next to the publisher | An attacker behaves for as long as it is tried |
 
-The tests of the decision logic replay the attack on simulated trees, with every pair of behaviours in the publisher's
-slots. None of the 440 trees in the test loses a frame. On 1760 others, not used while the rules were written, 12 did.
-In 10 of those it was a single node, which searched for too long. With a third attacker right below the publisher's
-children it was 22 of 1600. These tests send frames without the losses and queues of a real link, so they do not show
+The tests of the decision logic replay the attack on 440 simulated trees of 50 viewers, five of them attackers, and allow
+4 in which honest viewers lose frames or get some too late. Every pair of behaviours in the publisher's slots has 40 of
+them, with the other attackers among the viewers that have children, but not right below those two. In the last 40 all
+five are anywhere among the viewers that have children. A longer replay had 4400 such trees. In 20 of them honest viewers
+lost frames or got some too late, 26 viewers in all. With a third attacker right below the publisher's children it was 66
+of 4000 trees and 118 viewers. These tests send frames without the losses and queues of a real link, so they do not show
 what short queues change.
 
 ### Earlier acceptance rounds

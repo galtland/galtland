@@ -610,6 +610,10 @@ impl Node {
     fn bar(&mut self, peer: PeerId, violation: Violation, observe: &mut impl FnMut(Observed<'_>)) {
         warn!("dropped and barred {peer:?}: {violation}");
         self.swarm.bar(peer);
+        // The swarm knows only those that asked for something.
+        for child in self.children.values().filter(|child| child.peer == peer) {
+            let _ = child.commands.send(Command::Bar);
+        }
         observe(Observed::Barred(peer, violation));
     }
 

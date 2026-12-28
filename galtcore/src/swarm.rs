@@ -487,6 +487,10 @@ impl Swarm {
         now: Millis,
     ) {
         self.children.remove(&id);
+        if self.is_barred(&peer) {
+            // It was connected before, and had not asked for anything yet.
+            return self.actions.push(Action::Drop(id));
+        }
         if self.needs_parent(now) || self.path().contains(&peer) {
             let notice = Notice {
                 candidates: Vec::new(),
@@ -513,13 +517,7 @@ impl Swarm {
         self.note_open(&newcomer, ask);
 
         if ask.want == Want::Stream {
-            // The peer is back on a new connection, so the old one is dead or pointless.
-            for old in self.with_role(Role::Served) {
-                if self.children[&old].candidate.peer == peer {
-                    self.children.remove(&old);
-                    self.actions.push(Action::Drop(old));
-                }
-            }
+            self.replace(peer, Role::Served);
         }
         self.expected
             .take_if(|(expected, until)| *expected == peer || now > *until);
@@ -531,7 +529,8 @@ impl Swarm {
             _ if free > 0 || !self.has_frames(now) => None,
             _ => self.victim(peer, ask, now),
         };
-        let standbys = self.with_role(Role::Standby).len();
+        let waits = |child: &&Child| child.role == Role::Standby && child.candidate.peer != peer;
+        let standbys = self.children.values().filter(waits).count();
         let has_room = match ask.want {
             _ if !self.reach.joins(ask.reach) => false,
             Want::Standby => {
@@ -563,6 +562,7 @@ impl Swarm {
                 return self.actions.push(Action::Notify(id, free));
             }
             Want::Standby => {
+                self.replace(peer, Role::Standby);
                 let referrals = self.referrals(peer, ask.reach);
                 let ready = notice(NoticeKind::Ready, self.path(), referrals);
                 self.actions.push(Action::Notify(id, ready));
@@ -616,6 +616,16 @@ impl Swarm {
             self.actions.push(Action::Notify(victim.child, notice));
         }
         self.children.insert(id, child(newcomer, Role::Served));
+    }
+
+    /// The peer is back on a new connection, so the old one is dead or pointless.
+    fn replace(&mut self, peer: PeerId, role: Role) {
+        for old in self.with_role(role) {
+            if self.children[&old].candidate.peer == peer {
+                self.children.remove(&old);
+                self.actions.push(Action::Drop(old));
+            }
+        }
     }
 
     /// A child that has the stream says where it is now, and connected from `addr`.
