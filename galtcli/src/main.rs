@@ -572,7 +572,8 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
             () = forward(publisher, bitrate, received, stopped) => {}
         }
     };
-    let (serving, ()) = tokio::join!(
+    // Without the node, nobody would get what is published.
+    let done = tokio::try_join!(
         run_node(
             &endpoint,
             config,
@@ -583,11 +584,14 @@ async fn run_publish(args: Publish) -> anyhow::Result<()> {
                 log.borrow_mut().write(&observed);
             }
         ),
-        publishing,
+        async {
+            publishing.await;
+            Ok(())
+        },
     );
     close(router).await;
     endpoint.close().await;
-    serving
+    done.map(|((), ())| ())
 }
 
 /// Takes part until the broadcast ends or `until` does. Returns what arrived until then, and how it ended. `show` sees

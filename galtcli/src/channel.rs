@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::env;
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -47,54 +47,116 @@ pub fn open(key_file: Option<&Path>) -> anyhow::Result<(ChannelKey, BroadcastId)
             BroadcastId(now_us()),
         ));
     };
+    // Two publishers that begin at once must not take the same id. The other files are replaced, so none of them will do.
+    let lock_file = key_file.with_added_extension("lock");
+    let mut options = OpenOptions::new();
+    let lock = options.write(true).create(true).truncate(false).mode(0o600);
+    let lock = lock
+        .open(&lock_file)
+        .with_context(|| at("open", &lock_file))?;
+    lock.lock().with_context(|| at("lock", &lock_file))?;
+
     let secret: [u8; 32] = match fs::read(key_file) {
-        Ok(secret) => secret
-            .try_into()
-            .ok()
-            .context("a channel key file holds exactly 32 bytes")?,
+        Ok(secret) => {
+            let secret = <[u8; 32]>::try_from(secret).ok();
+            // A power cut can leave zeros where the key should have come, and everybody could guess those.
+            let secret = secret.filter(|secret| *secret != [0; 32]);
+            secret.with_context(|| {
+                let file = key_file.display();
+                format!(
+                    "a channel key file holds exactly 32 bytes, not all zero, and {file} does not"
+                )
+            })?
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let secret = SecretKey::generate().to_bytes();
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(key_file)
-                .with_context(|| {
-                    format!(
-                        "could not write the channel's key to {}",
-                        key_file.display()
-                    )
-                })?;
-            let written = file.write_all(&secret).and_then(|()| file.sync_all());
-            if written.is_err() {
-                // Half a key would be in the way when there is room again.
-                let _ = fs::remove_file(key_file);
-            }
-            written.context("could not write the channel's key")?;
+            write_new(key_file, &secret)
+                .with_context(|| at("write the channel's key to", key_file))?;
             secret
         }
-        Err(error) => return Err(error).context("could not read the channel key"),
+        Err(error) => return Err(error).with_context(|| at("read the channel key in", key_file)),
     };
+
+    // Nobody may hear of a channel whose key could still get lost. Whoever wrote it may have been stopped before this.
+    let synced = File::open(key_file).and_then(|file| file.sync_all());
+    synced.with_context(|| at("make sure of the channel's key in", key_file))?;
+    let real_file = fs::canonicalize(key_file).with_context(|| at("find", key_file))?;
+    for name in key_file.ancestors().chain(real_file.ancestors()) {
+        keep_name(name)?;
+    }
 
     let last_file = key_file.with_added_extension("broadcast");
     let last = match fs::read_to_string(&last_file) {
-        Ok(last) => Some(BroadcastId(
-            last.trim()
-                .parse()
-                .context("the last broadcast id is not a number")?,
-        )),
+        Ok(last) => Some(BroadcastId(last.trim().parse().with_context(|| {
+            let file = last_file.display();
+            format!(
+                "the last broadcast id, in {file}, is not a number. If this computer's clock is right, remove that file"
+            )
+        })?)),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("could not read the last broadcast id"),
+        Err(error) => {
+            return Err(error).with_context(|| at("read the last broadcast id in", &last_file));
+        }
     };
     let broadcast = BroadcastId::next(now_us(), last);
-    let new_file = key_file.with_added_extension("broadcast.new");
-    fs::write(&new_file, broadcast.0.to_string())?;
-    fs::rename(&new_file, &last_file).context("could not record the broadcast id")?;
+    let id = broadcast.0.to_string();
+    let new = format!("{}-{}.new", std::process::id(), now_us());
+    let new_file = last_file.with_added_extension(new);
+    write_new(&new_file, id.as_bytes())
+        .with_context(|| at("write the broadcast id to", &new_file))?;
+    if let Err(error) = fs::rename(&new_file, &last_file) {
+        let _ = fs::remove_file(&new_file);
+        return Err(error).with_context(|| at("write the broadcast id to", &last_file));
+    }
+    keep_name(&last_file)?;
     Ok((ChannelKey::from_bytes(&secret), broadcast))
+}
+
+fn at(what: &str, file: &Path) -> String {
+    format!("could not {what} {}", file.display())
+}
+
+/// Writes a file that was not there, for this user only, and waits until it is on the disk.
+fn write_new(file: &Path, content: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    let mut opened = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)?;
+    let written = opened.write_all(content).and_then(|()| opened.sync_all());
+    if written.is_err() {
+        // A part of it would be in the way when there is room again.
+        let _ = fs::remove_file(file);
+    }
+    written
+}
+
+/// Waits until the name of this file or folder is on the disk, which is in the folder around it.
+fn keep_name(file: &Path) -> anyhow::Result<()> {
+    let folder = file
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
+    let folder = folder.unwrap_or(Path::new("."));
+    match File::open(folder).and_then(|folder| folder.sync_all()) {
+        // Some file systems have no such thing, and some folders above are not for this user to read.
+        Err(error)
+            if [
+                ErrorKind::InvalidInput,
+                ErrorKind::Unsupported,
+                ErrorKind::PermissionDenied,
+            ]
+            .contains(&error.kind()) =>
+        {
+            Ok(())
+        }
+        synced => synced.with_context(|| at("make sure of the names in", folder)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -113,6 +175,19 @@ mod tests {
         let (second_key, second) = open(Some(&file))?;
         assert_eq!(first_key.id(), second_key.id());
         assert_eq!(second, BroadcastId(ahead + 1));
+        // The key, the last id and the lock.
+        assert_eq!(fs::read_dir(&dir)?.count(), 3);
+        // Whoever begins at the same time gets another id.
+        let ids = std::thread::scope(|scope| {
+            let begin = || open(Some(&file)).map(|(_, id)| id.0);
+            let begun = [(); 8].map(|()| scope.spawn(begin));
+            begun.map(|one| one.join().expect("no panic").expect("an id"))
+        });
+        assert_eq!(BTreeSet::from(ids).len(), ids.len());
+        let last: u64 = fs::read_to_string(dir.join("key.broadcast"))?.parse()?;
+        assert_eq!(ids.into_iter().max(), Some(last));
+        fs::write(&file, [0; 32])?;
+        assert!(open(Some(&file)).is_err());
         fs::remove_dir_all(&dir)?;
         Ok(())
     }
