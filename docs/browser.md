@@ -93,7 +93,7 @@ has forgotten the port.
 3. **Stream.** A browser that comes back says which frame it lacks, or that it has none that can still be seen in time.
    A new one asked for the stream with its description, so it begins as soon as the channel is open. The gateway
    sends frames as they come, each as the same signed 113-byte header and payload as between nodes, in messages of up to
-   16 KiB. The browser confirms what it took in. A gateway never has more than 4 MiB under way.
+   16 KiB. The browser confirms what it took in. A gateway never has more than 2 MiB of the stream under way to a browser.
 4. **Checks.** The page hands every message to `galtcore`, the same code that nodes use, compiled to WebAssembly. There
    is no second implementation of signatures, frames or bounds.
 5. **Player.** `galtcore` puts the frames in order, as for `galt play`. The page packs them into fragmented MP4 and
@@ -174,7 +174,7 @@ gateways to be named as often, and a browser always asks those of its link in tu
 | Browsers still finding a path | 128, for 8 seconds each. They take no slot. One more takes the place of the oldest at the address that has the most |
 | Introductions at once | 64, with 10 messages and 10 seconds each. One more ends the oldest |
 | Offers | 100 per second. The handshake, which costs a few signatures, comes later, and only if there is a slot for that address |
-| Data sent but not confirmed | 4 MiB, and then the browser has 8 seconds |
+| Data of the stream sent to a browser but not confirmed | 2 MiB. A browser that owes a confirmation, one for every 128 KiB, for 8 seconds has to leave |
 | Data waiting in a connection's queue | 64 KiB |
 | Packets read | 60,000 per second, and for each browser 100 per second plus one for each packet sent to it |
 | Messages from a browser | two kinds, of fixed length. Any other ends the connection |
