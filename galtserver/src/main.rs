@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -65,9 +65,9 @@ enum Command {
     },
     /// Ask the server on this computer whether all is well, and what it counted. Fails if something is wrong.
     Health {
-        /// The port where it speaks HTTP.
-        #[arg(long, default_value_t = 80)]
-        port: u16,
+        /// The port where it speaks HTTP. Without it, the one in /etc/galt-server.toml, or else 80.
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Try every part of a server from here, over the network. Fails if one does not work.
     Check {
@@ -94,7 +94,9 @@ async fn main() -> anyhow::Result<ExitCode> {
     match Cli::parse().command {
         Command::Run { config } => run(Config::read(&config)?).await?,
         Command::Health { port } => {
-            if !check::health(port).await? {
+            let configured = || Config::read(Path::new("/etc/galt-server.toml")).ok();
+            let port = port.or_else(|| Some(configured()?.listen.http));
+            if !check::health(port.unwrap_or(80)).await? {
                 return Ok(ExitCode::FAILURE);
             }
         }
@@ -176,6 +178,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
         stun: Arc::new(Stun::new(Limit::new(stun_each, stun_all))),
         log,
         policy: policy(&settings)?,
+        place: match listen.https {
+            443 => config.host.clone(),
+            port => format!("{}:{port}", config.host),
+        },
         host: config.host,
     });
     info!("galt-server {VERSION} serves {}", server.host);

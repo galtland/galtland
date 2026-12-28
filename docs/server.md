@@ -119,7 +119,8 @@ galt-server health                           # on the server itself: the numbers
 sudo journalctl -u galt-server
 ```
 
-On the server the program is `/opt/galt-server/current/galt-server`, or `galt-server` on NixOS. Its numbers say how many
+On the server the program is `/opt/galt-server/current/galt-server`, or `galt-server` on NixOS. There, and wherever the
+configuration is not `/etc/galt-server.toml`, tell `health` with `--port` where the server speaks HTTP. Its numbers say how many
 are connected, how many bytes were passed on, and how often each limit turned somebody away. They name nobody. If
 `limited` grows on a normal day, that limit is too low.
 

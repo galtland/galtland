@@ -50,6 +50,8 @@ pub fn text(status: StatusCode, text: &'static str) -> Response<Body> {
 
 pub struct Server {
     pub host: String,
+    /// The same with the port, unless that is the usual one.
+    pub place: String,
     pub started: Instant,
     pub seats: Arc<Seats>,
     pub new: Limit,
@@ -184,7 +186,7 @@ impl Server {
             "/healthz" => self.health(ip),
             path => {
                 let mut answer = empty(StatusCode::PERMANENT_REDIRECT);
-                match HeaderValue::from_str(&format!("https://{}{path}", self.host)) {
+                match HeaderValue::from_str(&format!("https://{}{path}", self.place)) {
                     Ok(there) => answer.headers_mut().insert(LOCATION, there),
                     Err(_) => return empty(StatusCode::BAD_REQUEST),
                 };
