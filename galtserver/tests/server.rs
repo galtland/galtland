@@ -42,6 +42,15 @@ struct Server {
 
 impl Server {
     async fn start(name: &str, more: &str) -> anyhow::Result<Self> {
+        match Self::try_start(name, more).await {
+            Err(error) if error.to_string().contains("could not listen") => {
+                Self::try_start(name, more).await
+            }
+            started => started,
+        }
+    }
+
+    async fn try_start(name: &str, more: &str) -> anyhow::Result<Self> {
         let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir_all(folder.join("page"))?;
         let made = rcgen::generate_simple_self_signed([HERE.to_owned()])?;
@@ -49,9 +58,14 @@ impl Server {
         fs::write(folder.join("key.pem"), made.signing_key.serialize_pem())?;
         fs::write(folder.join("page/index.html"), "a page".repeat(100))?;
         let mut ports = [0; 4];
+        // Held until all are chosen, so that no two are the same.
+        let mut held = Vec::new();
         for port in &mut ports {
-            *port = TcpListener::bind((HERE, 0))?.local_addr()?.port();
+            let listener = TcpListener::bind((HERE, 0))?;
+            *port = listener.local_addr()?.port();
+            held.push(listener);
         }
+        drop(held);
         let [https, http, discovery, stun] = ports;
         let at = folder.display();
         let config = format!(
@@ -67,14 +81,24 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()?;
         let tls = CaTlsConfig::custom_roots([made.cert.der().clone()]);
-        let server = Self {
+        let mut server = Self {
             process,
             folder,
             ports,
             tls: tls.client_config(default_provider())?,
         };
         let begun = Instant::now();
-        while server.health().await.is_err() {
+        loop {
+            let is_well = server.health().await.is_ok();
+            if let Some(status) = server.process.try_wait()? {
+                let mut log = String::new();
+                let mut stderr = server.process.stderr.take().context("it is piped")?;
+                stderr.read_to_string(&mut log)?;
+                anyhow::bail!("it ended with {status}: {log}");
+            }
+            if is_well {
+                break;
+            }
             anyhow::ensure!(
                 begun.elapsed() < Duration::from_secs(10),
                 "it does not start"
@@ -90,8 +114,8 @@ impl Server {
     }
 
     async fn health(&self) -> anyhow::Result<Value> {
-        let url = format!("http://{HERE}:{}/healthz", self.ports[1]);
-        let answer = self.request(Method::GET, url).await?.error_for_status()?;
+        // Not over HTTP: another test can have taken the ports, but its server has another certificate.
+        let answer = self.get("/healthz").await?.error_for_status()?;
         Ok(serde_json::from_str(&answer.text().await?)?)
     }
 
@@ -200,7 +224,7 @@ async fn visit(server: &Server) -> anyhow::Result<()> {
     assert!(policy.contains("wss://other.example"), "{policy}");
     assert_eq!(page.text().await?, "a page".repeat(100));
     let settings: Value = serde_json::from_str(&server.get("/settings.json").await?.text().await?)?;
-    let [https, _, discovery, stun] = server.ports;
+    let [https, http, discovery, stun] = server.ports;
     let own = format!("https://{HERE}:{https}/");
     assert_eq!(
         settings["relays"],
@@ -212,6 +236,8 @@ async fn visit(server: &Server) -> anyhow::Result<()> {
     assert_eq!(head.status(), 405);
     let health = format!("https://{HERE}:{https}/healthz");
     assert_eq!(server.request(Method::HEAD, health).await?.status(), 200);
+    let health = format!("http://{HERE}:{http}/healthz");
+    assert_eq!(server.request(Method::GET, health).await?.status(), 200);
 
     assert_eq!(send(server, 3, Duration::from_secs(5)).await?, 3);
 
