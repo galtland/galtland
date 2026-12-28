@@ -67,6 +67,9 @@ pub enum Trouble {
     Full,
     /// Those with a slot could not be reached without a relay.
     NoPath,
+    /// There was a path to some, and still the stream did not start. Often because they have no slot for this viewer, which
+    /// a gateway can tell only when it knows where somebody is.
+    NotStarted,
     /// This device or the gateways have another idea of the time. Probably this device.
     WrongClock,
     /// The stream did not come as fast as it plays, even when another gateway could have a try. The viewer has stopped.
@@ -133,6 +136,8 @@ struct Connection {
     receiver: Option<Receiver>,
     /// Once it has greeted.
     has_slot: Option<bool>,
+    /// Whether there is a path to it.
+    is_reached: bool,
     taken: u64,
     confirmed: u64,
 }
@@ -249,6 +254,7 @@ impl Viewer {
                 begins: false,
                 receiver: None,
                 has_slot: None,
+                is_reached: false,
                 taken: 0,
                 confirmed: 0,
             };
@@ -347,6 +353,13 @@ impl Viewer {
         }
     }
 
+    /// There is a path to the gateway. The data channel may follow.
+    pub fn reach(&mut self, id: u32) {
+        if let Some(connection) = self.connections.get_mut(&id) {
+            connection.is_reached = true;
+        }
+    }
+
     /// The connection could not be made, or ended.
     pub fn fail(&mut self, id: u32, now_us: u64) {
         let Some(connection) = self.leave(id) else {
@@ -355,6 +368,7 @@ impl Viewer {
         self.postpone(connection.peer, now_us);
         if connection.receiver.is_none() {
             let trouble = match connection.has_slot {
+                _ if connection.is_reached => Trouble::NotStarted,
                 None => Trouble::NoAnswer,
                 Some(false) => Trouble::Full,
                 Some(true) => Trouble::NoPath,
@@ -383,8 +397,8 @@ impl Viewer {
         connection.taken += message.len() as u64;
         let received = match connection.receiver.as_mut()?.receive(message, now_us) {
             Ok(received) => received,
-            // This device slept, or is too slow. The gateway did nothing wrong.
-            Err(Violation::Stale) => {
+            // This device slept, or is too slow, or its clock or the publisher's is wrong. The gateway did nothing wrong.
+            Err(Violation::Stale | Violation::Future) => {
                 self.fail(id, now_us);
                 return None;
             }
@@ -691,6 +705,25 @@ mod tests {
         assert_eq!(drain(&mut viewer), expected);
         // Nothing to do until the next frame is late.
         assert_eq!(viewer.due_us(now_us), Some(now_us + STALLED_US));
+    }
+
+    #[test]
+    fn it_does_not_blame_the_network_once_there_was_a_path() {
+        let mut viewer = viewer(3);
+        for (id, trouble) in [
+            (1, Trouble::NoPath),
+            (2, Trouble::NotStarted),
+            (3, Trouble::NotStarted),
+        ] {
+            let now_us = NOW + u64::from(id) * 5_000 * MS;
+            run(&mut viewer, now_us, now_us);
+            viewer.greet(id, greeting(Vec::new(), now_us), now_us);
+            if id == 2 {
+                viewer.reach(id);
+            }
+            viewer.fail(id, now_us);
+            assert_eq!(viewer.trouble(), Some(trouble));
+        }
     }
 
     #[test]

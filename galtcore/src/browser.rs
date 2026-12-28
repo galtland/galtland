@@ -405,7 +405,7 @@ impl Iterator for Chunks {
     }
 }
 
-/// Checks what one gateway sends. Every error but one ends the connection and bars the gateway: see [`Violation`].
+/// Checks what one gateway sends. Every error ends the connection. Most also bar the gateway: see [`Violation`].
 ///
 /// Frames of a group come in order. Groups may take turns, since a gateway can have the start of one before the end of
 /// the last.
@@ -447,6 +447,9 @@ pub enum Received {
     /// More has to come first.
     Nothing,
 }
+
+/// How many groups from the future a receiver bears with.
+const MAX_IGNORED: usize = 2 * GROUP_WINDOW as usize;
 
 impl Receiver {
     /// `start` is what the gateway was asked to begin with.
@@ -510,6 +513,11 @@ impl Receiver {
         let verified = match group.part.accept_header(header, now_us) {
             Err(violation) if violation.is_publishers() => {
                 group.rest = Rest::Ignored;
+                // These do not move the window, and a publisher can sign any number of them.
+                let groups = self.groups.values();
+                if groups.filter(|group| group.rest == Rest::Ignored).count() > MAX_IGNORED {
+                    return Err(violation);
+                }
                 return Ok(Arriving::Ignored(MAX_PAYLOAD as usize));
             }
             verified => verified?,
@@ -803,5 +811,20 @@ mod tests {
         assert_eq!(receive(&mut receiver, sent), Ok(vec![(4, 0)]));
         let old = Chunks::new(frame(5, 0, NOW - 11_000_000));
         assert_eq!(receive(&mut receiver, old), Err(Violation::Stale));
+
+        // It bears with some of them, and others go on meanwhile.
+        let mut receiver = Receiver::new(track(), None);
+        let future = |group| Chunks::new(frame(group, 0, NOW + 3_000_000));
+        for number in 0..MAX_IGNORED as u64 {
+            assert_eq!(receive(&mut receiver, future(100 + number)), Ok(Vec::new()));
+            let group = number / 3;
+            let next = (group, (number % 3) as u32);
+            assert_eq!(
+                receive(&mut receiver, messages(next.0, next.1)),
+                Ok(vec![next])
+            );
+        }
+        assert!(receiver.groups.len() <= MAX_IGNORED + GROUP_WINDOW as usize);
+        assert_eq!(receive(&mut receiver, future(99)), Err(Violation::Future));
     }
 }

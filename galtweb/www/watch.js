@@ -101,6 +101,9 @@ export async function watch(link, { relays, stun }, changed) {
     pc.onicegatheringstatechange = () => {
       if (pc.iceGatheringState === "complete") hasNoAddress = !hasAddress;
     };
+    pc.oniceconnectionstatechange = () => {
+      if (["connected", "completed"].includes(pc.iceConnectionState)) state.reach(id);
+    };
     pc.onicecandidate = async ({ candidate }) => {
       hasAddress ||= Boolean(candidate?.candidate);
       await isOffered;

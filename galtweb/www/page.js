@@ -12,6 +12,7 @@ const TROUBLES = {
   noAnswer: "Nobody who passes this broadcast on answers. Perhaps it is over, or this device has no internet. Still trying…",
   full: "Everybody who passes this broadcast on is busy. Waiting for a free place…",
   noPath: "This network does not let the broadcast through. Another one may, for example mobile data instead of this Wi-Fi. Still trying…",
+  notStarted: "This page reached somebody who passes this broadcast on, but it did not start. Probably too many are watching. Still trying…",
   noAddress: "This browser finds no address for a direct connection, by which the broadcast comes. Look for WebRTC in its settings, or try another browser or network. Still trying…",
   wrongClock: "This device's clock seems to be wrong. Set the time and try again.",
   tooSlow: "Your connection is too slow for this broadcast, or whoever passes it on is.",

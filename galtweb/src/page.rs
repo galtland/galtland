@@ -197,6 +197,11 @@ impl Watch {
         self.viewer.open(id, us(now_ms));
     }
 
+    /// There is a path, over which nothing came yet.
+    pub fn reach(&mut self, id: u32) {
+        self.viewer.reach(id);
+    }
+
     pub fn fail(&mut self, id: u32, now_ms: f64) {
         self.viewer.fail(id, us(now_ms));
     }
@@ -301,6 +306,7 @@ impl Watch {
             Trouble::NoAnswer => "noAnswer",
             Trouble::Full => "full",
             Trouble::NoPath => "noPath",
+            Trouble::NotStarted => "notStarted",
             Trouble::WrongClock => "wrongClock",
             Trouble::TooSlow => "tooSlow",
         };
