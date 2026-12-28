@@ -345,7 +345,8 @@ async fn a_browser_may_send_many_packets_at_once() -> anyhow::Result<()> {
 async fn a_browser_hears_only_of_gateways_that_have_a_slot() -> anyhow::Result<()> {
     local(async {
         let gateway = gateway(1).await?;
-        let addrs = [1, 2].map(|port| ([192, 0, 2, 1], port).into());
+        // For tests of networks, so that this disturbs nobody.
+        let addrs = [1, 2].map(|port| ([198, 18, 0, 1], port).into());
         let mut free = Vec::new();
         for (has_slot, helper) in [true, false].into_iter().zip(addrs) {
             let mut other = gateway.talk().await?;
@@ -362,18 +363,15 @@ async fn a_browser_hears_only_of_gateways_that_have_a_slot() -> anyhow::Result<(
         }
         let mut talk = gateway.talk().await?;
         let Reply::Welcome {
-            others,
-            mut helpers,
-            ..
+            others, helpers, ..
         } = talk.ask(Ask::Hello(track())).await?
         else {
             anyhow::bail!("no welcome");
         };
         let others: Vec<PeerId> = others.iter().map(|gateway| gateway.peer).collect();
         assert_eq!(others, free);
-        // A full one can still tell browsers their address.
-        helpers.sort();
-        assert_eq!(helpers, addrs);
+        // Nobody answered at the addresses that they named, so browsers do not hear of them.
+        assert_eq!(helpers, []);
         Ok(())
     })
     .await

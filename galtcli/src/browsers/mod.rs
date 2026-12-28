@@ -38,7 +38,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
-use self::directory::{Directory, Known, Source};
+use self::directory::{Directory, Helper, Known, Source};
 use self::discovery::Located;
 use self::introduction::{Asked, Event, MAX_INTRODUCTIONS};
 pub use self::router::Router;
@@ -61,6 +61,14 @@ const QUEUE: usize = 64 * 1024;
 const MAX_OFFERS: u32 = 100;
 /// Packets per second that this gateway reads. Ten times what [`MAX_BROWSERS`](crate::line::MAX_BROWSERS) send to confirm 4 Mbit/s.
 const MAX_PACKETS: u32 = 60_000;
+/// Requests per second for somebody's own address that get an answer. A browser makes one or two. Anybody can make them in
+/// the name of somebody else, and the answers take upload.
+const MAX_ANSWERS: u32 = 500;
+/// Announced helpers per second that are asked whether they are there. Many announcements at once can use up what there is
+/// for a tenth of a second. Then a helper has to wait for its next announcement.
+const MAX_TRIALS: u32 = 100;
+/// Addresses that a browser can name for itself.
+const MAX_NAMED: usize = 16;
 /// How often gateways tell the publisher and their browsers what they know.
 const TELL: Duration = Duration::from_secs(30);
 
@@ -157,7 +165,7 @@ pub async fn run(
                 introduced.push_back(introductions.spawn(introduction));
             }
             Some(_) = introductions.join_next() => {}
-            Some(event) = asked.recv() => gateway.handle(event, now),
+            Some(event) = asked.recv() => gateway.handle(event, Instant::now()),
             received = socket.recv_from(&mut buffer), if may_read => {
                 let mut received = received;
                 let now = Instant::now();
@@ -241,6 +249,8 @@ struct Browsers {
     /// Of whom the publisher told.
     helpers: Vec<SocketAddr>,
     offers: Meter,
+    answers: Meter,
+    tried: Meter,
     random: Random,
 }
 
@@ -272,6 +282,8 @@ struct Browser {
     rtc: Rtc,
     /// Which addresses belong to it.
     sources: Vec<SocketAddr>,
+    /// How many it named.
+    named: usize,
     /// When it has to have come this far, and when it is due for something else.
     deadline: Instant,
     due: Instant,
@@ -481,6 +493,8 @@ impl Browsers {
             directory: Directory::default(),
             helpers: Vec::new(),
             offers: Meter::new(MAX_OFFERS, Duration::from_secs(1)),
+            answers: Meter::new(MAX_ANSWERS / 10, Duration::from_millis(100)),
+            tried: Meter::new(MAX_TRIALS / 10, Duration::from_millis(100)),
             random: Random(now_us()),
         })
     }
@@ -642,7 +656,15 @@ impl Browsers {
             if self.open.is_some()
                 && let Some(answer) = stun::answer(packet, source)
             {
-                let _ = self.socket.try_send_to(&answer, source);
+                if self.answers.has_room(now) {
+                    self.answers.count();
+                    let _ = self.socket.try_send_to(&answer, source);
+                }
+                return;
+            }
+            if let Some(transaction) = stun::answered(packet)
+                && self.directory.prove(source, transaction, now)
+            {
                 return;
             }
             self.asked_by(packet)
@@ -709,6 +731,7 @@ impl Browsers {
                 } = ask
                     && track == self.config.track
                 {
+                    let helper = helper.and_then(|addr| self.try_helper(addr, now));
                     self.learn(Gateway { peer, relay }, source, has_slot, helper, now);
                 }
                 return;
@@ -720,18 +743,21 @@ impl Browsers {
             Ask::Hello(track) | Ask::Announce { track, .. } if track != self.config.track => {
                 Some(Reply::UnknownTrack)
             }
-            Ask::Hello(_) => Some(self.welcome(peer, None, may_come)),
-            Ask::Announce { .. } => Some(self.welcome(peer, self.open, self.has_slot())),
+            Ask::Hello(_) => Some(self.welcome(peer, None, may_come, now)),
+            Ask::Announce { .. } => Some(self.welcome(peer, self.open, self.has_slot(), now)),
             Ask::Offer(offer, begins) => Some(match self.open(peer, offer, begins, now) {
                 Ok(answer) => Reply::Answer(answer),
                 Err(why) => {
                     debug!("turned browser {peer:?} away: {why:#}");
-                    self.welcome(peer, None, false)
+                    self.welcome(peer, None, false, now)
                 }
             }),
             Ask::Addr(addr) => {
                 let mut browsers = self.browsers.values_mut();
-                if let Some(browser) = browsers.find(|browser| browser.peer == peer) {
+                if let Some(browser) = browsers.find(|browser| browser.peer == peer)
+                    && browser.named < MAX_NAMED
+                {
+                    browser.named += 1;
                     browser.due = now;
                     if let Err(why) = browser.rtc.add_remote(addr) {
                         debug!("cannot use an address of browser {peer:?}: {why:#}");
@@ -749,7 +775,7 @@ impl Browsers {
         gateway: Gateway,
         source: Source,
         has_slot: bool,
-        helper: Option<SocketAddr>,
+        helper: Option<Helper>,
         now: Instant,
     ) {
         if gateway.peer != self.me {
@@ -763,10 +789,40 @@ impl Browsers {
         }
     }
 
+    /// What to make of a helper that a gateway announced. Browsers send packets to helpers, so a stranger must not name
+    /// anybody who does not answer such packets, or a device in the network of whoever watches.
+    fn try_helper(&mut self, addr: SocketAddr, now: Instant) -> Option<Helper> {
+        // As the socket names those that packets come from.
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if !is_public(addr.ip()) {
+            return None;
+        }
+        let mut trial = None;
+        if self.tried.has_room(now) {
+            self.tried.count();
+            let random = SecretKey::generate().to_bytes();
+            let transaction = std::array::from_fn(|index| random[index]);
+            // If this gets lost, the next announcement brings another one.
+            let sent = self.socket.try_send_to(&stun::request(transaction), addr);
+            trial = sent.is_ok().then_some((transaction, now));
+        }
+        Some(Helper {
+            addr,
+            trial,
+            proven_until: None,
+        })
+    }
+
     /// Names this gateway as a helper only to other gateways. A browser that asks an address for its own takes nothing
     /// else from there: Chromium drops the rest.
-    fn welcome(&mut self, to: PeerId, own: Option<SocketAddr>, has_slot: bool) -> Reply {
-        let mut helpers = self.directory.helpers(&mut self.random, to);
+    fn welcome(
+        &mut self,
+        to: PeerId,
+        own: Option<SocketAddr>,
+        has_slot: bool,
+        now: Instant,
+    ) -> Reply {
+        let mut helpers = self.directory.helpers(&mut self.random, to, now);
         helpers.extend_from_slice(&self.helpers);
         helpers.retain(|helper| Some(*helper) != self.open);
         helpers.splice(..0, own);
@@ -802,6 +858,7 @@ impl Browsers {
                 self.leave(*first, &anyhow::anyhow!("too many look for a path"));
             }
         }
+        let named = offer.addrs.len();
         let addrs = self.addrs();
         // Where packets arrive makes no difference here, but ICE wants to know.
         let local = *addrs.last().context("no address yet")?;
@@ -825,6 +882,7 @@ impl Browsers {
             peer,
             rtc,
             sources: Vec::new(),
+            named,
             deadline: now + OPENING,
             due: now,
             begins,
@@ -850,9 +908,42 @@ impl Browsers {
     }
 }
 
+/// Whether an address can belong to somebody on the internet. Only IPv4, like the socket. Those for tests of networks,
+/// 198.18.0.0/15, count as well: the simulator has no others.
+fn is_public(ip: IpAddr) -> bool {
+    let IpAddr::V4(ip) = ip.to_canonical() else {
+        return false;
+    };
+    let [first, second, third, _] = ip.octets();
+    let is_shared = first == 100 && second & 0xc0 == 64;
+    let is_local = ip.is_private() || ip.is_loopback() || ip.is_link_local() || is_shared;
+    let is_special = [first, second, third] == [192, 0, 0] || ip.is_documentation();
+    // From 224 on they are for groups or reserved.
+    !is_local && !is_special && (1..224).contains(&first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_in_somebodys_network_are_not_public() {
+        let is_public = |ip: &str| is_public(ip.parse().expect("an address"));
+        let local = "10.0.0.1 172.16.0.1 192.168.1.1 169.254.1.1 100.64.0.1 100.127.0.1 127.0.0.1 0.0.0.1 ::1 \
+                     192.0.0.1 192.0.2.1 198.51.100.1 203.0.113.1 224.0.0.1 240.0.0.1 255.255.255.255 ::ffff:10.0.0.1";
+        for ip in local.split(' ') {
+            assert!(!is_public(ip), "{ip}");
+        }
+        for ip in [
+            "100.128.0.1",
+            "100.63.0.1",
+            "172.32.0.1",
+            "192.0.1.1",
+            "223.0.0.1",
+        ] {
+            assert!(is_public(ip), "{ip}");
+        }
+    }
 
     #[test]
     fn nobody_takes_the_address_of_another_browser() {

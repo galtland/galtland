@@ -210,8 +210,13 @@ the order, and refuses pictures larger than 33 million pixels, but not what is i
 - hold the stream back by up to about four seconds before the browser looks for another gateway;
 - see the browser's IP address and for how long it watches, and name other hostile gateways. It cannot crowd out those
   in the link, which are asked in turn;
-- as a helper, tell the browser a wrong address. Then the browser finds no path to gateways behind home routers;
-- as a gateway that is named to browsers, make them send a few small connection checks to addresses that it chooses.
+- as a helper, tell the browser a wrong address. Then the browser finds no path to gateways behind home routers. The
+  publisher names only helpers with a public address that answered it within the last 75 seconds, where
+  198.18.0.0/15, for tests of networks, counts as public. Gateways and pages that heard of one keep using it until they
+  hear from somebody again. The publisher does not name a helper that it cannot reach over UDP itself, even if viewers
+  could;
+- as a gateway that is named to browsers, make them send a few small connection checks, or requests for their own address,
+  to addresses that it chooses.
 
 If the browser hears of nobody but hostile gateways, it shows a message and no picture.
 
@@ -230,7 +235,11 @@ gateway never bars anybody for what a browser did. It can:
 - make others try again to find a path, if it makes far more than 100 offers or introductions a second. A relay does not
   say from where these come. [A server of our own](server.md#limits) limits them for each address, but the public relays
   may not;
-- make the gateway send a few connection checks to addresses that it names;
+- make the gateway send connection checks to up to 16 addresses that it names for each connection;
+- make a publisher send up to 10 packets of 48 bytes in each tenth of a second to public addresses that it announces as
+  helpers. While it does, honest helpers may have to wait for a later announcement until they are named;
+- keep others from learning their address from a gateway for a while, with more than about 500 requests a second. More are
+  not answered, so that the answers take about 250 kbit/s of the upload at most;
 - cost the relay traffic with introductions, 5 to 11 MB in 24 seconds in the runs below.
 
 **A relay** sees the addresses of browsers and gateways, and who asks for whom. It cannot read or change what they say,

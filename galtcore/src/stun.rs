@@ -1,14 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! How somebody with a public address tells a browser where it comes from.
+//! How somebody with a public address tells a browser where it comes from, and how others see whether somebody does.
 
 use std::net::{IpAddr, SocketAddr};
+
+const REQUEST: [u8; 2] = [0, 1];
+const ANSWER: [u8; 2] = [1, 1];
+const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+
+/// A request that only asks where it came from. The answer has the same `transaction`.
+pub fn request(transaction: [u8; 12]) -> Vec<u8> {
+    [&REQUEST[..], &[0, 0], &COOKIE, &transaction].concat()
+}
+
+/// The transaction that this packet answers, if it is an answer.
+pub fn answered(packet: &[u8]) -> Option<[u8; 12]> {
+    let (header, _) = packet.split_first_chunk::<20>()?;
+    let is_answer = header[..2] == ANSWER && header[4..8] == COOKIE;
+    is_answer.then(|| header[8..].try_into().ok()).flatten()
+}
 
 /// The answer to a STUN request that only asks where it came from. `None` for anything else, such as the checks of ICE,
 /// which name a user.
 pub fn answer(packet: &[u8], source: SocketAddr) -> Option<Vec<u8>> {
-    const REQUEST: [u8; 2] = [0, 1];
-    const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
     const USERNAME: [u8; 2] = [0, 6];
 
     let (header, mut attributes) = packet.split_first_chunk::<20>()?;
@@ -63,6 +77,10 @@ mod tests {
         request[3] = 8;
         request.extend_from_slice(&[0, 6, 0, 3, b'a', b':', b'b', 0]);
         assert_eq!(answer(&request, source), None);
+        let transaction = [7; 12];
+        let told = answer(&super::request(transaction), source).expect("a plain request");
+        assert_eq!(answered(&told), Some(transaction));
+        assert_eq!(answered(&super::request(transaction)), None);
         // An attribute that claims to be longer than the message.
         request[20..24].copy_from_slice(&[0x80, 0x22, 0xff, 0xff]);
         assert_eq!(answer(&request, source), None);

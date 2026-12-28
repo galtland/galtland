@@ -26,7 +26,17 @@ pub struct Known {
     pub source: Source,
     /// By its own account, when it was last heard of.
     pub has_slot: bool,
-    pub helper: Option<SocketAddr>,
+    pub helper: Option<Helper>,
+}
+
+/// Where browsers can learn their own address, by the account of a gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Helper {
+    pub addr: SocketAddr,
+    /// What it has to repeat, and since when, until it does.
+    pub trial: Option<([u8; 12], Instant)>,
+    /// Until when it counts that somebody there answered. Nobody hears of a helper before and after that.
+    pub proven_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -37,12 +47,16 @@ pub struct Directory {
 
 impl Directory {
     const MAX_KNOWN: usize = 64;
+    /// How long an answer may take.
+    const TRIAL: Duration = Duration::from_secs(20);
+    /// Longer than two announcements.
+    const VALID: Duration = Duration::from_secs(75);
 
-    pub fn learn(&mut self, new: Known, now: Instant) {
-        /// Longer than two announcements.
-        const VALID: Duration = Duration::from_secs(75);
-
+    pub fn learn(&mut self, mut new: Known, now: Instant) {
         let peer = new.gateway.peer;
+        if let Some(helper) = &mut new.helper {
+            helper.proven_until = self.proven_until(peer, helper.addr);
+        }
         self.known
             .retain(|(known, until)| known.gateway.peer != peer && now < *until);
         if self.known.len() >= Self::MAX_KNOWN {
@@ -52,7 +66,36 @@ impl Directory {
             let oldest = known.position(|(known, _)| Some(known.source) == crowded);
             self.known.remove(oldest.unwrap_or(0));
         }
-        self.known.push((new, now + VALID));
+        self.known.push((new, now + Self::VALID));
+    }
+
+    /// If this gateway named this address before, and it answered.
+    fn proven_until(&self, peer: PeerId, addr: SocketAddr) -> Option<Instant> {
+        let mut known = self.known.iter();
+        let (known, _) = known.find(|(known, _)| known.gateway.peer == peer)?;
+        known
+            .helper
+            .filter(|helper| helper.addr == addr)?
+            .proven_until
+    }
+
+    /// Somebody at this address sent this answer. It counts once, and only if it was asked for: another copy that comes
+    /// later says nothing about who is there by then.
+    pub fn prove(&mut self, addr: SocketAddr, answer: [u8; 12], now: Instant) -> bool {
+        let helpers = self.known.iter_mut();
+        let helpers = helpers.filter_map(|(known, _)| known.helper.as_mut());
+        let mut helpers: Vec<_> = helpers.filter(|helper| helper.addr == addr).collect();
+        let asked = helpers.iter_mut().find_map(|helper| {
+            helper.trial.take_if(|(transaction, since)| {
+                *transaction == answer && now < *since + Self::TRIAL
+            })
+        });
+        if asked.is_some() {
+            for helper in helpers {
+                helper.proven_until = Some(now + Self::VALID);
+            }
+        }
+        asked.is_some()
     }
 
     fn count(&self, source: Source) -> usize {
@@ -82,11 +125,13 @@ impl Directory {
         free.take(MAX_GATEWAYS).collect()
     }
 
-    pub fn helpers(&self, random: &mut Random, but: PeerId) -> Vec<SocketAddr> {
+    pub fn helpers(&self, random: &mut Random, but: PeerId, now: Instant) -> Vec<SocketAddr> {
         let helpers = self.pick(random, |known| known.gateway.peer != but);
         helpers
             .into_iter()
             .filter_map(|known| known.helper)
+            .filter(|helper| helper.proven_until.is_some_and(|until| now < until))
+            .map(|helper| helper.addr)
             .collect()
     }
 }
@@ -129,6 +174,41 @@ mod tests {
             known.any(|(known, _)| known.gateway == gateway(honest, number).gateway)
         };
         assert!(holds(0) && holds(1));
+    }
+
+    #[test]
+    fn nobody_hears_of_a_helper_before_it_has_answered() {
+        let (mut directory, now) = (Directory::default(), Instant::now());
+        let [addr, elsewhere] = [1, 2].map(|port| ([198, 51, 100, 1], port).into());
+        let announce = |directory: &mut Directory, number, addr, now| {
+            let helper = Some(Helper {
+                addr,
+                trial: Some(([number as u8; 12], now)),
+                proven_until: None,
+            });
+            let known = gateway(Source::Relayed, number);
+            directory.learn(Known { helper, ..known }, now);
+            directory.helpers(&mut Random(1), PeerId([9; 32]), now)
+        };
+        assert_eq!(announce(&mut directory, 1, addr, now), []);
+        let late = now + Duration::from_secs(20);
+        for (addr, answer, at) in [(elsewhere, 1, now), (addr, 2, now), (addr, 1, late)] {
+            assert!(!directory.prove(addr, [answer; 12], at));
+        }
+        assert_eq!(announce(&mut directory, 1, addr, now), []);
+        assert!(directory.prove(addr, [1; 12], now));
+        // Another copy of the answer.
+        assert!(!directory.prove(addr, [1; 12], now));
+        assert_eq!(announce(&mut directory, 1, addr, now), [addr]);
+        // Neither another gateway nor another address gains by that.
+        assert_eq!(announce(&mut directory, 2, addr, now), [addr]);
+        assert_eq!(announce(&mut directory, 1, elsewhere, now), []);
+        // It has to answer again and again.
+        assert!(directory.prove(elsewhere, [1; 12], now));
+        for (seconds, helpers) in [(30, vec![elsewhere]), (60, vec![elsewhere]), (90, vec![])] {
+            let now = now + Duration::from_secs(seconds);
+            assert_eq!(announce(&mut directory, 1, elsewhere, now), helpers);
+        }
     }
 
     #[test]
