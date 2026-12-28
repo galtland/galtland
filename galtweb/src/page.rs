@@ -2,7 +2,7 @@
 
 //! What `watch.js` uses. Times are in milliseconds since the Unix epoch, as `Date.now()` returns them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
@@ -171,6 +171,7 @@ impl Watch {
             key: self.key.clone(),
             endpoint: RefCell::new(Some(Shared(endpoint))),
             conn: RefCell::new(None),
+            is_closed: Cell::new(false),
             asks: Mutex::new(None),
             replies: Mutex::new(None),
             greeting: RefCell::new(None),
@@ -331,6 +332,7 @@ pub struct Talk {
     key: SecretKey,
     endpoint: RefCell<Option<Shared>>,
     conn: RefCell<Option<Connection>>,
+    is_closed: Cell<bool>,
     asks: Mutex<Option<SendStream>>,
     replies: Mutex<Option<RecvStream>>,
     greeting: RefCell<Option<Greeting>>,
@@ -348,8 +350,12 @@ impl Talk {
         let endpoint = endpoint.ok_or_else(|| failed("closed"))?;
         let bound = endpoint.get_or_try_init(|| self.bind()).await?;
         let conn = bound.connect(self.to.clone(), ALPN).await.map_err(failed)?;
+        if self.is_closed.get() {
+            conn.close(0u8.into(), b"");
+            return Err(failed("closed"));
+        }
+        *self.conn.borrow_mut() = Some(conn.clone());
         let (asks, replies) = conn.open_bi().await.map_err(failed)?;
-        *self.conn.borrow_mut() = Some(conn);
         *self.asks.lock().await = Some(asks);
         *self.replies.lock().await = Some(replies);
         Ok(())
@@ -395,6 +401,7 @@ impl Talk {
 
     /// Call it in any case, and then only [`Talk::release`].
     pub fn close(&self) {
+        self.is_closed.set(true);
         if let Some(conn) = self.conn.take() {
             conn.close(0u8.into(), b"");
         }

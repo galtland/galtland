@@ -487,7 +487,10 @@ impl Viewer {
 
     /// Asks another gateway if too little can be played, and gives up if that does not help.
     fn judge(&mut self, now_us: u64) {
-        let elapsed_us = now_us - self.pace.since_us;
+        // Somebody can set this device's clock back.
+        let Some(elapsed_us) = now_us.checked_sub(self.pace.since_us) else {
+            return self.pace.begin(now_us);
+        };
         if self.has_ended || elapsed_us < JUDGE_US {
             return;
         }
@@ -922,6 +925,24 @@ mod tests {
             assert_eq!((viewer.serving, viewer.trouble()), (Some(id), None));
             assert!(!viewer.pace.was_slow, "after {after} seconds");
         }
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_begins_the_judgment_anew() {
+        let mut viewer = viewer(1);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        for group in 0..=8 {
+            send(&mut viewer, 1, group, NOW + group * 1_000 * MS);
+        }
+        let judged_us = NOW + 8_000 * MS;
+        assert_eq!(viewer.pace.since_us, judged_us);
+        let earlier_us = judged_us - 100 * MS;
+        let made_us = judged_us + 300 * MS;
+        let sent = (9, 0, Flags::END_OF_GROUP);
+        assert!(send_part(&mut viewer, 1, sent, made_us, earlier_us).is_some());
+        assert_eq!(viewer.pace.since_us, earlier_us);
+        assert_eq!((viewer.serving, viewer.trouble()), (Some(1), None));
     }
 
     #[test]
