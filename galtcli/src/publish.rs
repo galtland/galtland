@@ -85,7 +85,10 @@ impl<F: FnMut(&Frame)> Publisher<F> {
         }
     }
 
-    pub fn publish(&mut self, payload: Bytes, flags: Flags) {
+    /// Returns whether this ended the group only because no more fits into it.
+    pub fn publish(&mut self, payload: Bytes, flags: Flags) -> bool {
+        let is_full = self.frame + 1 == MAX_FRAMES_PER_GROUP && !flags.ends_group();
+        let flags = if is_full { Flags::END_OF_GROUP } else { flags };
         let position = Position {
             group: self.group,
             frame: self.frame,
@@ -99,6 +102,7 @@ impl<F: FnMut(&Frame)> Publisher<F> {
         if flags.ends_group() {
             (self.group, self.frame) = (self.group + 1, 0);
         }
+        is_full
     }
 }
 
@@ -156,32 +160,44 @@ pub async fn forward(
         let input = tokio::select! {
             input = timeout(QUIET, inputs.recv()) => input.unwrap_or(None),
             _ = stop.wait_for(|stop| *stop) => {
-                return publisher.publish(Bytes::new(), Flags::END_OF_BROADCAST);
+                publisher.publish(Bytes::new(), Flags::END_OF_BROADCAST);
+                return;
             }
         };
-        match input {
+        let is_full = match input {
             Some(Input::Media(media)) => {
+                let is_key = matches!(media, Media::Key(..));
                 let is_due = group_len != MEDIA_GROUP || begun.elapsed() >= MIN_GROUP;
-                if matches!(media, Media::Key(..)) && is_due {
-                    if publisher.frame > 0 {
-                        publisher.publish(Bytes::new(), Flags::END_OF_GROUP);
-                    }
+                // What a source held back can come all at once. Such a group in between does not put off the next one.
+                let is_long = publisher.frame >= MAX_FRAMES_PER_GROUP / 2;
+                if is_key && (is_due || is_long) && publisher.frame > 0 {
+                    publisher.publish(Bytes::new(), Flags::END_OF_GROUP);
+                }
+                if is_key && is_due {
                     (begun, group_len) = (Instant::now(), MEDIA_GROUP);
                 }
+                // No viewer could begin with what is left of a group that was too long.
+                let is_of_use = is_key || group_len == MEDIA_GROUP;
+                let media = if is_of_use { media } else { Media::Nothing };
                 let payload = media.encode();
                 rate.count(payload.len());
-                publisher.publish(payload, Flags::NONE);
+                publisher.publish(payload, Flags::NONE)
             }
             Some(Input::Gone) => {
                 publisher.publish(Bytes::new(), Flags::END_OF_GROUP);
                 (begun, group_len) = (Instant::now(), PAUSE_GROUP);
                 rate = Rate::new(bitrate);
+                false
             }
             None if begun.elapsed() >= group_len => {
                 publisher.publish(Bytes::new(), Flags::END_OF_GROUP);
                 begun = Instant::now();
+                false
             }
             None => publisher.publish(Bytes::new(), Flags::NONE),
+        };
+        if is_full {
+            (begun, group_len) = (Instant::now(), PAUSE_GROUP);
         }
     }
 }
@@ -229,6 +245,10 @@ impl Rate {
 
 #[cfg(test)]
 mod tests {
+    use galtcore::id::BroadcastId;
+    use galtcore::media::{AvcConfig, Config, Video};
+    use tokio::time::sleep;
+
     use super::*;
 
     #[test]
@@ -242,6 +262,89 @@ mod tests {
         );
         assert!(signal.payload_len(0) > 3 * signal.payload_len(1));
         Ok(())
+    }
+
+    /// Publishes media, with pauses in between, and checks that each group begins with a key frame and is not too long.
+    /// `K` stands for a key frame, `.` for any other. Returns how many frames of the source were published.
+    async fn published(parts: &[(u64, &str)]) -> usize {
+        let avc =
+            Bytes::from_static(b"\x01\x64\0\x1f\xff\xe1\0\x04\x67\x64\0\x1f\x01\0\x02\x68\xee");
+        let config = Config {
+            video: AvcConfig::new(avc).expect("from an encoder"),
+            audio: None,
+        };
+        let key = ChannelKey::from_bytes(&[1; 32]);
+        let track = Track {
+            channel: key.id(),
+            broadcast: BroadcastId(7),
+            track: 0,
+        };
+        let mut positions: Vec<Position> = Vec::new();
+        let (mut count, mut has_key) = (0, false);
+        let publisher = Publisher::new(key, track, Arc::default(), |frame| {
+            positions.push(frame.position());
+            has_key &= frame.position().frame > 0;
+            let media = Media::decode(frame.payload()).expect("it was encoded");
+            has_key |= matches!(media, Media::Key(..));
+            assert!(has_key || media == Media::Nothing);
+            count += usize::from(media != Media::Nothing);
+        });
+        let (inputs, received) = mpsc::channel(4_000);
+        let (stop, stopped) = watch::channel(false);
+        let source = async {
+            for (pause_ms, frames) in parts {
+                sleep(Duration::from_millis(*pause_ms)).await;
+                for kind in frames.chars() {
+                    let video = Video {
+                        time_ms: 0,
+                        delay_ms: 0,
+                        data: Bytes::from_static(b"\0\0\0\x01\x65"),
+                    };
+                    let media = match kind {
+                        'K' => Media::Key(config.clone(), video),
+                        _ => Media::Video(video),
+                    };
+                    assert!(inputs.send(Input::Media(media)).await.is_ok());
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+            stop.send_replace(true);
+        };
+        tokio::join!(forward(publisher, 4_000_000, received, stopped), source);
+        assert!(positions.iter().all(|at| at.frame < MAX_FRAMES_PER_GROUP));
+        let ends = positions.iter().filter(|at| at.flags.ends_group()).count();
+        assert_eq!(
+            ends as u64,
+            positions.last().map_or(0, |at| at.group) + 1,
+            "one end for each group"
+        );
+        count
+    }
+
+    fn second(frames: usize) -> String {
+        format!("K{}", ".".repeat(frames - 1))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_source_held_back_never_makes_a_group_too_long() {
+        // All at once.
+        assert_eq!(published(&[(0, &second(107).repeat(30))]).await, 30 * 107);
+        // A group in between does not make the ones after it longer.
+        let parts = [(0, second(520)), (400, second(160)), (200, second(900))];
+        let parts = parts.each_ref().map(|(ms, frames)| (*ms, frames.as_str()));
+        assert_eq!(published(&parts).await, 520 + 160 + 900);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_group_that_was_cut_off_the_next_begins_with_a_key_frame() {
+        let most = MAX_FRAMES_PER_GROUP as usize;
+        let parts = [(0, second(3_000)), (0, second(30))];
+        let parts = parts.each_ref().map(|(ms, frames)| (*ms, frames.as_str()));
+        assert_eq!(published(&parts).await, most + 30);
+        // An empty frame in a pause can be the last that fits, too.
+        let full = second(most - 1);
+        let parts = [(0, full.as_str()), (250, "...K..")];
+        assert_eq!(published(&parts).await, most - 1 + 3);
     }
 
     #[test]
