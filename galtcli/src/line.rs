@@ -222,13 +222,20 @@ pub enum Finding {
     OnlyOne(u64),
 }
 
+/// What arrives while most copies are late. It is measured from one arrival to another, since they may come in bursts.
+struct Late {
+    begun: Option<(Instant, u64)>,
+    /// When something arrived last, and how much had by then.
+    last: (Instant, u64),
+}
+
 /// Decides how many copies are sent.
 pub struct Judge {
     most: u8,
     is_told: bool,
     slots: u8,
-    /// Since when most copies are late, and what had arrived by then.
-    late: Option<(Instant, u64)>,
+    /// While most copies are late.
+    late: Option<Late>,
     /// When the line was last found to be full, and how long it has to be fine after that before one more is tried.
     full_at: Option<Instant>,
     patience: Duration,
@@ -243,6 +250,9 @@ impl Judge {
     /// often, since everybody is late meanwhile.
     const PATIENCE: Duration = Duration::from_secs(120);
     const PATIENCE_MAX: Duration = Duration::from_secs(3_600);
+    /// A full line lets something through more often. After so long without anything, it was interrupted, or whoever got
+    /// the stream has vanished. That says nothing of what it carries.
+    const SILENCE: Duration = Duration::from_millis(500);
 
     fn new(most: u8, is_told: bool) -> Self {
         Self {
@@ -276,7 +286,17 @@ impl Judge {
             self.late = None;
             return None;
         }
-        let (since, before) = *self.late.get_or_insert((now, seen.arrived));
+        let late = self.late.get_or_insert(Late {
+            begun: None,
+            last: (now, seen.arrived),
+        });
+        let (last_at, last) = late.last;
+        if seen.arrived == last {
+            return None;
+        }
+        late.last = (now, seen.arrived);
+        let begun = late.begun.filter(|_| now <= last_at + Self::SILENCE);
+        let (since, before) = *late.begun.insert(begun.unwrap_or(late.last));
         let elapsed = now - since;
         let (long_enough, percent) = if seen.copies > 1 && !self.is_told {
             (Self::LATE_FOR, 105)
@@ -286,7 +306,8 @@ impl Judge {
         if elapsed < long_enough {
             return None;
         }
-        self.late = None;
+        // The next one goes on from here, so that no pause between arrivals is left out.
+        late.begun = Some(late.last);
         let carries = (8.0 * (seen.arrived - before) as f64 / elapsed.as_secs_f64()) as u64;
         // They catch up, so there was only a pause.
         if carries * 100 > need * seen.copies as u64 * percent {
@@ -324,7 +345,7 @@ mod tests {
         late: usize,
     ) -> Option<Finding> {
         let copies = usize::from(judge.slots());
-        let found = (0..=20).find_map(|tick| {
+        let found = (0..=21).find_map(|tick| {
             // One copy gets more time.
             let after = Duration::from_millis(if copies > 1 { 50 } else { 500 }) * tick;
             let seen = Look {
@@ -375,6 +396,43 @@ mod tests {
         assert_eq!(judge.slots(), 4);
     }
 
+    /// Lets four copies take what arrives by so many milliseconds. All of them are late.
+    fn arrive(arrived: impl Fn(u64) -> u64) -> Option<Finding> {
+        let (now, mut judge) = (Instant::now(), Judge::new(4, false));
+        (0..100).map(|tick| 50 * tick).find_map(|ms| {
+            let seen = Look {
+                copies: 4,
+                late: 4,
+                arrived: arrived(ms),
+            };
+            judge.judge(seen, now + Duration::from_millis(ms), MBIT, |_| 1)
+        })
+    }
+
+    #[test]
+    fn an_interruption_is_no_full_line_whenever_it_begins() {
+        for begins in [0, 50, 300, 550] {
+            // It carries 3 of the 4 Mbit/s that they take, then nothing, and then enough.
+            let arrived = |ms: u64| 375 * ms.min(begins) + 750 * ms.saturating_sub(2_500);
+            assert_eq!(arrive(arrived), None, "after {begins} ms");
+        }
+    }
+
+    #[test]
+    fn a_full_line_is_found_if_arrivals_come_in_bursts() {
+        for every in [100, 200, 300] {
+            let found = arrive(|ms| 375 * (ms / every * every));
+            assert_eq!(found, Some(Finding::Full(3 * MBIT)), "every {every} ms");
+        }
+        // 2.7 Mbit/s, but more than enough for 600 ms of every second.
+        let uneven = |ms: u64| {
+            let bursts = [(50, 1_000), (350, 170_000), (650, 170_000)];
+            let bytes = bursts.map(|(at, bytes)| (ms + 1_000 - at) / 1_000 * bytes);
+            bytes.iter().sum()
+        };
+        assert!(arrive(uneven).is_some());
+    }
+
     #[test]
     fn browsers_get_what_nodes_leave() {
         let upload = Upload::new(4_000_000, 4, false, None);
@@ -398,15 +456,17 @@ mod tests {
         let mut now = Instant::now();
         let mut judge = Judge::new(2, false);
         let alone = |judge: &mut Judge, now| {
-            (0..=20).find_map(|second| {
+            let found = (0..=21).find_map(|half| {
                 let seen = Look {
                     copies: 1,
                     late: 1,
-                    arrived: 2 * MBIT / 8 * second,
+                    arrived: MBIT / 8 * half,
                 };
-                let after = Duration::from_secs(second);
+                let after = Duration::from_millis(500) * half as u32;
                 judge.judge(seen, now + after, 4 * MBIT, |_| 0)
-            })
+            });
+            judge.late = None;
+            found
         };
         assert_eq!(alone(&mut judge, now), Some(Finding::OnlyOne(2 * MBIT)));
         assert_eq!(judge.slots(), 2);
