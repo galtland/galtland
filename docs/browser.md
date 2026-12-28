@@ -146,8 +146,14 @@ late the bytes arrive, compared to when they were made:
 | 330 ms there and back, loses everything for 0.8 s every 10 s | up to 2.5 s late | up to 2.3 s |
 | 330 ms there and back, loses 1.5% | up to 0.9 s late | up to 1.2 s |
 
-If too little arrives in time, the page finds out within 8 to 16 seconds, stops, and says "Your connection is too slow
-for this broadcast, or whoever passes it on is." Then it downloads nothing until somebody presses "Try again". There is one quality, so it has nothing smaller to offer.
+If too little arrives in time, the page finds out, stops, and says "Your connection is too slow for this broadcast now, or
+whoever passes it on is." In the runs [below](#a-line-of-3-mbits) that took 17 seconds. Then it downloads nothing for half
+a minute and tries again by itself, or at once when somebody presses "Try again". Each time that the connection is too
+slow again it waits twice as long, and after six tries, about half an hour in all, it leaves it to the button. With a
+stream of 4 Mbit/s, tries on a line that never gets faster take about 50 MB together. If the last try began more than five
+minutes before, it counts from the beginning. A try that finds nobody goes on looking, as when the page opens. The page
+does not try while it is paused or waits for somebody to press Play, nor in a tab in the background, unless that could be
+heard. There is one quality, so it has nothing smaller to offer.
 
 ### Leaving and finding
 
@@ -436,8 +442,10 @@ download.
 | The other download afterwards, Mbit/s |  | 2.9 |
 | Stream received after the message, kbit/s | 0 | 0 |
 
-So a page on a line that is too slow takes most of it for about a quarter of a minute, and nothing afterwards. Until
-then the picture stops several times. Then the page says why.
+So a page on a line that is too slow takes most of it for about a quarter of a minute, and nothing afterwards until it
+tries again. Until then the picture stops several times. Then the page says why. These runs are from before the page
+tried again by itself. Since then the scenario also makes the line of Chromium faster, and the picture has to come back
+without anybody's help.
 
 ### Finding, losing and attacking gateways
 

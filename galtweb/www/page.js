@@ -16,6 +16,7 @@ const TROUBLES = {
   noAddress: "This browser finds no address for a direct connection, by which the broadcast comes. Look for WebRTC in its settings, or try another browser or network. Still trying…",
   wrongClock: "This device's clock seems to be wrong. Set the time and try again.",
   tooSlow: "Your connection is too slow for this broadcast, or whoever passes it on is.",
+  tooSlowNow: "Your connection is too slow for this broadcast now, or whoever passes it on is. This page tries again by itself after a while.",
 };
 const FAILURES = {
   browser: "This browser cannot show this broadcast. Try a current Chrome, Firefox, Edge or Safari.",
@@ -27,6 +28,12 @@ const FAILURES = {
 };
 // How long nobody has to be watching before it stops the download.
 const REST_MS = 10_000;
+// How long to wait before the page tries again on a connection that was too slow. It doubles each time, since every try takes
+// what there is of the connection for a quarter of a minute.
+const RETRY_MS = 30_000;
+const MOST_RETRIES = 6;
+// If the last try was so long ago, it counts from the beginning.
+const GOOD_MS = 300_000;
 // Before a stop is worth a message.
 const STOPPED_MS = 1_500;
 
@@ -41,6 +48,8 @@ class Session {
   constructor(link) {
     this.link = link;
     this.stoppedAt = Date.now();
+    this.wokenAt = performance.now();
+    this.retries = 0;
   }
 
   async start() {
@@ -90,13 +99,24 @@ class Session {
     else this.unseenAt = undefined;
     // After the end there is nothing left to download, only the last seconds to play.
     if (this.unseenAt !== undefined && now > this.unseenAt + REST_MS && !state.hasEnded) this.rest();
-    if (this.isResting) return;
+    if (this.isResting) {
+      const isWanted = !document.hidden || (this.wasOnlyHeard && !video.muted && video.volume > 0);
+      if (performance.now() >= this.retryAt && isWanted && !this.isPaused) this.wake();
+      return;
+    }
 
     if (state.trouble === "tooSlow") {
+      // Nobody watches, or somebody has to press Play first.
+      if (this.unseenAt !== undefined) return this.rest();
       this.isResting = true;
+      this.isTooSlow = true;
+      this.wasOnlyHeard = document.hidden;
       this.player.stop();
-      $("begin").hidden = true;
-      return show(TROUBLES.tooSlow, true);
+      const stopped = performance.now();
+      if (stopped > this.wokenAt + GOOD_MS) this.retries = 0;
+      const mayRetry = this.retries < MOST_RETRIES;
+      if (mayRetry) this.retryAt = stopped + RETRY_MS * 2 ** this.retries++;
+      return show(mayRetry ? TROUBLES.tooSlowNow : TROUBLES.tooSlow, true);
     }
     const isMoving = video.currentTime !== this.shownAt && !video.paused;
     this.shownAt = video.currentTime;
@@ -129,11 +149,14 @@ class Session {
   wake() {
     this.isPaused = false;
     this.unseenAt = undefined;
+    this.retryAt = undefined;
+    this.isTooSlow = false;
     $("begin").hidden = true;
     label();
     if (this.isResting) {
       this.isResting = false;
       this.stoppedAt = Date.now();
+      this.wokenAt = performance.now();
       show("Looking for the broadcast…");
       // iPhones let it play later if this comes with the press.
       video.load();
@@ -205,9 +228,10 @@ video.addEventListener("playing", () => {
   if (session && !video.paused) session.isPaused = false;
   label();
 });
-// Phones pause the picture when they are locked. Whoever comes back wants to go on.
+// Phones pause the picture when they are locked. Whoever comes back wants to go on, but not sooner on a slow connection.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && session && !session.isOver && !session.isPaused && !video.ended && (session.isResting || video.paused)) session.wake();
+  if (document.hidden || !session || session.isOver || session.isPaused || session.isTooSlow || video.ended) return;
+  if (session.isResting || video.paused) session.wake();
 });
 form.onsubmit = (event) => {
   event.preventDefault();

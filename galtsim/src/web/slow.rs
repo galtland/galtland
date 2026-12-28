@@ -21,7 +21,7 @@ use super::browser::{Browser, Kind, View};
 use super::home;
 use crate::Verdict;
 use crate::host::HostProbe;
-use crate::network::{Access, Link, Network};
+use crate::network::{Access, Link, Network, restore};
 use crate::relay::Relay;
 
 /// The broadcast has 4 Mbit/s.
@@ -32,7 +32,14 @@ const SLOW: Link = Link {
     loss_pct: 0.0,
 };
 const BEFORE: Duration = Duration::from_secs(10);
-const WATCHING: Duration = Duration::from_secs(45);
+/// Less than the page waits before it tries again.
+const WATCHING: Duration = Duration::from_secs(40);
+/// Then the line of the first browser is fast enough, and the page has to notice by itself.
+const FAST: Link = Link {
+    down_kbit: 20_000,
+    ..SLOW
+};
+const RECOVERY: Duration = Duration::from_secs(30);
 /// How soon the page has to say that the line is too slow.
 const TOLD_MS: f64 = 30_000.0;
 
@@ -95,6 +102,16 @@ pub async fn run(
     let mut viewers = Vec::new();
     for ((browser, has_download), others) in browsers.iter_mut().zip(&others) {
         viewers.push(judge(browser, *has_download, others)?);
+    }
+    let (first, _) = browsers.first_mut().context("there are two")?;
+    restore(&first.device, FAST).await?;
+    sleep(RECOVERY).await;
+    let lately = now_ms() - 5_000.0;
+    let reports = first.reports();
+    let pictures = reports.iter().flat_map(|report| &report.sight.pictures);
+    let last = pictures.filter(|picture| picture.0 > lately).count();
+    println!("pictures in the last five seconds, on a line that got faster: {last}");
+    for (browser, _) in &mut browsers {
         browser.stop().await?;
     }
     broadcast.stop().await?;
@@ -107,14 +124,14 @@ pub async fn run(
     };
     let verdict = if !host.kept_up() {
         Verdict::Invalid
-    } else if viewers.iter().all(is_right) {
+    } else if viewers.iter().all(is_right) && last > 100 {
         Verdict::Pass
     } else {
         Verdict::Fail
     };
     Ok((
         verdict,
-        serde_json::json!({"viewers": viewers, "host": host}),
+        serde_json::json!({"viewers": viewers, "pictures_after_recovery": last, "host": host}),
     ))
 }
 
