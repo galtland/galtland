@@ -48,10 +48,11 @@ is empty, or begins with its kind. Numbers are big-endian.
 - Video data is a sequence of NAL units, each after its length in 4 bytes. The configuration is an
   `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15) of at most 1024 bytes.
 - Audio data is one raw AAC frame. The configuration is an `AudioSpecificConfig` (ISO/IEC 14496-3) of at most 64 bytes.
-- A key frame starts a group, unless the last group began less than 0.5 seconds before and has room for many more
-  frames. So every group a viewer can join at carries the configuration of both decoders. Players that lost something go
-  on at the next key frame. If a source sends more frames than fit in a group, what is left until its next key frame is
-  dropped.
+- A key frame starts a group, unless one began on time less than 0.5 seconds before and the last group has room for many
+  more frames. So nearly every group a viewer can join at carries the configuration of both decoders. Only after a source
+  was silent for three seconds can one begin without a key frame, and whoever joins there waits for the next. Players that
+  lost something go on at the next key frame. If a source sends more frames than fit in a group, what is left until its
+  next key frame is dropped.
 - An empty payload means nothing. It ends a group when the next key frame has come, so that no frame has to wait to be
   marked as the last, and it fills pauses.
 - Audio and video keep the times the sender gave them, moved by the same amount.
@@ -59,7 +60,7 @@ is empty, or begins with its kind. Numbers are big-endian.
 These are the units that the hardware decoders of phones take, H.264 with its length prefixes or start codes and raw
 AAC. Nothing has to be encoded again there. That was not tried on a phone yet.
 
-Times are 32 bits, so a broadcast can carry media for 49 days. After that the publisher refuses its source and says why.
+Times are 32 bits, so a broadcast can carry media for about 49.7 days. After that the publisher refuses its source and says why.
 Viewers stay connected and see nothing more, so start a new broadcast before that.
 
 ### Sizes

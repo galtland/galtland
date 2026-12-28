@@ -106,7 +106,8 @@ There is no TURN, so no server ever forwards media.
 
 - **Behind the publisher** by about 1.2 to 1.5 seconds. The page begins with one second in its buffer, and adds a
   quarter for each stop, up to 1.5. It plays 5% faster or slower to stay there, and leaves some out when it is three
-  quarters of a second further behind.
+  quarters of a second further behind. A slow picture, such as a
+  slide, comes only when the next one does, so with those it is behind by the time between two of them as well.
 - **A lost group.** The page waits 1.5 seconds for what is missing and then goes on at the next key frame. The time of a
   whole group that is lost is left out, and a shorter hole shows as a picture that stands still.
 - **Memory.** At most 16 MB of frames wait for something before them. The browser keeps up to ten seconds of what was

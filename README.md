@@ -13,12 +13,12 @@ Every picture is signed, so nobody on the way can change your stream.
   a browser shows theirs to the server and to those who pass the stream to them.
 - Whoever has the link can watch. There is no list of streams, no recording and no chat.
 - The page is made for phones too, but only one was tried: Chrome on Android played over mobile data, and **not on the
-  Wi-Fi of the one who streamed**. Safari on a Mac played it for 20 seconds, and two simulated
-  iPhones for a minute. **No real iPhone has tried it yet.**
+  Wi-Fi of the one who streamed**. Safari on a Mac played it for 20 seconds, and a small app with a web view for a minute
+  on two simulated iPhones. **No real iPhone has tried it yet.**
 - A browser that blocks direct connections shows nothing. Vanadium on GrapheneOS seems to, unless its settings allow
   them.
 - Most of what is known about it was measured on a simulated network. Over the real internet it was tried only between one
-  home and a computer in a data centre, and for a few minutes on one phone. **Two homes, each behind its own router, have
+  home and computers in data centres, and for a few minutes on one phone. **Two homes, each behind its own router, have
   not been tried yet.**
 
 ## Download

@@ -17,9 +17,17 @@ pub enum Output {
     /// Begin anew, with a source buffer of each of these types.
     Begin(Vec<String>),
     /// For the source buffer with this index.
-    Append(usize, Vec<u8>),
+    Append(usize, Vec<u8>, Span),
     /// The broadcast is over.
     End,
+}
+
+/// The time that a fragment takes in the player, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub end_ms: u32,
+    /// Of the picture or sound in it that lasts longest.
+    pub longest_ms: u32,
 }
 
 pub struct Player {
@@ -150,7 +158,8 @@ impl Player {
         self.outputs.push_back(Output::Begin(mimes.collect()));
         self.lanes.clear();
         for (index, track) in tracks.into_iter().enumerate() {
-            self.outputs.push_back(Output::Append(index, track.init));
+            self.outputs
+                .push_back(Output::Append(index, track.init, Span::default()));
             self.lanes.push(Lane {
                 scale: track.scale,
                 fragments: 0,
@@ -188,7 +197,7 @@ impl Player {
         for (index, lane) in self.lanes.iter_mut().enumerate() {
             let fragment = lane.cut(is_last);
             self.outputs
-                .extend(fragment.map(|bytes| Output::Append(index, bytes)));
+                .extend(fragment.map(|(bytes, span)| Output::Append(index, bytes, span)));
         }
     }
 }
@@ -220,7 +229,8 @@ impl Lane {
         });
     }
 
-    fn cut(&mut self, is_last: bool) -> Option<Vec<u8>> {
+    /// A fragment of what waits.
+    fn cut(&mut self, is_last: bool) -> Option<(Vec<u8>, Span)> {
         /// Of the last picture. Nobody knows better.
         const LAST_MS: u32 = 33;
 
@@ -238,13 +248,20 @@ impl Lane {
                 data: &unit.data,
             })
             .collect();
-        if samples.is_empty() {
-            return None;
-        }
+        let longest = samples.iter().map(|sample| sample.duration).max()?;
         self.fragments += 1;
         let fragment = mp4::fragment(self.fragments, self.waiting[0].time, &samples);
         self.waiting.drain(..count);
-        Some(fragment)
+        let end = self
+            .waiting
+            .first()
+            .map_or(last + last_duration, |next| next.time);
+        let ms = |ticks| (ticks * 1_000 / u64::from(self.scale)) as u32;
+        let span = Span {
+            end_ms: ms(end),
+            longest_ms: ms(longest.into()),
+        };
+        Some((fragment, span))
     }
 }
 
@@ -316,7 +333,7 @@ mod tests {
     fn spans(player: &mut Player, now_us: u64) -> [Vec<(u64, u64)>; 2] {
         let mut spans = [Vec::new(), Vec::new()];
         while let Some(output) = player.next_output(now_us).expect("it is playable") {
-            let Output::Append(lane, bytes) = output else {
+            let Output::Append(lane, bytes, _) = output else {
                 continue;
             };
             let find = |kind: &[u8]| bytes.windows(4).position(|window| window == kind);
@@ -389,6 +406,35 @@ mod tests {
         assert_eq!(player.next_output(NOW + 9_000_000), Ok(None));
         push(&mut player, 3, |_| true);
         assert!(!spans(&mut player, NOW + 9_000_000)[0].is_empty());
+    }
+
+    #[test]
+    fn it_says_how_long_a_slow_picture_lasts() {
+        let mut player = Player::default();
+        let mut spans = Vec::new();
+        for group in 0..4 {
+            let video = Video {
+                time_ms: group * 2_500,
+                delay_ms: 0,
+                data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 0]),
+            };
+            let position = Position {
+                group: group.into(),
+                frame: 0,
+                timestamp_us: NOW + u64::from(group) * 2_500_000,
+                flags: Flags::END_OF_GROUP,
+            };
+            let payload = Media::Key(config(), video).encode();
+            player.push(position, payload, position.timestamp_us);
+            while let Some(output) = player.next_output(position.timestamp_us).expect("it plays") {
+                if let Output::Append(0, _, span) = output {
+                    spans.push((span.end_ms, span.longest_ms));
+                }
+            }
+        }
+        // The first one is half a second into the player's time.
+        let expected = [(0, 0), (3_000, 2_500), (5_500, 2_500), (8_000, 2_500)];
+        assert_eq!(spans, expected);
     }
 
     #[test]

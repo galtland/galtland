@@ -40,6 +40,10 @@ const FITS: &str = "(() => {
 
 const PAUSE: &str = "document.querySelector('video').pause()";
 const TIME: &str = "document.querySelector('video').currentTime";
+const BUTTON: &str = "document.getElementById('pause').textContent";
+/// Counts jumps from here on.
+const COUNT: &str = "void (globalThis.jumps = 0, document.querySelector('video').addEventListener('seeking', () => jumps++))";
+const JUMPS: &str = "globalThis.jumps";
 const PLAY: &str = "void document.querySelector('video').play()";
 
 struct Phone {
@@ -177,6 +181,18 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
         .checks
         .insert("the button goes when something else goes on", is_gone);
 
+    // The page's own button pauses it, and something else goes on.
+    phone.remote.tap("pause").await?;
+    sleep(Duration::from_secs(1)).await;
+    phone.remote.ask(PLAY).await?;
+    sleep(LONG).await;
+    let goes_on = phone.pictures().await > 0;
+    let says_so = phone.remote.ask(BUTTON).await? == "Pause";
+    phone.checks.insert(
+        "it stays when something else goes on after its button",
+        goes_on && says_so,
+    );
+
     // Somebody listens while another tab is in front.
     phone.remote.hide().await?;
     sleep(LONG).await;
@@ -217,13 +233,21 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
 
     // It ends while it is paused. The last seconds are still there for whoever goes on later.
     phone.remote.ask(PAUSE).await?;
+    sleep(Duration::from_secs(4)).await;
     broadcast.publisher.interrupt().await?;
     sleep(LONG).await;
     let paused_at = phone.remote.ask(TIME).await?.as_f64();
+    phone.remote.ask(COUNT).await?;
     phone.remote.tap("begin").await?;
-    sleep(SOON).await;
+    sleep(2 * SOON).await;
+    let jumps = phone.remote.ask(JUMPS).await?;
     let ended_at = phone.remote.ask(TIME).await?.as_f64();
-    let is_played = paused_at.is_some() && ended_at > paused_at && !is_needed(&phone);
+    println!("paused at {paused_at:?}, ended at {ended_at:?}, jumps: {jumps}");
+    let is_long = paused_at
+        .zip(ended_at)
+        .is_some_and(|(paused, ended)| ended > paused + 4.0);
+    // None of them is left out.
+    let is_played = is_long && jumps == 0 && !is_needed(&phone);
     phone
         .checks
         .insert("the last seconds play after a pause", is_played);

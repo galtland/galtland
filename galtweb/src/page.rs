@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsError, UnwrapThrowExt};
 
-use crate::player::{Output, Player};
+use crate::player::{Output, Player, Span};
 use crate::sdp;
 use crate::viewer::{Action, Greeting, Trouble, Viewer};
 
@@ -58,6 +58,10 @@ pub struct Piece {
     mimes: Option<Vec<String>>,
     pub lane: usize,
     bytes: Vec<u8>,
+    #[wasm_bindgen(js_name = endMs)]
+    pub end_ms: u32,
+    #[wasm_bindgen(js_name = longestMs)]
+    pub longest_ms: u32,
     #[wasm_bindgen(js_name = isEnd)]
     pub is_end: bool,
 }
@@ -217,18 +221,20 @@ impl Watch {
     /// What the player has to do next, if anything. Fails if this broadcast is nothing that a browser can play.
     pub fn media(&mut self, now_ms: f64) -> Result<Option<Piece>, JsError> {
         let output = self.player.next_output(us(now_ms)).map_err(failed)?;
-        let (mut mimes, mut lane, mut bytes) = (None, 0, Vec::new());
+        let (mut mimes, mut lane, mut bytes, mut span) = (None, 0, Vec::new(), Span::default());
         let is_end = matches!(output, Some(Output::End));
         match output {
             None => return Ok(None),
             Some(Output::Begin(types)) => mimes = Some(types),
-            Some(Output::Append(index, data)) => (lane, bytes) = (index, data),
+            Some(Output::Append(index, data, at)) => (lane, bytes, span) = (index, data, at),
             Some(Output::End) => {}
         }
         Ok(Some(Piece {
             mimes,
             lane,
             bytes,
+            end_ms: span.end_ms,
+            longest_ms: span.longest_ms,
             is_end,
         }))
     }

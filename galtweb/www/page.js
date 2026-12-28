@@ -180,7 +180,7 @@ $("pause").onclick = () => {
   if (session.isPaused) session.wake();
   else {
     session.isPaused = true;
-    video.pause();
+    session.player.pause();
   }
   label();
 };
@@ -199,6 +199,11 @@ video.addEventListener("pause", () => {
   if (video.paused && !video.ended && session && !session.isOver && !session.isResting && !session.isPaused) $("begin").hidden = false;
 });
 for (const goes of ["playing", "ended"]) video.addEventListener(goes, () => ($("begin").hidden = true));
+// So can somebody go on after the page's own button, for example in the full screen of an iPhone.
+video.addEventListener("playing", () => {
+  if (session && !video.paused) session.isPaused = false;
+  label();
+});
 // Phones pause the picture when they are locked. Whoever comes back wants to go on.
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && session && !session.isOver && !session.isPaused && !video.ended && (session.isResting || video.paused)) session.wake();

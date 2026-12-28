@@ -25,7 +25,7 @@ export class Player {
   // Plays what `state` has in `video`. Calls `failed` with a reason when that cannot go on, and `refused` when the
   // browser wants somebody to press a button first.
   constructor(video, state, { failed, refused }) {
-    Object.assign(this, { video, state, failed, refused, lanes: [], buffer: BUFFER, handedAt: 0 });
+    Object.assign(this, { video, state, failed, refused, lanes: [], buffer: BUFFER, steps: [], handedAt: 0 });
     this.listening = new AbortController();
     const { signal } = this.listening;
     // iPhones insist on this.
@@ -33,7 +33,7 @@ export class Player {
     video.addEventListener("error", () => this.#fail("decode", video.error?.message), { signal });
     video.addEventListener("waiting", () => this.#ranDry(), { signal });
     // Somebody can go on without the page's button, too.
-    video.addEventListener("playing", () => (this.isHeld = false), { signal });
+    video.addEventListener("playing", () => (this.isHeld &&= video.paused), { signal });
     video.addEventListener("timeupdate", () => this.tick(), { signal });
     // For when nothing else happens.
     this.timer = setInterval(() => this.tick(), 500);
@@ -66,13 +66,19 @@ export class Player {
   async play() {
     this.isHeld = false;
     // Whoever paused it wants what is live now.
-    if (this.hasBegun && this.#behind() > this.buffer) this.#goLive();
+    if (this.hasBegun && this.#behind() > this.#target() && !this.state.hasEnded) this.#goLive();
     try {
       await this.video.play();
     } catch (error) {
       // Anything else comes from being replaced or stopped meanwhile.
       if (error.name === "NotAllowedError") this.refused();
     }
+  }
+
+  // Until somebody calls `play` or goes on without the page's button, also if another format comes meanwhile.
+  pause() {
+    this.isHeld = true;
+    this.video.pause();
   }
 
   stop() {
@@ -90,14 +96,24 @@ export class Player {
     return buffered.length ? buffered.end(buffered.length - 1) - currentTime : 0;
   }
 
-  #goLive() {
-    this.video.currentTime += this.#behind() - this.buffer;
+  // How far that may be. A picture comes when it is over, so slow ones, such as slides, come in long steps.
+  #target() {
+    // One that is still shown or comes later counts, also if what follows is faster.
+    this.steps = this.steps.filter(({ end }) => end > this.video.currentTime);
+    return this.buffer + Math.max(0, ...this.steps.map(({ longest }) => longest));
   }
 
-  #take({ mimes, lane, bytes, isEnd }) {
+  #goLive() {
+    this.video.currentTime += this.#behind() - this.#target();
+  }
+
+  #take({ mimes, lane, bytes, endMs, longestMs, isEnd }) {
     if (mimes) return this.#begin(mimes);
     if (isEnd) this.hasEnded = true;
-    else this.lanes[lane].queue.push(bytes);
+    else {
+      this.lanes[lane].queue.push(bytes);
+      if (lane === 0) this.steps.push({ end: endMs / 1000, longest: longestMs / 1000 });
+    }
   }
 
   #begin(mimes) {
@@ -117,7 +133,7 @@ export class Player {
       });
       lanes.forEach((lane) => this.#feed(lane));
     }, { once: true });
-    Object.assign(this, { source, lanes, hasBegun: false, hasEnded: false });
+    Object.assign(this, { source, lanes, steps: [], hasBegun: false, hasEnded: false });
     this.video.src = url;
   }
 
@@ -159,7 +175,8 @@ export class Player {
     // Somebody paused it.
     if (video.paused) return;
     const behind = this.#behind();
-    if (behind > this.buffer + TOO_MUCH) return this.#goLive();
+    // After the end nothing is live, and the last seconds are for whoever paused before.
+    if (behind > this.#target() + TOO_MUCH && !this.state.hasEnded) return this.#goLive();
     if (this.ahead() === 0) {
       for (let i = 0; i <= last; i++) {
         if (buffered.start(i) > video.currentTime) return void (video.currentTime = buffered.start(i));
@@ -167,7 +184,7 @@ export class Player {
     }
     // It begins late to change the speed, and keeps that until the buffer is as it should be.
     const { playbackRate } = video;
-    const isLong = behind > this.buffer + (playbackRate === FASTER ? 0 : 0.4);
+    const isLong = behind > this.#target() + (playbackRate === FASTER ? 0 : 0.4);
     const isShort = behind < this.buffer * (playbackRate === SLOWER ? 1 : 0.5) && !this.hasEnded;
     const rate = isLong ? FASTER : isShort ? SLOWER : 1;
     if (playbackRate !== rate) video.playbackRate = rate;
