@@ -1173,6 +1173,66 @@ fn a_search_without_an_end_slows_down() {
     slows_down(0, Reach::Confined, [150, 45]);
 }
 
+#[test]
+fn a_node_that_loses_its_standby_searches_at_once() {
+    let candidate = |index| Candidate {
+        peer: peer(index),
+        relay: None,
+        addrs: vec![addr()],
+    };
+    let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 2, 0);
+    node.locate(None, Some(Reach::Usual));
+    let notice = |kind, path, now| Notice {
+        kind,
+        path,
+        candidates: (10..200).map(candidate).collect(),
+        complete_us: now * 1000,
+        clock_us: 0,
+    };
+    let (mut has, mut asked_at) = (Vec::new(), 0);
+    for now in (1..60_000).step_by(50) {
+        for action in node.poll(now) {
+            let Action::Connect { session, to, ask } = action else {
+                continue;
+            };
+            asked_at = now;
+            let kind = match ask.want {
+                Want::Stream => NoticeKind::Accepted,
+                _ if to.peer != peer(ROOT) && has.len() == 1 => NoticeKind::Ready,
+                _ => NoticeKind::Refused,
+            };
+            let path = vec![peer(ROOT), to.peer];
+            if kind != NoticeKind::Refused {
+                has.push((session, path.clone()));
+            }
+            assert_eq!(node.notice(session, notice(kind, path, now), now), Ok(()));
+        }
+        // It rests for longer than a node without a standby would.
+        let is_lost = has.len() == 2 && now > asked_at + 3_000;
+        for (index, (session, path)) in has.iter().enumerate() {
+            let kind = if is_lost && index == 1 {
+                NoticeKind::Refused
+            } else {
+                NoticeKind::Alive
+            };
+            assert_eq!(
+                node.notice(*session, notice(kind, path.clone(), now), now),
+                Ok(())
+            );
+        }
+        node.frame(has[0].0, Some(now * 1000), now);
+        if is_lost {
+            let next = node.poll(now + 50);
+            assert!(
+                next.iter()
+                    .any(|action| matches!(action, Action::Connect { .. }))
+            );
+            return;
+        }
+    }
+    panic!("it never rested");
+}
+
 fn slows_down(slots: u8, reach: Reach, most: [usize; 2]) {
     let candidate = |index| Candidate {
         peer: peer(index),

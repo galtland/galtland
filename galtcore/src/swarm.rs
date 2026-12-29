@@ -922,6 +922,9 @@ impl Swarm {
                     let path = mem::take(&mut standby.path);
                     up.standbys.retain(|standby| standby.session != session);
                     self.actions.push(Action::Leave(session));
+                    if up.standbys.is_empty() {
+                        self.search_anew();
+                    }
                     self.learn(&path, candidates, now);
                 }
                 _ => return Err(Violation::Malformed),
