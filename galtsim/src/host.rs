@@ -102,7 +102,9 @@ fn load() -> String {
 /// this one. The quota can be in any of them.
 fn throttled() -> Vec<(u64, u64)> {
     let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let path = cgroup.trim().strip_prefix("0::/").unwrap_or_default();
+    let mut lines = cgroup.lines();
+    let path = lines.find_map(|line| line.strip_prefix("0::/"));
+    let path = path.unwrap_or_default();
     let mut above: Vec<_> = Path::new(path).ancestors().collect();
     above.reverse();
     let counts = above.into_iter().map(|path| {
