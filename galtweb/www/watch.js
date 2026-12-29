@@ -104,6 +104,11 @@ export async function watch(link, { relays, stun }, changed, clock = Date.now) {
     pc.oniceconnectionstatechange = () => {
       if (["connected", "completed"].includes(pc.iceConnectionState)) state.reach(id);
     };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState !== "failed") return;
+      state.fail(id, clock());
+      run();
+    };
     pc.onicecandidate = async ({ candidate }) => {
       hasAddress ||= Boolean(candidate?.candidate);
       await isOffered;
@@ -121,7 +126,9 @@ export async function watch(link, { relays, stun }, changed, clock = Date.now) {
     let answer = helpers.length + stun.length ? offer() : undefined;
     // Nobody waits for it if the greeting is reason enough to leave.
     answer?.catch(() => {});
-    helpers = await greeting;
+    const named = await greeting;
+    // A gateway that has just begun knows none.
+    if (named.length) helpers = named;
     if (!state.greet(id, talk, clock())) return run();
     if (!answer) {
       pc.setConfiguration(ask(helpers));
