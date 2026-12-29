@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The page on a phone's screen: what a finger can press, turning the phone, putting it away, and a line that breaks.
+//! The page on a phone's screen: what a finger can press, turning the phone, putting it away, a line that breaks, a clock
+//! that is wrong, and another network.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,6 +39,25 @@ const FITS: &str = "(() => {
   return all.length >= 3 && fits && document.documentElement.scrollWidth <= innerWidth;
 })()";
 
+/// Lets the page believe another clock, and lets nothing more come over the connections that it has, without telling it, as
+/// a change of the network does.
+const TRICKS: &str = "(() => {
+  const { now } = Date;
+  globalThis.lateMs = LATE;
+  Date.now = () => now() - lateMs;
+  const made = [];
+  globalThis.RTCPeerConnection = class extends RTCPeerConnection {
+    createDataChannel(...options) {
+      const channel = super.createDataChannel(...options);
+      made.push(channel);
+      return channel;
+    }
+  };
+  globalThis.cut = () => made.forEach((channel) => (channel.onmessage = channel.onclose = null));
+})()";
+const CHANGE: &str = "void (cut(), dispatchEvent(new Event('online')))";
+/// More than a frame may be old.
+const LATE_MS: u32 = 21_000;
 const PAUSE: &str = "document.querySelector('video').pause()";
 const TIME: &str = "document.querySelector('video').currentTime";
 const BUTTON: &str = "document.getElementById('pause').textContent";
@@ -55,7 +75,7 @@ struct Phone {
 }
 
 impl Phone {
-    /// Waits for pictures that move and are live, and notes how long that took.
+    /// Waits for pictures that move and were published from now on, and notes how long that took.
     async fn expect_picture(&mut self, after: &'static str) -> anyhow::Result<()> {
         const LIVE_MS: f64 = 3_000.0;
 
@@ -65,14 +85,48 @@ impl Phone {
             sleep(Duration::from_millis(100)).await;
             let reports = self.browser.reports();
             let pictures = reports.iter().flat_map(|report| &report.sight.pictures);
-            // The first one may be left from before, and a single one is a still picture.
-            let is_live = |picture: &&Picture| {
-                picture.0 > begun_ms + 200.0 && picture.0 - picture.2 < LIVE_MS
-            };
+            // A single one is a still picture.
+            let is_live =
+                |picture: &&Picture| picture.2 > begun_ms && picture.0 - picture.2 < LIVE_MS;
             let moving = pictures.filter(is_live).nth(5);
             waited = moving.map(|picture| (picture.0 - begun_ms) as u64);
         }
         self.waits_ms.insert(after, waited);
+        Ok(())
+    }
+
+    /// Opens the page with a clock that is late, and presses the button that a browser asks for.
+    async fn open(&mut self, url: &str, late_ms: u32) -> anyhow::Result<bool> {
+        let script = TRICKS.replace("LATE", &late_ms.to_string());
+        let script = json!({"source": script});
+        let script = self
+            .remote
+            .call("Page.addScriptToEvaluateOnNewDocument", script)
+            .await?;
+        let (begun, begun_ms) = (Instant::now(), now_ms());
+        // The same address would not load it again.
+        for url in ["about:blank", url] {
+            self.remote
+                .call("Page.navigate", json!({"url": url}))
+                .await?;
+        }
+        let id = json!({"identifier": script["identifier"]});
+        self.remote
+            .call("Page.removeScriptToEvaluateOnNewDocument", id)
+            .await?;
+        while begun.elapsed() < Duration::from_secs(15) {
+            sleep(Duration::from_millis(200)).await;
+            let last = self.browser.last();
+            if last.is_some_and(|last| last.sight.needs_press && last.begun > begun_ms) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn set_clock(&mut self, late_ms: u32) -> anyhow::Result<()> {
+        let set = format!("void (globalThis.lateMs = {late_ms})");
+        self.remote.ask(&set).await?;
         Ok(())
     }
 
@@ -120,8 +174,9 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
         .await?;
     remote.attach().await?;
     remote.hold(UPRIGHT.0, UPRIGHT.1).await?;
-    let url = json!({"url": browser.url(&broadcast.link)});
-    remote.call("Page.navigate", url).await?;
+    // Without this it runs no script before the page's own.
+    remote.call("Page.enable", json!({})).await?;
+    let url = browser.url(&broadcast.link);
     let mut phone = Phone {
         browser,
         remote,
@@ -130,12 +185,8 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     };
 
     // A browser plays no sound until somebody has touched the page.
-    let begun = Instant::now();
     let is_needed = |phone: &Phone| phone.browser.last().is_some_and(|r| r.sight.needs_press);
-    while begun.elapsed() < Duration::from_secs(15) && !is_needed(&phone) {
-        sleep(Duration::from_millis(200)).await;
-    }
-    let is_asked = is_needed(&phone);
+    let is_asked = phone.open(&url, 0).await?;
     phone
         .checks
         .insert("it offers a button when it may not play", is_asked);
@@ -230,6 +281,19 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     sleep(Duration::from_secs(3)).await;
     restore(&phone.browser.device, link).await?;
     phone.expect_picture(BREAK).await?;
+
+    // A page that does not know of it notices after six seconds, at the soonest.
+    phone.remote.ask(CHANGE).await?;
+    phone.expect_picture("another network").await?;
+
+    phone.set_clock(LATE_MS).await?;
+    phone.expect_picture("a clock set back").await?;
+    if phone.open(&url, LATE_MS).await? {
+        phone.remote.tap("begin").await?;
+    }
+    phone.expect_picture("a clock that is late").await?;
+    phone.set_clock(0).await?;
+    phone.expect_picture("a clock set right").await?;
 
     // The line gets too slow, and whoever listens puts the page away. Nobody answers when it tries again after 30 s, for
     // longer than a page rests that nobody listens to.
