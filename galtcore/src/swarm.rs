@@ -632,11 +632,16 @@ impl Swarm {
 
     /// The peer is back on a new connection, so the old one is dead or pointless.
     fn replace(&mut self, peer: PeerId, role: Role) {
-        for old in self.with_role(role) {
-            if self.children[&old].candidate.peer == peer {
-                self.children.remove(&old);
-                self.actions.push(Action::Drop(old));
-            }
+        let is_old = |child: &Child| {
+            // It was to move below a child that is gone, and gets no more than the last groups.
+            let is_orphan = matches!(child.role, Role::Leaving(successor) if !self.children.contains_key(&successor));
+            child.candidate.peer == peer
+                && (child.role == role || role == Role::Served && is_orphan)
+        };
+        let old = self.children.iter().filter(|(_, child)| is_old(child));
+        for old in old.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.children.remove(&old);
+            self.actions.push(Action::Drop(old));
         }
     }
 
@@ -714,7 +719,12 @@ impl Swarm {
             return None;
         }
         let served = self.with_role(Role::Served);
-        let is_idle = |child: &Child| child.slots == 0 && child.reach != Reach::Confined;
+        // The publisher makes no exception for confined ones, as in [`Self::yielding`]. Neither does a node that they
+        // could not even have a direct path to.
+        let is_spared = |child: &Child| {
+            child.reach == Reach::Confined && self.reach == Reach::Open && self.up.is_some()
+        };
+        let is_idle = |child: &Child| child.slots == 0 && !is_spared(child);
         let idle = served.iter().find(|id| is_idle(&self.children[id]));
         if let Some(idle) = idle {
             return Some(Victim {

@@ -149,7 +149,8 @@ Every node applies these rules on its own. Nobody sees the whole tree.
 - **Referral.** A refusal names children of the node that can serve others, and the node's own standbys, which hang from
   another branch. The caller asks those, then theirs, and starts again from the publisher when it runs out. If it has no
   parent, it asks the standbys first.
-- **Leeches.** A newcomer that can serve others takes the slot of a child that cannot, unless that child is confined.
+- **Leeches.** A newcomer that can serve others takes the slot of a child that cannot. An open viewer spares confined
+  children. The publisher spares nobody, since anyone can claim to be confined.
   The old child gets its last groups from the node while it moves below the newcomer, which holds a slot for it.
 - **Standbys.** A node keeps two other nodes connected that have a free slot. They do not depend on each other, on its
   parent (unless that is the publisher) or on the node itself. A node that shares nothing asks four others at a time for

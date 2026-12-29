@@ -962,6 +962,42 @@ fn a_silent_child_loses_its_slot_to_its_orphan() {
     }
 }
 
+#[test]
+fn a_leech_keeps_its_slot_at_the_publisher_under_no_pretext() {
+    let mut root = Swarm::new(peer(ROOT), None, 1, 0);
+    root.locate(None, Some(Reach::Open));
+    root.request(ChildId(1), peer(1), Some(addr()), &ask(Want::Stream), 0);
+    let confined = Ask {
+        slots: 0,
+        reach: Reach::Confined,
+        ..ask(Want::Stream)
+    };
+    root.child_moved(ChildId(1), Some(addr()), &confined);
+    root.poll(0);
+    root.request(ChildId(2), peer(2), Some(addr()), &ask(Want::Stream), 10);
+    let served = |action: &Action| matches!(action, Action::Serve { child, .. } if child.0 == 2);
+    assert!(root.poll(10).iter().any(served));
+}
+
+/// It was told to move below a child that has gone since.
+#[test]
+fn a_child_that_moved_in_vain_can_come_back() {
+    let mut root = Swarm::new(peer(ROOT), None, 1, 0);
+    let leech = Ask {
+        slots: 0,
+        ..ask(Want::Stream)
+    };
+    root.request(ChildId(1), peer(1), Some(addr()), &leech, 0);
+    root.request(ChildId(2), peer(2), Some(addr()), &ask(Want::Stream), 10);
+    assert!(root.children[&ChildId(1)].role == Role::Leaving(ChildId(2)));
+    root.child_left(ChildId(2));
+    root.poll(10);
+    root.request(ChildId(3), peer(1), Some(addr()), &leech, 10 + EXPECTED + 1);
+    let actions = root.poll(10 + EXPECTED + 1);
+    assert!(actions.contains(&Action::Drop(ChildId(1))), "{actions:?}");
+    assert!(root.children[&ChildId(3)].role == Role::Served);
+}
+
 /// The publisher replaces a child only if that child led nowhere. One that was merely full keeps its place.
 #[test]
 fn being_full_is_no_reason_for_an_accusation() {
