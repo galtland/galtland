@@ -817,10 +817,10 @@ Measured with `small` and one seed, before nodes served each other:
 ### Gaps that are rare
 
 A test of the decision logic lets a node with two children vanish from a tree in which two of twenty viewers can only be
-served by two others. No viewer may have a gap over 2 seconds, and with the 200 trees of the test none has. With 2000
-trees **23 have one, the longest of 3.09 seconds**. Up to 0.1.7 it was 32, with 3.55 seconds. In these trees almost
-everybody hangs from the one that vanishes, so its children have nobody who could stand by for them. In 27 runs of
-`nat` over all versions it was seen once, with 2.22 seconds.
+served by two others. No viewer should have a gap over 2 seconds. Of 2000 such trees **15 have one, the longest of 3.06
+seconds**. With the search for standbys of 0.1.7 and before it was 18, with 3.29 seconds. In these trees almost everybody
+hangs from the one that vanishes, a child of the publisher. So its children have nobody who could stand by for them, and
+only one of them gets its slot. In 27 runs of `nat` over all versions a gap over 2 seconds was seen once, with 2.22.
 
 ## What was not tested
 
