@@ -47,7 +47,11 @@ pub async fn run(
             conn = connect(&endpoint, &relays, &to) => conn?,
             _ = requests.recv() => return Err(anyhow::anyhow!("given up").into()),
         };
-        let result = talk(&conn, id, first, requests, &events).await;
+        let mut parts = JoinSet::new();
+        let result = talk(&conn, id, first, requests, &events, &mut parts).await;
+        if let Err(SessionError::Lost(_)) = &result {
+            read_rest(&conn, parts).await;
+        }
         match &result {
             Err(SessionError::Violation(violation)) => {
                 conn.close(CLOSE_VIOLATION, violation.to_string().as_bytes());
@@ -89,6 +93,7 @@ async fn talk(
     mut first: Request,
     mut requests: mpsc::UnboundedReceiver<Request>,
     events: &mpsc::Sender<Event>,
+    parts: &mut JoinSet<Result<(), SessionError>>,
 ) -> Result<(), SessionError> {
     /// A little less than the other side waits.
     const LINGER: Duration = Duration::from_millis(1_500);
@@ -109,13 +114,21 @@ async fn talk(
     }
     let mut asked_us = Some(now_us());
     write_control(&mut asking, &first.encode()).await?;
-    let mut subscription = (first.ask.want == Want::Stream).then_some(first);
+    let subscribe = |request: &Request| Reader {
+        id,
+        track: request.track,
+        resume: request.resume,
+        window: Arc::default(),
+        events: events.clone(),
+    };
+    let mut subscription = (first.ask.want == Want::Stream).then(|| subscribe(&first));
     let mut may_proceed = false;
     let mut was_direct = false;
-    let window = Arc::new(watch::Sender::new(GroupWindow::default()));
-    let mut parts = JoinSet::new();
+    let mut end = None;
     loop {
         tokio::select! {
+            // What arrived comes before the news that no more will. The control stream tells of the connection's end too.
+            biased;
             request = requests.recv() => {
                 let Some(request) = request else {
                     if !is_direct(conn) {
@@ -129,10 +142,14 @@ async fn talk(
                 write_control(&mut asking, &request.encode()).await?;
                 // A second one only says where this node is.
                 if subscription.is_none() && request.ask.want == Want::Stream {
-                    subscription = Some(request);
+                    subscription = Some(subscribe(&request));
                 }
             }
-            error = &mut reading => return Err(error),
+            () = stops_being_direct(conn), if was_direct && conn.close_reason().is_none() => {
+                if conn.close_reason().is_none() {
+                    return Err(anyhow::anyhow!("the direct path is gone").into());
+                }
+            }
             Some(notice) = notices.recv() => {
                 let kind = notice.kind;
                 let is_held = match (kind, &waiting) {
@@ -157,6 +174,7 @@ async fn talk(
                     report(events, Event::Notice { id, notice }).await?;
                 }
             }
+            error = &mut reading, if end.is_none() => end = Some(error),
             () = becomes_direct(conn), if !was_direct || may_proceed => {
                 if !was_direct {
                     was_direct = true;
@@ -169,7 +187,7 @@ async fn talk(
                 match waiting.take() {
                     Some(Waiting::Request(request)) => {
                         write_control(&mut asking, &request.encode()).await?;
-                        subscription = Some(request);
+                        subscription = Some(subscribe(&request));
                     }
                     Some(Waiting::Notice(notice)) => {
                         report(events, Event::Notice { id, notice }).await?;
@@ -177,25 +195,39 @@ async fn talk(
                     None => {}
                 }
             }
-            () = stops_being_direct(conn), if was_direct => {
-                return Err(anyhow::anyhow!("the direct path is gone").into());
+            Some(part) = parts.join_next() => {
+                let part = part.context("a stream reader crashed")?;
+                if let Err(violation @ SessionError::Violation(_)) = part {
+                    return Err(violation);
+                }
             }
             // The first answer tells whether the clocks agree, by which frames are judged.
-            stream = conn.accept_uni(), if asked_us.is_none() => {
-                let stream = stream.context("no more groups")?;
-                let subscription = subscription.as_ref().ok_or(Violation::UnexpectedStream)?;
-                let reader = Reader {
-                    id,
-                    track: subscription.track,
-                    resume: subscription.resume,
-                    window: window.clone(),
-                    events: events.clone(),
-                };
+            Ok(stream) = conn.accept_uni(), if asked_us.is_none() => {
+                let reader = subscription.clone().ok_or(Violation::UnexpectedStream)?;
                 parts.spawn(reader.read_part(stream));
             }
-            Some(part) = parts.join_next() => part.context("a stream reader crashed")??,
-            error = unexpected_bi(conn) => return Err(error),
+            violation @ SessionError::Violation(_) = unexpected_bi(conn) => return Err(violation),
+            Some(error) = async { end.take() } => return Err(error),
         }
+    }
+}
+
+/// Lets the parts that arrived before the parent left be read. It leaves as soon as all of the stream is here, and a node
+/// that is busy may not have looked at the last frames yet. Nobody is blamed for them: some may be too old by now.
+async fn read_rest(conn: &Connection, mut parts: JoinSet<Result<(), SessionError>>) {
+    /// If a part is missing, those after it would wait for longer. Another parent has them.
+    const PATIENCE: Duration = Duration::from_secs(1);
+
+    let rest = async { while parts.join_next().await.is_some() {} };
+    let is_relayed = async {
+        stops_being_direct(conn).await;
+        if conn.close_reason().is_some() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = timeout(PATIENCE, rest) => {}
+        () = is_relayed => {}
     }
 }
 
@@ -225,6 +257,7 @@ async fn report(events: &mpsc::Sender<Event>, event: Event) -> anyhow::Result<()
         .context("the node has stopped")
 }
 
+#[derive(Clone)]
 struct Reader {
     id: ParentId,
     track: Track,

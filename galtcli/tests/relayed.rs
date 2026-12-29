@@ -10,7 +10,8 @@ use std::time::Duration;
 use anyhow::Context;
 use galtcli::cache::LiveCache;
 use galtcli::net::{
-    CLOSE_VIOLATION, NetConfig, bind, home_relay, is_located, now_us, read_control, write_control,
+    CLOSE_DONE, CLOSE_VIOLATION, NetConfig, bind, home_relay, is_located, now_us, read_control,
+    write_control,
 };
 use galtcli::node::{self, Config, Observed};
 use galtcli::relays::Relays;
@@ -36,11 +37,15 @@ fn track() -> Track {
 }
 
 fn frame() -> Frame {
+    frame_at(0, 0, Flags::END_OF_GROUP)
+}
+
+fn frame_at(group: u64, frame: u32, flags: Flags) -> Frame {
     let position = Position {
-        group: 0,
-        frame: 0,
+        group,
+        frame,
         timestamp_us: now_us(),
-        flags: Flags::END_OF_GROUP,
+        flags,
     };
     Frame::sign(&key(), &track(), position, "video".into())
 }
@@ -248,6 +253,131 @@ async fn the_stream_needs_a_direct_path_that_a_relay_helps_to_find() -> anyhow::
         done = both => return done,
     }
     anyhow::bail!("a node stopped too early")
+}
+
+/// The publisher leaves once all of the stream has arrived, which is before a busy viewer has looked at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_viewer_gets_the_last_frames() -> anyhow::Result<()> {
+    const FRAMES: u32 = 500;
+
+    // The end is in the second group, or in the only one.
+    for last in [1, 0] {
+        let (_server, url) = relay().await?;
+        let (publisher, viewer) = (node(&url).await?, node(&url).await?);
+        let cache = Arc::new(LiveCache::default());
+        if last == 1 {
+            cache.push(frame());
+        }
+        let mut seen = 0;
+        let watches = node::run(
+            &viewer,
+            config(&url, Some(&publisher)),
+            Arc::default(),
+            |observed| {
+                let is_time = match observed {
+                    Observed::Parent(_) => last == 0,
+                    Observed::Frame(frame) if frame.position().group == last => {
+                        seen += 1;
+                        std::thread::sleep(Duration::from_millis(1));
+                        false
+                    }
+                    Observed::Frame(_) => true,
+                    _ => false,
+                };
+                if !is_time {
+                    return;
+                }
+                for number in 0..FRAMES {
+                    let is_last = number + 1 == FRAMES;
+                    let flags = if is_last {
+                        Flags::END_OF_BROADCAST
+                    } else {
+                        Flags::NONE
+                    };
+                    cache.push(frame_at(last, number, flags));
+                }
+            },
+        );
+        let publishes = node::run(&publisher, config(&url, None), cache.clone(), |_| {});
+        let both = async { tokio::join!(publishes, watches) };
+        let ended = timeout(Duration::from_secs(20), both).await;
+        let (published, watched) = ended.with_context(|| format!("no end of group {last}"))?;
+        published?;
+        watched?;
+        assert_eq!(seen, FRAMES, "group {last}");
+    }
+    Ok(())
+}
+
+/// The answer, the only group and the end of the connection are there before the viewer looks at any of them.
+#[tokio::test]
+async fn a_stream_that_comes_all_at_once_is_seen_to_its_end() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let viewer = node(&url).await?;
+    let (found, parent) = tokio::sync::oneshot::channel();
+    let (blocks, is_blocked) = std::sync::mpsc::channel::<()>();
+    let (block, mut may_block) = tokio::sync::mpsc::channel::<()>(1);
+    let sends = async move {
+        let parent = node(&url).await?;
+        let me = PeerId(*parent.id().as_bytes());
+        let _ = found.send(config(&url, Some(&parent)));
+        let conn = parent.accept().await.context("closed")?.await?;
+        let (mut answers, mut requests) = conn.accept_bi().await?;
+        let notice = |kind| Notice {
+            kind,
+            path: vec![me],
+            candidates: Vec::new(),
+            complete_us: 0,
+            clock_us: now_us(),
+        };
+        loop {
+            let request = Request::decode(&read_control(&mut requests).await?);
+            if request.context("no request")?.ask.want == Want::Stream {
+                break;
+            }
+            write_control(&mut answers, &notice(NoticeKind::Free).encode()).await?;
+        }
+        block.send(()).await?;
+        tokio::task::spawn_blocking(move || is_blocked.recv()).await??;
+        write_control(&mut answers, &notice(NoticeKind::Accepted).encode()).await?;
+        let mut group = conn.open_uni().await?;
+        let frame = frame_at(0, 0, Flags::END_OF_BROADCAST);
+        group.write_all(&encode_group_header(0, 0, 0)).await?;
+        group.write_all(frame.header()).await?;
+        group.write_all(frame.payload()).await?;
+        group.finish()?;
+        answers.finish()?;
+        // Long enough to send all that, and shorter than the viewer sleeps.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn.close(CLOSE_DONE, b"");
+        parent.close().await;
+        anyhow::Ok(())
+    };
+    // Whatever the parent does goes on while this thread, which has all of the viewer, stands still.
+    let sends = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(sends)
+    });
+    let mut seen = 0;
+    let watches = node::run(&viewer, parent.await?, Arc::default(), |observed| {
+        seen += u32::from(matches!(observed, Observed::Frame(_)));
+    });
+    let stands_still = async {
+        may_block.recv().await.context("nobody asked")?;
+        blocks.send(())?;
+        std::thread::sleep(Duration::from_millis(500));
+        std::future::pending::<anyhow::Result<()>>().await
+    };
+    let ended = timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            ended = watches => ended,
+            ended = stands_still => ended,
+        }
+    });
+    ended.await.context("it does not see the end")??;
+    assert_eq!(seen, 1);
+    let sent = tokio::task::spawn_blocking(move || sends.join()).await?;
+    sent.map_err(|_| anyhow::anyhow!("the parent crashed"))?
 }
 
 /// Somebody at the viewer's own address has taken all places for direct connections, so it cannot have one. It gets in
