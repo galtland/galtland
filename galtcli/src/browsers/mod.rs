@@ -100,7 +100,7 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let socket =
         Arc::new(UdpSocket::bind((config.bind.unwrap_or(Ipv4Addr::UNSPECIFIED), 0)).await?);
-    let (for_quic, quic) = mpsc::channel(16);
+    let (for_quic, quic) = mpsc::channel(2 * BATCH);
     let (found, mut located) = watch::channel(Located::default());
     let known_by = Instant::now() + FIND_ADDRESS;
     let mut tasks = JoinSet::new();
@@ -662,8 +662,13 @@ impl Browsers {
     fn receive(&mut self, packet: &[u8], source: SocketAddr, now: Instant) {
         const QUIC: u8 = 0x40;
 
-        let is_stun = packet.first().is_some_and(|first| *first < 4);
-        let id = if is_stun {
+        let first = packet.first().copied().unwrap_or_default();
+        // No browser sends any. A path of one can seem to begin where these come from, which anybody can pretend.
+        if first & QUIC != 0 {
+            let _ = self.for_quic.try_send((packet.to_vec(), source));
+            return;
+        }
+        let id = if first < 4 {
             if self.open.is_some()
                 && let Some(answer) = stun::answer(packet, source)
             {
@@ -679,13 +684,8 @@ impl Browsers {
                 return;
             }
             self.asked_by(packet)
-        } else if let Some(id) = self.sources.0.get(&source) {
-            Some(*id)
         } else {
-            if packet.first().is_some_and(|first| first & QUIC != 0) {
-                let _ = self.for_quic.try_send((packet.to_vec(), source));
-            }
-            None
+            self.sources.0.get(&source).copied()
         };
         let Some((id, browser)) = id.and_then(|id| Some((id, self.browsers.get_mut(&id)?))) else {
             return;
