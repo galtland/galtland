@@ -108,8 +108,8 @@ pub async fn run(queue: &Queue, mut played: impl FnMut(Position, &Media)) -> any
                 // Ends the old one first.
                 drop(window.take());
                 sleep_until(may_open).await;
-                may_open = Instant::now() + PAUSE;
                 window = Some(Window::open(config.clone())?);
+                may_open = Instant::now() + PAUSE;
             }
         }
         if let Some(window) = window.as_mut().filter(|_| !next.follows) {
