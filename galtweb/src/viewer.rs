@@ -132,6 +132,8 @@ struct Connection {
     heard_us: u64,
     /// Whether the gateway sends the stream without being asked for it once more.
     begins: bool,
+    /// Whether it began over the network that this device had before.
+    is_old: bool,
     /// Once it is open.
     receiver: Option<Receiver>,
     /// Once it has greeted.
@@ -210,6 +212,27 @@ impl Viewer {
         }
     }
 
+    /// This device has another network, so what began over the one before may lead nowhere. Asks everybody anew, and goes
+    /// on where it was with whoever is first. That can still be the one that brought the stream until now.
+    pub fn renew(&mut self, now_us: u64) {
+        if self.is_resting || self.has_ended {
+            return;
+        }
+        for id in self.connections.keys().copied().collect::<Vec<_>>() {
+            if self.serving != Some(id) {
+                self.leave(id);
+            }
+        }
+        for connection in self.connections.values_mut() {
+            connection.is_old = true;
+        }
+        for known in &mut self.known {
+            (known.failures, known.retry_us) = (0, 0);
+        }
+        self.timely_us = self.timely_us.min(now_us.saturating_sub(STALLED_US));
+        (self.attempted_us, self.trouble) = (0, None);
+    }
+
     /// Gateways that sent what they must not, and what that was.
     pub fn barred(&self) -> impl Iterator<Item = (PeerId, Violation)> {
         let known = self.known.iter();
@@ -252,6 +275,7 @@ impl Viewer {
                 peer: gateway.peer,
                 heard_us: now_us,
                 begins: false,
+                is_old: false,
                 receiver: None,
                 has_slot: None,
                 is_reached: false,
@@ -287,7 +311,8 @@ impl Viewer {
         if self.connections.len() >= MAX_CONNECTIONS {
             return None;
         }
-        let is_used = |peer| self.connections.values().any(|c| c.peer == peer);
+        let connections = self.connections.values();
+        let is_used = |peer| connections.clone().any(|c| c.peer == peer && !c.is_old);
         let known = self.known.iter().enumerate();
         let usable = known.filter(|(_, k)| k.barred.is_none() && !is_used(k.gateway.peer));
         let order = |k: &Known| {
@@ -365,7 +390,9 @@ impl Viewer {
         let Some(connection) = self.leave(id) else {
             return;
         };
-        self.postpone(connection.peer, now_us);
+        if !connection.is_old {
+            self.postpone(connection.peer, now_us);
+        }
         if connection.receiver.is_none() {
             let trouble = match connection.has_slot {
                 _ if connection.is_reached => Trouble::NotStarted,
@@ -492,9 +519,12 @@ impl Viewer {
         for other in others.filter(|other| *other != id).collect::<Vec<_>>() {
             let left = self.leave(other);
             // It had its chance. One that just began may be as good.
-            if let Some(left) = left.filter(|_| self.serving == Some(other)) {
+            if let Some(left) = left.filter(|left| self.serving == Some(other) && !left.is_old) {
                 self.postpone(left.peer, now_us);
             }
+        }
+        if let Some(connection) = self.connections.get_mut(&id) {
+            connection.is_old = false;
         }
         self.serving = Some(id);
     }
@@ -1008,6 +1038,40 @@ mod tests {
         viewer.open(2, later_us);
         let live = Action::Send(2, Up::Start(None).encode());
         assert_eq!(drain(&mut viewer), [live]);
+    }
+
+    #[test]
+    fn another_network_is_used_at_once_where_the_stream_was() {
+        let mut viewer = viewer(1);
+        // Whoever failed without a network is not avoided for that.
+        run(&mut viewer, NOW, NOW);
+        viewer.fail(1, NOW);
+        viewer.renew(NOW);
+        assert_eq!(asked(&run(&mut viewer, NOW, NOW)), [(0, 1)]);
+        open(&mut viewer, 2, NOW);
+        assert!(send(&mut viewer, 2, 4, NOW).is_some());
+        drain(&mut viewer);
+
+        let now_us = NOW + 300 * MS;
+        viewer.renew(now_us);
+        let connects = |id| [(300, Action::Connect(id, gateway(1)))];
+        assert_eq!(run(&mut viewer, now_us, now_us), connects(3));
+        // The path before was only quiet for a moment.
+        assert!(send(&mut viewer, 2, 5, now_us).is_some());
+        assert_eq!(drain(&mut viewer), [Action::Leave(3)]);
+
+        viewer.renew(now_us);
+        assert_eq!(run(&mut viewer, now_us, now_us), connects(4));
+        open(&mut viewer, 4, now_us);
+        let start = Up::Start(Some((6, 0))).encode();
+        assert_eq!(drain(&mut viewer), [Action::Send(4, start)]);
+        assert!(send(&mut viewer, 4, 6, now_us).is_some());
+        assert_eq!(drain(&mut viewer), [Action::Leave(2)]);
+
+        viewer.rest();
+        drain(&mut viewer);
+        viewer.renew(now_us);
+        assert_eq!(run(&mut viewer, now_us, now_us + 5_000 * MS), []);
     }
 
     #[test]

@@ -7,9 +7,9 @@ import init, { Watch } from "./galtweb.js";
 const LINGER_MS = 2_000;
 
 // Watches the broadcast of a link. Calls `changed` with the state, and true for a new frame or false for anything else.
-// Returns the state, and functions that stop it, or let it rest and wake it. The settings name relays, and STUN servers
-// to ask beside the gateways.
-export async function watch(link, { relays, stun }, changed) {
+// Returns the state, and functions that stop it, let it rest and wake it, or tell it of another network. The
+// settings name relays, and STUN servers to ask beside the gateways. `clock` tells the right time, if this device does not.
+export async function watch(link, { relays, stun }, changed, clock = Date.now) {
   // Only to learn this browser's own address. No TURN: no media goes through a relay.
   const ask = (servers) => ({ iceServers: servers.length ? [{ urls: servers.map((server) => `stun:${server}`) }] : [] });
   // Looks up the relays and checks their certificates while the WebAssembly loads.
@@ -41,7 +41,7 @@ export async function watch(link, { relays, stun }, changed) {
         connections.set(id, connection);
         connect(id, connection, step).catch((error) => {
           console.debug("gateway", id, error);
-          state.fail(id, Date.now());
+          state.fail(id, clock());
           run();
         });
       } else if (message) {
@@ -54,7 +54,7 @@ export async function watch(link, { relays, stun }, changed) {
         connection?.pc.close();
       }
     }
-    const now = Date.now();
+    const now = clock();
     const due = state.due(now);
     // The timer mostly has to go off later than it was set for. It is set anew when it does, not for every frame.
     if (due !== undefined && now + due < dueAt) {
@@ -67,7 +67,7 @@ export async function watch(link, { relays, stun }, changed) {
 
   const tick = () => {
     dueAt = Infinity;
-    state.tick(Date.now());
+    state.tick(clock());
     run();
   };
 
@@ -80,21 +80,21 @@ export async function watch(link, { relays, stun }, changed) {
     channel.onopen = () => {
       connection.channel = channel;
       hangUp(talk);
-      state.open(id, Date.now());
+      state.open(id, clock());
       run();
     };
     channel.onmessage = ({ data }) => {
-      const isNew = state.receive(id, new Uint8Array(data), Date.now());
+      const isNew = state.receive(id, new Uint8Array(data), clock());
       if (isNew) changed(state, true);
       run();
     };
     channel.onclose = () => {
-      state.fail(id, Date.now());
+      state.fail(id, clock());
       run();
     };
     const description = pc.createOffer();
     const meeting = talk.meet();
-    const greeting = meeting.then(() => talk.hello(Date.now()));
+    const greeting = meeting.then(() => talk.hello(clock()));
     let offered;
     const isOffered = new Promise((resolve) => (offered = resolve));
     let hasAddress = false;
@@ -122,7 +122,7 @@ export async function watch(link, { relays, stun }, changed) {
     // Nobody waits for it if the greeting is reason enough to leave.
     answer?.catch(() => {});
     helpers = await greeting;
-    if (!state.greet(id, talk, Date.now())) return run();
+    if (!state.greet(id, talk, clock())) return run();
     if (!answer) {
       pc.setConfiguration(ask(helpers));
       answer = offer();
@@ -145,6 +145,11 @@ export async function watch(link, { relays, stun }, changed) {
     },
     wake() {
       state.wake();
+      tick();
+    },
+    // This device has another network.
+    renew() {
+      state.renew(clock());
       tick();
     },
   };

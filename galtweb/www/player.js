@@ -24,8 +24,8 @@ export const canPlay = () => Boolean(Source);
 export class Player {
   // Plays what `state` has in `video`. Calls `failed` with a reason when that cannot go on, and `refused` when the
   // browser wants somebody to press a button first.
-  constructor(video, state, { failed, refused }) {
-    Object.assign(this, { video, state, failed, refused, lanes: [], buffer: BUFFER, steps: [], handedAt: 0 });
+  constructor(video, state, { failed, refused, clock = Date.now }) {
+    Object.assign(this, { video, state, failed, refused, clock, lanes: [], buffer: BUFFER, steps: [], handedAt: 0 });
     this.listening = new AbortController();
     const { signal } = this.listening;
     // iPhones insist on this.
@@ -41,7 +41,7 @@ export class Player {
 
   // Call it whenever something came.
   tick() {
-    const now = Date.now();
+    const now = this.clock();
     if (this.source === null || (this.hasBegun && now < this.handedAt + EVERY_MS)) return;
     this.handedAt = now;
     try {

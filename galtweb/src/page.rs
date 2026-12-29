@@ -262,6 +262,11 @@ impl Watch {
         self.player = Player::default();
     }
 
+    /// Goes on over another network.
+    pub fn renew(&mut self, now_ms: f64) {
+        self.viewer.renew(us(now_ms));
+    }
+
     /// Frames that passed every check, once each.
     #[wasm_bindgen(getter)]
     pub fn frames(&self) -> u32 {

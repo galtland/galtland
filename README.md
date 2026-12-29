@@ -94,7 +94,7 @@ If you have upload to give, `--upload-kbit 10000` passes the stream on to others
 window. The part that decodes what others send is locked in: it has no network and none of your files.
 
 Some networks let nobody through, such as those of some companies. `galt` and the page say so. The clocks of all computers
-must be right to about 2 seconds.
+that run `galt` must be right to about 2 seconds. The page can do with a wrong one in many cases.
 
 ## More
 

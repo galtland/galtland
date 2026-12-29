@@ -115,8 +115,17 @@ There is no TURN, so no server ever forwards media.
 - **A button** when the browser wants somebody to press one before it plays sound, or reports a pause that did not come
   from the page's own button. In the full screen of an iPhone it is not visible: leave that to press it.
 - **A plain message** when nobody answers, everybody is full, there is a path but the broadcast does not start, the
-  network or the browser itself lets nothing through, the device's clock is wrong, the connection is too slow, the link is
+  network or the browser itself lets nothing through, a clock is wrong, the connection is too slow, the link is
   wrong, or the browser cannot play this.
+- **A clock that is wrong.** If nothing comes, and whoever passes the broadcast on says that this device's clock is wrong,
+  the page asks the server it comes from. If that answers within two seconds, with the usual `Date` header, and its time is
+  certainly another one too, the page tries that one. `Date` has only whole seconds, so with a clock that is wrong by
+  about two seconds and a slow answer this can take several tries, ten seconds apart. The page says that a clock seems to
+  be wrong for as long as nothing helps. The device may not be so wrong that the browser refuses a certificate.
+- **Another network.** The browser says that there is a network again, and Chrome and its relatives on Android also that a
+  phone changed between mobile data and Wi-Fi. If nothing comes any more after that, the page soon asks for what is missing
+  over the new network, while what is there already plays on. Without such a word it notices after 6 seconds without a
+  frame, if it knows nobody else to ask.
 - **Nobody watching.** After ten seconds in the background without sound, paused, or before the first press, the page
   leaves its gateway and downloads nothing. It goes on with what is live when somebody comes back, if the
   broadcast is still on. If it ended before the page left, the last seconds are still there. **A tab in the

@@ -14,7 +14,7 @@ const TROUBLES = {
   noPath: "This network does not let the broadcast through. Another one may, for example mobile data instead of this Wi-Fi. Still trying…",
   notStarted: "This page reached somebody who passes this broadcast on, but it did not start. Probably too many are watching. Still trying…",
   noAddress: "This browser finds no address for a direct connection, by which the broadcast comes. Look for WebRTC in its settings, or try another browser or network. Still trying…",
-  wrongClock: "This device's clock seems to be wrong. Set the time and try again.",
+  wrongClock: "The clock of this device seems to be wrong, or that of whoever sends the broadcast. Set the time and try again.",
   tooSlow: "Your connection is too slow for this broadcast, or whoever passes it on is.",
   tooSlowNow: "Your connection is too slow for this broadcast now, or whoever passes it on is. This page tries again by itself after a while.",
 };
@@ -36,6 +36,17 @@ const MOST_RETRIES = 6;
 const GOOD_MS = 300_000;
 // Before a stop is worth a message.
 const STOPPED_MS = 1_500;
+// A clock that moves so far by itself was set.
+const JUMP_MS = 500;
+// How often to ask for the time, and how long the answer may take. After longer it says too little.
+const ASK_MS = 10_000;
+const ANSWER_MS = 2_000;
+// How long nothing comes after a change of the network before that is the reason, and how soon to look. Phones may keep
+// the network before for a while. Then it takes STOPPED_MS, since many a line just pauses.
+const QUIET_MS = 400;
+const CHANGED_MS = 500;
+const CHANGING_MS = 60_000;
+const MOVED_MS = 2_000;
 
 let session;
 
@@ -44,10 +55,28 @@ const show = (text, canRetry = false) => {
   $("again").hidden = !canRetry;
 };
 
+// How far this device's clock is behind a server's, whose time has only whole seconds and is from somewhere between the
+// question and the answer. 0 if the clock may be right.
+const behindMs = (fromMs, askedMs, answeredMs) => {
+  const isWrong = fromMs > answeredMs || fromMs + 1_000 < askedMs;
+  return isWrong ? fromMs + 500 - (askedMs + answeredMs) / 2 : 0;
+};
+
 class Session {
+  // The time for everything that has to do with the broadcast: this device's, unless that turned out to be wrong. If
+  // somebody sets it back, goes on as before until it has caught up. After a sleep it would be ahead.
+  clock = () => {
+    const offset = Date.now() - performance.now();
+    if (!this.isSetBack()) this.offset = offset;
+    return performance.now() + this.offset + this.behindMs;
+  };
+
   constructor(link) {
     this.link = link;
-    this.stoppedAt = Date.now();
+    this.offset = -Infinity;
+    this.behindMs = 0;
+    this.askedAt = this.movedAt = this.frameAt = -Infinity;
+    this.stoppedAt = performance.now();
     this.wokenAt = performance.now();
     this.retries = 0;
   }
@@ -63,7 +92,11 @@ class Session {
     }
     $("stun").hidden = !settings.stun.length;
     try {
-      const watching = await watch(this.link, settings, () => this.player?.tick());
+      const changed = (_, isNew) => {
+        if (isNew) this.frameAt = performance.now();
+        this.player?.tick();
+      };
+      const watching = await watch(this.link, settings, changed, this.clock);
       if (this.isOver) return watching.stop();
       this.watching = watching;
     } catch (error) {
@@ -74,8 +107,70 @@ class Session {
     this.timer = setInterval(() => this.look(), 500);
   }
 
+  isSetBack() {
+    return Date.now() - performance.now() < this.offset - JUMP_MS;
+  }
+
+  // Whether somebody watches, nothing comes, and whoever passes the broadcast on has another idea of the time.
+  #isWrong() {
+    const { trouble, hasEnded } = this.watching.state;
+    const isWatched = !this.isPaused && $("begin").hidden && (!document.hidden || this.isHeard());
+    const isOn = !this.isOver && !this.isResting && !hasEnded;
+    return trouble === "wrongClock" && isOn && isWatched && performance.now() >= this.frameAt + STOPPED_MS;
+  }
+
+  // Tries this device's own clock first, if it went by another one, and then that of the server that the page comes from.
+  async #setClock() {
+    if (this.behindMs || this.isSetBack()) return this.#goBy(0);
+    if (performance.now() < this.askedAt + ASK_MS) return;
+    this.askedAt = performance.now();
+    const askedMs = Date.now();
+    let response;
+    try {
+      response = await fetch("./settings.json", { cache: "no-store", signal: AbortSignal.timeout(ANSWER_MS) });
+    } catch {
+      return;
+    }
+    const answeredMs = Date.now();
+    const fromMs = Date.parse(response.headers.get("date"));
+    const wasSet = Math.abs(answeredMs - askedMs - (performance.now() - this.askedAt)) > JUMP_MS;
+    if (!response.ok || Number.isNaN(fromMs) || wasSet || !this.#isWrong()) return;
+    const behind = behindMs(fromMs, askedMs, answeredMs);
+    if (behind) this.#goBy(behind);
+  }
+
+  // Begins anew with this device's clock and so much more.
+  #goBy(behindMs) {
+    this.offset = -Infinity;
+    this.behindMs = behindMs;
+    this.rest();
+    this.wake();
+  }
+
+  // The device has another network, or one again.
+  change() {
+    this.changedAt = performance.now();
+    setTimeout(() => this.#move(), CHANGED_MS);
+  }
+
+  // What began over the network before mostly leads nowhere after a change, and nobody would notice for some seconds. If
+  // nothing comes any more, asks over the new one too, while what is there already plays.
+  #move() {
+    const now = performance.now();
+    if (this.changedAt === undefined || !this.watching || this.isOver || this.isResting) return;
+    const quietMs = now < this.changedAt + MOVED_MS ? QUIET_MS : STOPPED_MS;
+    const isQuiet = now >= Math.max(this.changedAt, this.frameAt) + quietMs;
+    if (now > this.changedAt + CHANGING_MS) this.changedAt = undefined;
+    else if (isQuiet && navigator.onLine && now >= this.movedAt + MOVED_MS) {
+      this.changedAt = undefined;
+      this.movedAt = now;
+      this.watching.renew();
+    }
+  }
+
   play() {
     this.player = new Player(video, this.watching.state, {
+      clock: this.clock,
       failed: (reason) => this.fail(reason),
       refused: () => ($("begin").hidden = false),
     });
@@ -84,7 +179,8 @@ class Session {
   // Looks after everything that depends on time.
   look() {
     const { state } = this.watching;
-    const now = Date.now();
+    const now = performance.now();
+    this.#move();
     if (video.ended) {
       $("live").textContent = "";
       $("begin").hidden = true;
@@ -105,7 +201,7 @@ class Session {
     if (this.unseenAt !== undefined && now > this.unseenAt + REST_MS && !state.hasEnded) this.rest();
     if (this.isResting) {
       const isWanted = !document.hidden || this.isHeard();
-      if (performance.now() >= this.retryAt && isWanted && !this.isPaused) this.wake();
+      if (now >= this.retryAt && isWanted && !this.isPaused) this.wake();
       return;
     }
 
@@ -115,17 +211,17 @@ class Session {
       this.isResting = true;
       this.isTooSlow = true;
       this.player.stop();
-      const stopped = performance.now();
-      if (stopped > this.wokenAt + GOOD_MS) this.retries = 0;
+      if (now > this.wokenAt + GOOD_MS) this.retries = 0;
       const mayRetry = this.retries < MOST_RETRIES;
-      if (mayRetry) this.retryAt = stopped + RETRY_MS * 2 ** this.retries++;
+      if (mayRetry) this.retryAt = now + RETRY_MS * 2 ** this.retries++;
       return show(mayRetry ? TROUBLES.tooSlowNow : TROUBLES.tooSlow, true);
     }
+    if (this.#isWrong()) this.#setClock();
     if (isMoving || this.isPaused || !$("begin").hidden) this.stoppedAt = now;
     if (now < this.stoppedAt + STOPPED_MS) show("");
     else show(TROUBLES[this.#trouble()] ?? (state.frames ? "Waiting for the broadcast…" : "Looking for the broadcast…"));
     const publishedMs = state.publishedMs(video.currentTime * 1000);
-    $("live").textContent = isMoving && publishedMs ? `Live, ${Math.max(0, (now - publishedMs) / 1000).toFixed(1)} s ago` : "";
+    $("live").textContent = isMoving && publishedMs ? `Live, ${Math.max(0, (this.clock() - publishedMs) / 1000).toFixed(1)} s ago` : "";
   }
 
   #trouble() {
@@ -157,7 +253,7 @@ class Session {
     label();
     if (this.isResting) {
       this.isResting = false;
-      this.stoppedAt = Date.now();
+      this.stoppedAt = performance.now();
       this.wokenAt = performance.now();
       show("Looking for the broadcast…");
       // iPhones let it play later if this comes with the press.
@@ -234,6 +330,16 @@ video.addEventListener("playing", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden || !session || session.isOver || session.isPaused || session.isTooSlow || video.ended) return;
   if (session.isResting || video.paused) session.wake();
+});
+// Not at once: a browser forgets what it asks for in the moment of the change, such as its own address.
+addEventListener("online", () => session?.change());
+// Phones change from mobile data to Wi-Fi without a time between. Not every browser tells.
+const network = navigator.connection;
+let kind = network?.type;
+network?.addEventListener("change", () => {
+  if (network.type === kind) return;
+  kind = network.type;
+  if (kind !== "none") session?.change();
 });
 form.onsubmit = (event) => {
   event.preventDefault();
