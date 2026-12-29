@@ -170,7 +170,7 @@ async fn talk(
     let mut serving = pin!(None);
     let mut is_dismissed = false;
     let mut received = 0;
-    let mut quiet = Quiet::default();
+    let mut quiet = Quiet::new(conn);
     loop {
         tokio::select! {
             command = commands.recv() => match command {

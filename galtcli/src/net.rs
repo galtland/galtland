@@ -132,10 +132,14 @@ impl PathSelector for Steady {
         let open: Vec<_> = open
             .filter_map(|path| Some((path.stats()?.rtt, path)))
             .collect();
-        let quiet = Quiet::all();
-        let is_quiet = |path: &FourTuple| match path {
-            FourTuple::Ip { remote, local } => quiet.values().any(|way| *way == (*remote, *local)),
-            _ => false,
+        let ways = Quiet::all();
+        // One connection on which something comes is enough.
+        let is_quiet = |path: &FourTuple| {
+            let FourTuple::Ip { remote, local } = path else {
+                return false;
+            };
+            let mut on_it = ways.values().filter(|(way, _)| *way == (*remote, *local));
+            on_it.next().is_some_and(|(_, first)| *first) && on_it.all(|(_, quiet)| *quiet)
         };
         let mut choice = PathSelection::none();
         let stays = open.iter().any(|(_, path)| {
@@ -162,17 +166,23 @@ type Way = (SocketAddr, Option<IpAddr>);
 
 /// Notices when nothing comes over the direct path of a connection any more, until it is dropped. If the peer comes back
 /// another way, that is the one to use at once: the peer has given up the old connection, and cannot say so.
-#[derive(Default)]
 pub struct Quiet {
-    id: Option<usize>,
-    /// Datagrams that came, and when the last of them was noticed.
-    heard: Option<(u64, Instant)>,
+    connection: usize,
+    /// How many datagrams came over which path, and when the last of them was noticed.
+    heard: Option<(Way, u64, Instant)>,
 }
 
 impl Quiet {
-    /// The quiet ones, by connection.
-    fn all() -> MutexGuard<'static, BTreeMap<usize, Way>> {
-        static ALL: Mutex<BTreeMap<usize, Way>> = Mutex::new(BTreeMap::new());
+    pub fn new(conn: &Connection) -> Self {
+        Self {
+            connection: conn.stable_id(),
+            heard: None,
+        }
+    }
+
+    /// The path of each connection, and whether it is quiet. Those that were not watched for long enough are missing.
+    fn all() -> MutexGuard<'static, BTreeMap<usize, (Way, bool)>> {
+        static ALL: Mutex<BTreeMap<usize, (Way, bool)>> = Mutex::new(BTreeMap::new());
         ALL.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -182,32 +192,38 @@ impl Quiet {
         const QUIET: Duration = Duration::from_millis(SILENT * 2 / 3);
 
         let paths = conn.paths();
-        let Some(path) = paths.iter().find(carries_directly) else {
-            return;
-        };
-        let (datagrams, now) = (path.stats().udp_rx.datagrams, Instant::now());
-        let before = self.heard.filter(|(before, _)| *before == datagrams);
-        let (_, since) = *self.heard.insert(before.unwrap_or((datagrams, now)));
-        let (TransportAddr::Ip(remote), LocalTransportAddr::Ip(local)) =
-            (path.remote_addr(), path.local_addr())
-        else {
-            return;
-        };
-        let id = conn.stable_id();
-        self.id = Some(id);
-        if now >= since + QUIET {
-            Self::all().insert(id, (*remote, *local));
-        } else {
-            Self::all().remove(&id);
+        let path = paths.iter().find(carries_directly);
+        let found = path.and_then(|path| match (path.remote_addr(), path.local_addr()) {
+            (TransportAddr::Ip(remote), LocalTransportAddr::Ip(local)) => {
+                Some(((*remote, *local), path.stats().udp_rx.datagrams))
+            }
+            _ => None,
+        });
+        let now = Instant::now();
+        let before = self.heard.take();
+        self.heard = found.map(|(way, datagrams)| match before {
+            Some(before) if (before.0, before.1) == (way, datagrams) => before,
+            _ => (way, datagrams, now),
+        });
+        let mut all = Self::all();
+        match (before, self.heard) {
+            (Some((way, before, _)), Some((same, datagrams, since))) if way == same => {
+                if before != datagrams {
+                    all.insert(self.connection, (way, false));
+                } else if now >= since + QUIET {
+                    all.insert(self.connection, (way, true));
+                }
+            }
+            _ => {
+                all.remove(&self.connection);
+            }
         }
     }
 }
 
 impl Drop for Quiet {
     fn drop(&mut self) {
-        if let Some(id) = self.id {
-            Self::all().remove(&id);
-        }
+        Self::all().remove(&self.connection);
     }
 }
 
