@@ -150,7 +150,10 @@ Every node applies these rules on its own. Nobody sees the whole tree.
 - **Standbys.** A node keeps two other nodes connected that have a free slot. They do not depend on each other, on its
   parent (unless that is the publisher) or on the node itself. A node that shares nothing asks four others at a time for
   them, and then pauses, for 2 seconds at first and up to 32. In a full tree the search would never end otherwise, since
-  each refusal names more nodes to ask. A confined node does not pause, because few others can serve it.
+  each refusal names more nodes to ask. All others ask eight, rest, and go on where they stopped. They rest for half a
+  second at first and up to 8, or up to 2 while they have no standby. Losing a parent or a standby ends the rest. To
+  start again from the publisher after a rest does harm: the slots near it are taken first, so the search never gets to
+  the free ones.
 - **Switching.** A node leaves a parent that has sent nothing for 0.6 seconds. One that is there but brings no new frame
   is left after 0.7 seconds if it is a child of the publisher, which always has the stream, and otherwise 1.2 seconds
   after it first says that it has more than the node. A parent that has nothing new either is itself looking for one.
@@ -476,8 +479,8 @@ What a viewer used in the window of `phone`, the worst of its group:
 
 - "Others" without children offer to share as well, but had no child in the whole window. The limits of 1.15 and 5% are
   for viewers that share nothing. In every run some of the others sent 8 to 14% without a child. It goes to the up to 32
-  nodes that they stand by for, and to a search for standbys that never pauses in a full tree. Only nodes that share
-  nothing pause it. For all nodes, the same pause cost frames in the tests with attackers.
+  nodes that they stand by for, and to a search for standbys that never paused in a full tree at that time. Up to 0.1.7
+  only nodes that share nothing paused it.
 - **The processor limit failed with seed 3**, with 6.3% for one viewer that shares but had no child. It asked 81 nodes
   for a standby in that minute. The phones, with nothing to do but receive, took 4.5% there and 2.8% with seed 1. The
   machine is shared and slows down when it is hot, so the same work takes a different share. To see whether the program
@@ -815,8 +818,9 @@ Measured with `small` and one seed, before nodes served each other:
 
 A test of the decision logic lets a node with two children vanish from a tree in which two of twenty viewers can only be
 served by two others. No viewer may have a gap over 2 seconds, and with the 200 trees of the test none has. With 2000
-trees **32 have one, the longest of 3.55 seconds**. The logic from before video has the same 32. In 27 runs of `nat`
-over all versions it was seen once, with 2.22 seconds.
+trees **23 have one, the longest of 3.09 seconds**. Up to 0.1.7 it was 32, with 3.55 seconds. In these trees almost
+everybody hangs from the one that vanishes, so its children have nobody who could stand by for them. In 27 runs of
+`nat` over all versions it was seen once, with 2.22 seconds.
 
 ## What was not tested
 
@@ -830,5 +834,5 @@ over all versions it was seen once, with 2.22 seconds.
 - More than 50 viewers, viewers that keep coming and going, and links whose capacity changes.
 - That a parent ends a session whose path stops being direct. No small test covers it, since that takes a network where
   paths change. A build in which neither side notices fails `phone`, with a gap of 3.45 seconds.
-- Phones behind symmetric NAT. They search for standbys without a pause, so they may send more than 5%.
+- Phones behind symmetric NAT. They search for standbys more often than other phones, so they may send more than 5%.
 - More than 5 attackers. Attackers that accuse honest nodes together were tested only in the decision logic.

@@ -1115,16 +1115,23 @@ fn a_late_node_moves_only_to_one_that_is_ahead() {
     }
 }
 
-/// Where nobody has room, everyone names somebody else to ask, and each question costs a phone data.
+/// Where nobody has room, everyone names somebody else to ask, and each question costs data. A phone asks least.
 #[test]
 fn a_search_without_an_end_slows_down() {
+    slows_down(0, Reach::Usual, [10, 10]);
+    slows_down(2, Reach::Usual, [150, 45]);
+    slows_down(0, Reach::Confined, [150, 45]);
+}
+
+fn slows_down(slots: u8, reach: Reach, most: [usize; 2]) {
     let candidate = |index| Candidate {
         peer: peer(index),
         relay: None,
         addrs: vec![addr()],
     };
     for standbys in [0, 1] {
-        let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), 0, 0);
+        let mut node = Swarm::new(peer(1), Some(candidate(ROOT)), slots, 0);
+        node.locate(None, Some(reach));
         // The parent, and the standbys.
         let (mut has, mut asked) = (Vec::new(), Vec::new());
         for now in (1..60_000).step_by(50) {
@@ -1167,8 +1174,8 @@ fn a_search_without_an_end_slows_down() {
         let late = asked.iter().filter(|at| **at > 30_000).count();
         let all = asked.len();
         assert!(
-            all >= 15 && late <= 10,
-            "{standbys} standbys: {all} asked, {late} late"
+            all >= 15 && late <= most[standbys],
+            "{slots} slots, {reach:?}, {standbys} standbys: {all} asked, {late} late"
         );
     }
 }

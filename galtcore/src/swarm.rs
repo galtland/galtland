@@ -102,9 +102,13 @@ const EXPECTED: Millis = 2_000;
 const FAREWELL: Millis = 5_000;
 /// The longest pause between searches for a standby.
 const SEARCH_MAX: Millis = 8_000;
-/// How many a phone asks for a standby before it pauses, and how much longer than others. Each refusal names more to
-/// ask, so without this it would go on for ever in a tree without a free slot.
-const ROUND: u32 = 4;
+/// How many a node asks for a standby before it rests. Each refusal names more to ask, so without this it would go on
+/// for ever in a tree without a free slot. The longest rest is shorter for a node that has no standby at all.
+const ROUND: u32 = 8;
+const REST_MAX: Millis = 8_000;
+const REST_MAX_ALONE: Millis = 2_000;
+/// The same for a phone, which starts again from the publisher after a pause that is so much longer.
+const ROUND_PATIENT: u32 = 4;
 const LONGER: Millis = 4;
 
 /// A connection this node opened.
@@ -231,6 +235,9 @@ struct Up {
     searched: u32,
     search_at: Millis,
     search_pause: Millis,
+    /// Until when a node rests that asked enough for now, and for how long the next time.
+    rests_until: Millis,
+    rest: Millis,
     root_unknown: bool,
 }
 
@@ -321,6 +328,8 @@ impl Swarm {
                 searched: 0,
                 search_at: 0,
                 search_pause: REFUSED,
+                rests_until: 0,
+                rest: REFUSED,
                 root_unknown: false,
             }),
             actions: Vec::new(),
@@ -939,6 +948,7 @@ impl Swarm {
             self.failed(lost.peer, now);
             // Otherwise it never answered.
             if !lost.path.is_empty() {
+                self.search_anew();
                 self.lost(lost, was_parent, now);
             }
         }
@@ -1009,6 +1019,7 @@ impl Swarm {
                     if let Some(up) = &mut self.up {
                         up.standbys.push(link);
                         up.search_pause = REFUSED;
+                        up.rest = REFUSED;
                     }
                 } else {
                     self.actions.push(Action::Leave(session));
@@ -1094,8 +1105,16 @@ impl Swarm {
         self.actions.extend(former);
     }
 
+    /// Whoever just lost a peer may soon lose more, so there is no time to rest.
+    fn search_anew(&mut self) {
+        if let Some(up) = &mut self.up {
+            (up.searched, up.rest) = (0, REFUSED);
+        }
+    }
+
     /// Leaves a parent that failed.
     fn give_up(&mut self, parent: Parent, now: Millis) {
+        self.search_anew();
         let Peer { peer, session, .. } = parent.link;
         if let (None, Some(up)) = (parent.brought, &mut self.up) {
             up.records.entry(peer).or_default().failures += BROKEN_PROMISE;
@@ -1185,6 +1204,9 @@ impl Swarm {
         let overdue =
             |asking: &mut Asking| now > asking.deadline || needs_parent && !asking.subscribe;
         let overdue = up.asking.take_if(overdue);
+        if !lost.is_empty() {
+            self.search_anew();
+        }
         for standby in lost {
             self.actions.push(Action::Leave(standby.session));
             if is_silent(&standby) {
@@ -1384,10 +1406,25 @@ impl Swarm {
         if is_patient && now < up.search_at {
             return None;
         }
-        while !is_patient || up.searched < ROUND {
+        // Others go on where they stopped. The slots near the publisher are taken first, so whoever starts there again
+        // finds none.
+        let rests = !needs_parent && !is_patient;
+        if rests && up.searched >= ROUND {
+            if now < up.rests_until {
+                return None;
+            }
+            up.searched = 0;
+        }
+        while !is_patient || up.searched < ROUND_PATIENT {
             let Some(to) = up.untried.pop() else { break };
             if usable(up, &to.peer) && !known(up, &to.peer) {
-                up.searched += u32::from(is_patient);
+                up.searched += u32::from(!needs_parent);
+                if rests && up.searched >= ROUND {
+                    let is_alone = up.standbys.is_empty();
+                    let max = if is_alone { REST_MAX_ALONE } else { REST_MAX };
+                    up.rests_until = now + up.rest;
+                    up.rest = (2 * up.rest).min(max);
+                }
                 return Some(to);
             }
         }
@@ -1395,7 +1432,9 @@ impl Swarm {
             return None;
         }
         if !needs_parent {
-            up.searched = 0;
+            if is_patient {
+                up.searched = 0;
+            }
             up.search_at = now + up.search_pause * if is_patient { LONGER } else { 1 };
             up.search_pause = (2 * up.search_pause).min(SEARCH_MAX);
         }
