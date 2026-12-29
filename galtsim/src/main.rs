@@ -15,6 +15,7 @@ mod relay;
 mod report;
 mod server;
 mod swarm;
+mod ways;
 mod web;
 
 use std::fs;
@@ -59,6 +60,8 @@ enum Name {
     Pairs,
     /// Whether a gateway asks its router to let browsers in, keeps that up, and leaves nothing open.
     Ports,
+    /// A publisher that can be reached in two ways, each of which dies in silence for a while.
+    Ways,
     /// 50 viewers served by the publisher alone. Must fail the full-stream check.
     Control,
     /// 2 viewers served by the publisher. Must get the full stream in time.
@@ -160,6 +163,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::Links => links::run().await?,
         Name::Pairs => pairs::run(seed, &dir).await?,
         Name::Ports => ports::run(&galt, &dir).await?,
+        Name::Ways => ways::run(&galt, &dir).await?,
         Name::Control => swarm::run(&Scenario::control(), seed, &galt, &dir).await?,
         Name::Small => swarm::run(&Scenario::small(), seed, &galt, &dir).await?,
         Name::Tree => swarm::run(&Scenario::tree(), seed, &galt, &dir).await?,

@@ -52,7 +52,7 @@ fn first_frame_ms(viewer: &Node) -> anyhow::Result<Option<u64>> {
     Ok(first.map(|frame| (frame.logged_us - viewer.started_us) / 1_000))
 }
 
-fn judge(checks: &BTreeMap<&str, bool>, host: &HostReport) -> Verdict {
+pub fn judge(checks: &BTreeMap<&str, bool>, host: &HostReport) -> Verdict {
     for (name, pass) in checks {
         println!("{}: {name}", if *pass { "ok" } else { "FAILED" });
     }

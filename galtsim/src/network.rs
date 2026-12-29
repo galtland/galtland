@@ -15,7 +15,9 @@ use rustix::mount::{MountFlags, mount};
 use serde::Serialize;
 use tokio::process::Child;
 
-const IFACE: &str = "eth0";
+pub const IFACE: &str = "eth0";
+/// Of a node that can be reached in two ways.
+pub const SECOND_IFACE: &str = "eth1";
 /// Bytes of Ethernet, IPv4 and UDP headers around a datagram. The shaper and the counters include them.
 pub const PACKET_OVERHEAD: u64 = 14 + 20 + 8;
 
@@ -31,6 +33,12 @@ pub struct Link {
 impl Link {
     /// How long a packet may queue at a full link before it is dropped.
     const BUFFER_MS: u32 = 200;
+
+    fn iface(&self, router: NodeId) -> IfaceConfig {
+        IfaceConfig::routed(router)
+            .condition(self.condition(self.up_kbit), LinkDirection::Egress)
+            .condition(self.condition(self.down_kbit), LinkDirection::Ingress)
+    }
 
     fn condition(&self, kbit: u32) -> LinkCondition {
         LinkCondition::new()
@@ -164,13 +172,10 @@ impl Network {
     }
 
     async fn connect(&self, name: &str, link: Link, router: NodeId) -> anyhow::Result<Device> {
-        let iface = IfaceConfig::routed(router)
-            .condition(link.condition(link.up_kbit), LinkDirection::Egress)
-            .condition(link.condition(link.down_kbit), LinkDirection::Ingress);
         let device = self
             .lab
             .add_device(name)
-            .iface(IFACE, iface)
+            .iface(IFACE, link.iface(router))
             .build()
             .await?;
         device.run_sync(hide_resolver)?;
@@ -192,6 +197,33 @@ impl Network {
         let iface = node.iface(IFACE).context("the node has no interface")?;
         iface.replug(router).await?;
         restore(node, link).await
+    }
+
+    /// Adds a node with two public addresses, each on a link of its own. What it sends from an address goes over its link.
+    pub async fn add_with_two_ways(
+        &self,
+        name: &str,
+        first: Link,
+        second: Link,
+    ) -> anyhow::Result<Device> {
+        let node = self.add(name, first).await?;
+        let iface = second.iface(self.router);
+        let second = node.add_iface(SECOND_IFACE, iface).await?;
+        let own = second.ip().context("no second address")?.to_string();
+        let gateway = self.gateway;
+        node.run_sync(move || {
+            // Each address answers only on its own link.
+            set_everywhere("arp_ignore", "1")?;
+            set_everywhere("arp_announce", "2")?;
+            set_everywhere("rp_filter", "0")?;
+            remove_network(gateway, SECOND_IFACE)?;
+            let gateway = gateway.to_string();
+            ip(&["route", "add", &gateway, "dev", SECOND_IFACE, "table", "2"])?;
+            let way = ["via", &gateway, "dev", SECOND_IFACE, "table", "2"];
+            ip(&[&["route", "add", "default"], &way[..]].concat())?;
+            ip(&["rule", "add", "from", &own, "lookup", "2"])
+        })?;
+        Ok(node)
     }
 
     /// Lets everybody find this name. Nobody finds any other.
@@ -321,11 +353,14 @@ fn run(program: &str, args: &[&str], input: &str) -> anyhow::Result<String> {
 /// All namespaces share the kernel's table of neighbours, which holds 1024 by default. Fifty nodes
 /// that all talk to each other directly overflow it, and then packets to new peers are lost.
 fn route_through(gateway: Ipv4Addr) -> anyhow::Result<()> {
+    ip(&["route", "add", &gateway.to_string(), "dev", IFACE])?;
+    remove_network(gateway, IFACE)
+}
+
+/// Forgets that the network of the gateway can be reached without it.
+fn remove_network(gateway: Ipv4Addr, iface: &str) -> anyhow::Result<()> {
     let [a, b, c, _] = gateway.octets();
-    let network = format!("{a}.{b}.{c}.0/24");
-    let gateway = gateway.to_string();
-    ip(&["route", "add", &gateway, "dev", IFACE])?;
-    ip(&["route", "del", &network, "dev", IFACE])
+    ip(&["route", "del", &format!("{a}.{b}.{c}.0/24"), "dev", iface])
 }
 
 /// Programs also ask this computer's own service for names, over a socket in the file system. That one would look on the
@@ -354,14 +389,24 @@ fn set_everywhere(setting: &str, value: &str) -> anyhow::Result<()> {
 
 /// Loses every packet from and to the node from now on, without telling anyone.
 pub async fn silence(node: &Device) -> anyhow::Result<()> {
-    let iface = node.iface(IFACE).context("the node has no interface")?;
+    silence_way(node, IFACE).await
+}
+
+/// The same for one of the links of a node that has two.
+pub async fn silence_way(node: &Device, iface: &str) -> anyhow::Result<()> {
+    let iface = node.iface(iface).context("the node has no interface")?;
     let nothing = LinkCondition::new().random_loss(100.0);
     iface.set_condition(nothing, LinkDirection::Both).await
 }
 
 /// Undoes [`silence`].
 pub async fn restore(node: &Device, link: Link) -> anyhow::Result<()> {
-    let iface = node.iface(IFACE).context("the node has no interface")?;
+    restore_way(node, IFACE, link).await
+}
+
+/// Undoes [`silence_way`].
+pub async fn restore_way(node: &Device, iface: &str, link: Link) -> anyhow::Result<()> {
+    let iface = node.iface(iface).context("the node has no interface")?;
     let (up, down) = (link.condition(link.up_kbit), link.condition(link.down_kbit));
     iface.set_condition(up, LinkDirection::Egress).await?;
     iface.set_condition(down, LinkDirection::Ingress).await
