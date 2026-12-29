@@ -14,7 +14,7 @@ use super::browser::{Browser, Kind, Picture, View};
 use super::home;
 use super::remote::Remote;
 use crate::Verdict;
-use crate::network::{Access, Network, restore, silence};
+use crate::network::{Access, Link, Network, restore, silence};
 use crate::relay::Relay;
 
 /// What a phone shows of a page, in its own units.
@@ -230,6 +230,35 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     sleep(Duration::from_secs(3)).await;
     restore(&phone.browser.device, link).await?;
     phone.expect_picture(BREAK).await?;
+
+    // The line gets too slow, and whoever listens puts the page away. Nobody answers when it tries again after 30 s, for
+    // longer than a page rests that nobody listens to.
+    let slow = Link {
+        down_kbit: 2_000,
+        ..link
+    };
+    restore(&phone.browser.device, slow).await?;
+    let mut says_so = false;
+    for _ in 0..200 {
+        sleep(Duration::from_millis(200)).await;
+        let said = phone.message().await?;
+        says_so = said.as_str().is_some_and(|said| said.contains("too slow"));
+        if says_so {
+            break;
+        }
+    }
+    phone.remote.hide().await?;
+    silence(&phone.browser.device).await?;
+    sleep(Duration::from_secs(30) + LONG).await;
+    restore(&phone.browser.device, link).await?;
+    sleep(LONG + SOON).await;
+    let is_heard = says_so && phone.downloads().await > 1e6;
+    phone.checks.insert(
+        "it tries again in the background after a slow connection",
+        is_heard,
+    );
+    phone.remote.show().await?;
+    phone.expect_picture("slow line").await?;
 
     // It ends while it is paused. The last seconds are still there for whoever goes on later.
     phone.remote.ask(PAUSE).await?;

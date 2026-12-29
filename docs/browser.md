@@ -152,8 +152,8 @@ a minute and tries again by itself, or at once when somebody presses "Try again"
 slow again it waits twice as long, and after six tries, about half an hour in all, it leaves it to the button. With a
 stream of 4 Mbit/s, tries on a line that never gets faster take about 50 MB together. If the last try began more than five
 minutes before, it counts from the beginning. A try that finds nobody goes on looking, as when the page opens. The page
-does not try while it is paused or waits for somebody to press Play, nor in a tab in the background, unless that could be
-heard. There is one quality, so it has nothing smaller to offer.
+does not try while it is paused or waits for somebody to press Play, nor in a tab in the background, unless the broadcast
+could be heard before and the sound is still on. There is one quality, so it has nothing smaller to offer.
 
 ### Leaving and finding
 

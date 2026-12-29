@@ -90,17 +90,21 @@ class Session {
       $("begin").hidden = true;
       return show("The broadcast has ended.");
     }
+    const isMoving = video.currentTime !== this.shownAt && !video.paused;
+    this.shownAt = video.currentTime;
+    // A new player has none until it knows the stream.
+    const { lanes } = this.player;
+    if (isMoving && lanes.length) this.hasSound = lanes.length > 1;
     if (document.hidden) {
       // Sound from a tab in the background is worth its data. A picture that nobody sees is not.
-      const isHeard = !video.paused && !video.muted && video.volume > 0 && !this.isSilent();
-      if (isHeard) this.unseenAt = undefined;
+      if (this.isHeard()) this.unseenAt = undefined;
       else this.unseenAt ??= now;
     } else if (this.isPaused || !$("begin").hidden) this.unseenAt ??= now;
     else this.unseenAt = undefined;
     // After the end there is nothing left to download, only the last seconds to play.
     if (this.unseenAt !== undefined && now > this.unseenAt + REST_MS && !state.hasEnded) this.rest();
     if (this.isResting) {
-      const isWanted = !document.hidden || (this.wasOnlyHeard && !video.muted && video.volume > 0);
+      const isWanted = !document.hidden || this.isHeard();
       if (performance.now() >= this.retryAt && isWanted && !this.isPaused) this.wake();
       return;
     }
@@ -110,7 +114,6 @@ class Session {
       if (this.unseenAt !== undefined) return this.rest();
       this.isResting = true;
       this.isTooSlow = true;
-      this.wasOnlyHeard = document.hidden;
       this.player.stop();
       const stopped = performance.now();
       if (stopped > this.wokenAt + GOOD_MS) this.retries = 0;
@@ -118,8 +121,6 @@ class Session {
       if (mayRetry) this.retryAt = stopped + RETRY_MS * 2 ** this.retries++;
       return show(mayRetry ? TROUBLES.tooSlowNow : TROUBLES.tooSlow, true);
     }
-    const isMoving = video.currentTime !== this.shownAt && !video.paused;
-    this.shownAt = video.currentTime;
     if (isMoving || this.isPaused || !$("begin").hidden) this.stoppedAt = now;
     if (now < this.stoppedAt + STOPPED_MS) show("");
     else show(TROUBLES[this.#trouble()] ?? (state.frames ? "Waiting for the broadcast…" : "Looking for the broadcast…"));
@@ -133,8 +134,9 @@ class Session {
     return trouble === "noPath" && this.watching.hasNoAddress() ? "noAddress" : trouble;
   }
 
-  isSilent() {
-    return this.player?.lanes.length < 2;
+  // Whether somebody listens, or did until the stream stopped and does again once it goes on.
+  isHeard() {
+    return this.hasSound && !video.muted && video.volume > 0 && !this.isPaused && $("begin").hidden;
   }
 
   // Nobody is watching. Nothing is downloaded until somebody does.
