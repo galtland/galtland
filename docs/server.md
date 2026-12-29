@@ -128,7 +128,8 @@ are connected, how many bytes were passed on, and how often each limit turned so
 one ends, so there is time. Certificates from files are read again at least every hour. They are trouble when only a sixth
 of their time is left, when they do not count yet or any more, and when they cannot be read or do not fit their key.
 While the files hold nothing that counts, the server goes on with what it read before. It does not start with files that
-it cannot read or that do not fit. Whether browsers trust the certificate is for `galt-server check` to say.
+it cannot read or that do not fit. The dates are those of the server's own certificate, not of others in the file.
+Whether browsers trust it is for `galt-server check` to say.
 
 The log has a few lines for each start and each certificate, and no address.
 
