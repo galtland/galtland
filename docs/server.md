@@ -207,9 +207,10 @@ get at most four times as much together.
 When few connections are left, one address gets an eighth of those, and four in any case. So it takes many addresses to
 keep others out. A connection over HTTP or HTTPS ends after 200 requests or five minutes, unless it becomes one to the relay.
 
-Who sends too much through the relay is not cut off: the server reads no more from them until they may send again. What is
-too much for one receiver gets lost instead. So somebody who floods a gateway with introductions cannot make the gateway's
-answers to everybody else wait for that limit.
+Who sends too much through the relay is not cut off: the server reads no more from them until they may send again. The same
+happens to everybody when all together send too much. If that delays the signs of life for too long, a connection can
+still end, and iroh tries to connect again. What is too much for one receiver gets lost instead. So somebody who floods a gateway with introductions cannot make the
+gateway's answers to everybody else wait for that limit.
 
 A viewer needs about 130 kB of introductions, both ways, in its first minutes, and in a browser 1.1 MB for the page. The
 limits for one address leave room for many who share one: 20 viewers who came from one home within six seconds needed
