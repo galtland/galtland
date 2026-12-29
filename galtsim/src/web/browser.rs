@@ -338,6 +338,15 @@ impl Browser {
 
     /// A sound server without any hardware, only for this browser.
     fn start_sound(&self) -> anyhow::Result<Child> {
+        /// What the kernel takes for the name of a socket. With a longer one there would be no sound.
+        const LONGEST: usize = 107;
+
+        let len = self.socket().as_os_str().len();
+        anyhow::ensure!(
+            len <= LONGEST,
+            "the folder's path is {} bytes too long",
+            len.saturating_sub(LONGEST)
+        );
         let mut command = Command::new("pulseaudio");
         let socket = format!(
             "module-native-protocol-unix socket={}",
