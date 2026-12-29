@@ -4,6 +4,7 @@
 //! one, and speaks WebRTC over loopback or not at all.
 
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,18 +14,21 @@ use galtcli::browsers::rtc::Identity;
 use galtcli::browsers::{self, Config};
 use galtcli::cache::LiveCache;
 use galtcli::line::Upload;
-use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us};
+use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us, read_control};
 use galtcli::node;
 use galtcli::relays::Relays;
 use galtcore::browser::{self, Ask, CONFIRM_EVERY, Received, Receiver, Reply, Up, WINDOW};
 use galtcore::frame::{Flags, Frame, Position};
 use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
 use iroh::RelayUrl;
-use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use iroh_relay::defaults::DEFAULT_RELAY_QUIC_PORT;
+use iroh_relay::server::{QuicConfig, RelayConfig, Server, ServerConfig};
+use noq::rustls;
+use noq::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 fn key() -> ChannelKey {
     ChannelKey::from_bytes(&[1; 32])
@@ -65,12 +69,19 @@ fn spawn(
 }
 
 async fn gateway(slots: u8) -> anyhow::Result<Gateway> {
+    let (relay, url) = relay(Ipv4Addr::LOCALHOST).await?;
+    gateway_at(relay, Relays::new([url]), slots).await
+}
+
+async fn relay(ip: Ipv4Addr) -> anyhow::Result<(Server, RelayUrl)> {
     let mut config = ServerConfig::default();
-    config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    config.relay = Some(RelayConfig::new((ip, 0)));
     let relay = Server::spawn(config).await?;
     let addr = relay.http_addr().context("the relay does not listen")?;
-    let url: RelayUrl = format!("http://{addr}").parse()?;
-    let relays = Relays::new([url.clone()]);
+    Ok((relay, format!("http://{addr}").parse()?))
+}
+
+async fn gateway_at(relay: Server, relays: Relays, slots: u8) -> anyhow::Result<Gateway> {
     let endpoint = bind(NetConfig {
         relays: relays.clone(),
         browsers: true,
@@ -195,6 +206,69 @@ async fn a_browser_gets_the_stream_to_its_end() -> anyhow::Result<()> {
             async { while browser.work().await.is_ok() && !gateway.serving.is_finished() {} };
         timeout(Duration::from_secs(5), leaves).await?;
         gateway.serving.await?
+    })
+    .await
+}
+
+/// One of its relays is gone, and the other tells it late. A browser that got an answer without the address would only try
+/// again after seconds.
+#[tokio::test]
+async fn the_first_browser_learns_the_address_of_a_new_gateway() -> anyhow::Result<()> {
+    const HERE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 77);
+
+    local(async {
+        let made = rcgen::generate_simple_self_signed([HERE.to_string()])?;
+        let ca = Path::new(env!("CARGO_TARGET_TMPDIR")).join("new-gateway.der");
+        std::fs::write(&ca, made.cert.der())?;
+        let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let tls = rustls::ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())?;
+
+        let (relay, url) = relay(HERE).await?;
+        let relays = Relays::new(["http://127.0.0.78:9".parse()?, url]).with_ca(&ca)?;
+        let gateway = gateway_at(relay, relays, 1).await?;
+        let mut talk = gateway.talk().await?;
+        let telling = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut quic = QuicConfig::new((HERE, DEFAULT_RELAY_QUIC_PORT));
+            quic.server_config = Some(tls);
+            let mut config = ServerConfig::default();
+            config.quic = Some(quic);
+            anyhow::Ok(Server::spawn(config).await?)
+        };
+        let offer = Identity::generate()?.describe(&[5; 32]);
+        let begun = Instant::now();
+        let asking = async {
+            talk.tell(Ask::Offer(offer, false)).await?;
+            Ok(read_control(&mut talk.answers).await?)
+        };
+        let (telling, answer) = tokio::try_join!(telling, asking)?;
+        // Only a relay can have told this one. A browser would refuse it, so this looks at the bytes: 4, the address and
+        // the port.
+        let told = [4, 127, 0, 0, 1];
+        let place = answer.windows(told.len()).position(|bytes| bytes == told);
+        let after = begun.elapsed();
+        let place = place.with_context(|| format!("it was not told after {after:?}"))?;
+        let port = u16::from_be_bytes([answer[place + 5], answer[place + 6]]);
+
+        // When this relay has restarted, the gateway asks it again.
+        telling.shutdown().await?;
+        let next = UdpSocket::bind((HERE, DEFAULT_RELAY_QUIC_PORT)).await?;
+        let asks = async {
+            let mut packet = [0; 2048];
+            loop {
+                let (_, from) = next.recv_from(&mut packet).await?;
+                // The first packet of a QUIC connection.
+                if from.port() == port && packet[0] & 0xf0 == 0xc0 {
+                    return anyhow::Ok(());
+                }
+            }
+        };
+        let asked = timeout(Duration::from_secs(10), asks).await;
+        asked.context("it does not ask again")??;
+        Ok(())
     })
     .await
 }

@@ -14,7 +14,7 @@ use galtcore::receive::Violation;
 use iroh::Endpoint;
 use iroh::endpoint::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tracing::debug;
 
 use super::TELL;
@@ -52,12 +52,18 @@ pub struct Asked {
     pub reply: oneshot::Sender<Option<Reply>>,
 }
 
-/// Passes on what one browser asks, until it leaves or had enough time.
-pub async fn run(conn: Connection, events: mpsc::Sender<Event>) {
+/// Passes on what one browser asks, until it leaves or had enough time. Until `known_by`, an offer waits for this
+/// gateway to know its address: the answer names it, and nothing can be added later.
+pub async fn run(
+    conn: Connection,
+    events: mpsc::Sender<Event>,
+    located: watch::Receiver<Located>,
+    known_by: Instant,
+) {
     /// Long enough to find a path.
     const PATIENCE: Duration = Duration::from_secs(10);
 
-    let result = timeout(PATIENCE, talk(&conn, &events)).await;
+    let result = timeout(PATIENCE, talk(&conn, &events, located, known_by)).await;
     match result {
         Ok(Err(SessionError::Violation(violation))) => {
             conn.close(CLOSE_VIOLATION, violation.to_string().as_bytes());
@@ -66,7 +72,12 @@ pub async fn run(conn: Connection, events: mpsc::Sender<Event>) {
     }
 }
 
-async fn talk(conn: &Connection, events: &mpsc::Sender<Event>) -> Result<(), SessionError> {
+async fn talk(
+    conn: &Connection,
+    events: &mpsc::Sender<Event>,
+    mut located: watch::Receiver<Located>,
+    known_by: Instant,
+) -> Result<(), SessionError> {
     /// A greeting, an offer, and more addresses than most browsers have.
     const MAX_ASKS: usize = 10;
 
@@ -74,6 +85,14 @@ async fn talk(conn: &Connection, events: &mpsc::Sender<Event>) -> Result<(), Ses
     for _ in 0..MAX_ASKS {
         let body = read_control(&mut asks).await?;
         let ask = Ask::decode(&body).ok_or(Violation::Malformed)?;
+        if matches!(ask, Ask::Offer(..)) {
+            let is_known = timeout_at(known_by, located.wait_for(|l| l.public.is_some()));
+            tokio::select! {
+                biased;
+                _ = conn.closed() => return Ok(()),
+                _ = is_known => {}
+            }
+        }
         let (reply, answer) = oneshot::channel();
         let peer = peer_id(conn);
         let announced = matches!(ask, Ask::Announce { .. }).then(|| ask.clone());

@@ -72,6 +72,9 @@ const MAX_NAMED: usize = 16;
 /// How often gateways tell the publisher and their browsers what they know.
 const TELL: Duration = Duration::from_secs(30);
 
+/// How long a gateway that has just started may take to learn its address. A page gives up after six seconds.
+const FIND_ADDRESS: Duration = Duration::from_secs(3);
+
 pub struct Config {
     pub track: Track,
     /// Says how many browsers are served at once.
@@ -99,6 +102,7 @@ pub async fn run(
         Arc::new(UdpSocket::bind((config.bind.unwrap_or(Ipv4Addr::UNSPECIFIED), 0)).await?);
     let (for_quic, quic) = mpsc::channel(16);
     let (found, mut located) = watch::channel(Located::default());
+    let known_by = Instant::now() + FIND_ADDRESS;
     let mut tasks = JoinSet::new();
     let discovery = discovery::run(socket.clone(), quic, config.relays.clone(), found.clone());
     tasks.spawn(async move {
@@ -161,11 +165,18 @@ pub async fn run(
                 {
                     first.abort();
                 }
-                let introduction = introduction::run(connection, events.clone());
+                let introduction =
+                    introduction::run(connection, events.clone(), located.clone(), known_by);
                 introduced.push_back(introductions.spawn(introduction));
             }
             Some(_) = introductions.join_next() => {}
-            Some(event) = asked.recv() => gateway.handle(event, Instant::now()),
+            Some(event) = asked.recv() => {
+                // An offer that waited for the address comes at the same moment.
+                if located.has_changed().unwrap_or(false) {
+                    gateway.locate(*located.borrow_and_update());
+                }
+                gateway.handle(event, Instant::now());
+            }
             received = socket.recv_from(&mut buffer), if may_read => {
                 let mut received = received;
                 let now = Instant::now();

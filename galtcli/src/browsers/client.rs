@@ -24,7 +24,7 @@ pub struct Talk {
     /// The connection ends with it.
     pub endpoint: Endpoint,
     asks: SendStream,
-    answers: RecvStream,
+    pub answers: RecvStream,
 }
 
 impl Talk {

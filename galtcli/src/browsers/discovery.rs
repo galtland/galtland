@@ -19,9 +19,9 @@ use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, Watcher};
 use iroh_relay::defaults::DEFAULT_RELAY_QUIC_PORT;
 use iroh_relay::quic::QuicClient;
-use n0_future::StreamExt;
+use n0_future::{FuturesUnordered, StreamExt};
 use noq::udp::{RecvMeta, Transmit};
-use noq::{AsyncUdpSocket, UdpSender};
+use noq::{AsyncUdpSocket, Connection, UdpSender};
 use tokio::net::{UdpSocket, lookup_host};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
@@ -61,7 +61,8 @@ pub async fn run(
     relays: Relays,
     found: watch::Sender<Located>,
 ) -> anyhow::Result<()> {
-    const RETRY: Duration = Duration::from_secs(5);
+    /// Between a connection that ended and the next.
+    const PAUSE: Duration = Duration::from_secs(5);
 
     let shared = Shared { socket, packets };
     let runtime = Arc::new(noq::TokioRuntime);
@@ -71,28 +72,70 @@ pub async fn run(
     let endpoint =
         noq::Endpoint::new_with_abstract_socket(config, None, Box::new(shared), runtime)?;
     let client = QuicClient::new(endpoint, relays.tls_client()?);
-    while !found.is_closed() {
-        for host in relays.hosts() {
-            if let Err(error) = watch_address(&client, &host, &found).await {
-                debug!("{host} does not tell this gateway's address: {error:#}");
-            }
+    let hosts: Vec<String> = relays.hosts().collect();
+    while !found.is_closed() && !hosts.is_empty() {
+        let conn = reach(&client, &hosts).await;
+        tokio::select! {
+            // It has told one address by now, which counts even if it has ended since.
+            biased;
+            () = watch_address(&conn, &found) => {}
+            // The addresses do not end with it.
+            _ = conn.closed() => {}
         }
-        sleep(RETRY).await;
+        debug!("a relay does not tell this gateway's address any more");
+        sleep(PAUSE).await;
     }
     Ok(())
 }
 
-/// Reports the address for as long as the relay answers.
-async fn watch_address(
-    client: &QuicClient,
-    host: &str,
-    found: &watch::Sender<Located>,
-) -> anyhow::Result<()> {
-    const PATIENCE: Duration = Duration::from_secs(3);
+/// Connects to whichever relay is the first to tell the address. Browsers may be waiting for the address, so one lost packet or a relay that
+/// is gone must not hold up the others.
+async fn reach(client: &QuicClient, hosts: &[String]) -> Connection {
+    const FIRST_STAGGER: Duration = Duration::from_millis(500);
+    const LONGEST_STAGGER: Duration = Duration::from_secs(5);
 
-    let mut addrs = lookup_host((host, DEFAULT_RELAY_QUIC_PORT)).await?;
-    let addr = addrs.find(SocketAddr::is_ipv4).context("no IPv4 address")?;
-    let conn = timeout(PATIENCE, client.create_conn(addr, host)).await??;
+    let mut stagger = FIRST_STAGGER;
+    let mut attempts = FuturesUnordered::new();
+    for host in hosts.iter().cycle() {
+        attempts.push(connect(client, host));
+        let next = sleep(stagger);
+        tokio::pin!(next);
+        loop {
+            tokio::select! {
+                Some(attempt) = attempts.next() => match attempt {
+                    Ok(conn) => return conn,
+                    Err(error) => debug!("a relay does not tell this gateway's address: {error:#}"),
+                },
+                () = &mut next => break,
+            }
+        }
+        stagger = (stagger * 2).min(LONGEST_STAGGER);
+    }
+    std::future::pending().await
+}
+
+async fn connect(client: &QuicClient, host: &str) -> anyhow::Result<Connection> {
+    /// Includes looking up the name, which takes five seconds if a packet is lost.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    let connecting = async {
+        let mut addrs = lookup_host((host, DEFAULT_RELAY_QUIC_PORT)).await?;
+        let addr = addrs.find(SocketAddr::is_ipv4).context("no IPv4 address")?;
+        let conn = client.create_conn(addr, host).await?;
+        let mut observed = conn.observed_external_addr();
+        tokio::select! {
+            _ = observed.next() => {}
+            why = conn.closed() => return Err(why.into()),
+        }
+        Ok(conn)
+    };
+    timeout(PATIENCE, connecting)
+        .await
+        .context(host.to_owned())?
+}
+
+/// Reports the address for as long as the relay answers.
+async fn watch_address(conn: &Connection, found: &watch::Sender<Located>) {
     let mut observed = conn.observed_external_addr();
     while let Some(addr) = observed.next().await {
         let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
@@ -102,7 +145,6 @@ async fn watch_address(
             before != Some(addr)
         });
     }
-    anyhow::bail!("the connection ended")
 }
 
 /// Counts how often the relay is there again after it was gone, which takes half a minute to show.
