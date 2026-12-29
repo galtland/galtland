@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use galtcore::frame::{FRAME_HEADER_LEN, Frame, Position};
+use galtcore::frame::{FRAME_HEADER_LEN, Frame, Position, VerifiedHeader};
 use galtcore::id::Track;
 use galtcore::link::Candidate;
 use galtcore::receive::{FORWARD_AGE_US, GroupWindow, PartReader, Violation, clock_error_us};
@@ -291,6 +291,9 @@ impl Reader {
         if track != self.track.track {
             return Err(Violation::Malformed.into());
         }
+        let mut reader = PartReader::new(self.track, group, first);
+        let header = read_header(stream, &mut reader).await?;
+        // Only now is the group's number signed for. A false one would make this forget which parts came already.
         let resume = self.resume.filter(|(resumed, _)| *resumed == group);
         let start = resume.map_or(0, |(_, frame)| frame);
         let mut opened = Ok(());
@@ -301,7 +304,7 @@ impl Reader {
             debug!("ignoring a part of a group with a hole before it");
             return Ok(());
         }
-        let read = self.read_frames(stream, group, first).await;
+        let read = self.read_frames(stream, reader, header).await;
         let next = read.as_ref().ok().copied().flatten();
         self.window.send_modify(|window| window.pass(group, next));
         read?;
@@ -321,20 +324,15 @@ impl Reader {
         matches!(turn, Ok(Ok(window)) if window.turn(group, first) == Some(true))
     }
 
-    /// Reads and reports the frames of a part. Returns the number of the one after it, if the group has more.
+    /// Reads and reports the frames of a part, of which the first header is here. Returns the number of the one after it, if the group has more.
     async fn read_frames(
         &self,
         stream: &mut RecvStream,
-        group: u64,
-        first: u32,
+        mut reader: PartReader,
+        mut header: VerifiedHeader,
     ) -> Result<Option<u32>, SessionError> {
-        let mut reader = PartReader::new(self.track, group, first);
-        let mut next = Some(first);
-        while !reader.ended() {
-            let mut raw = [0; FRAME_HEADER_LEN];
-            read_exact(stream, &mut raw).await?;
-            let header = reader.accept_header(&raw, now_us())?;
-            // Only now is the length signed for, bounded and worth allocating.
+        loop {
+            // The length is signed for, bounded and worth allocating.
             let mut payload = vec![0; header.payload_len()];
             read_exact(stream, &mut payload).await?;
             let frame: Frame = header.with_payload(payload.into())?;
@@ -343,9 +341,20 @@ impl Reader {
                 flags,
                 ..
             } = frame.position();
-            next = (!flags.ends_group()).then_some(number + 1);
             report(&self.events, Event::Frame { id: self.id, frame }).await?;
+            if reader.ended() {
+                return Ok((!flags.ends_group()).then_some(number + 1));
+            }
+            header = read_header(stream, &mut reader).await?;
         }
-        Ok(next)
     }
+}
+
+async fn read_header(
+    stream: &mut RecvStream,
+    reader: &mut PartReader,
+) -> Result<VerifiedHeader, SessionError> {
+    let mut raw = [0; FRAME_HEADER_LEN];
+    read_exact(stream, &mut raw).await?;
+    Ok(reader.accept_header(&raw, now_us())?)
 }
