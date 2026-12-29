@@ -3,6 +3,7 @@
 //! Whether this machine kept up. A starved simulator produces numbers about itself.
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -10,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::limits::OWN_CGROUP;
 use crate::measure::quantile;
 
 #[derive(Clone, Debug, Serialize)]
@@ -20,22 +20,25 @@ pub struct HostReport {
     /// How late a thread that sleeps for a few milliseconds at a time woke up.
     pub wakeup_lag_p99_us: u64,
     pub wakeup_lag_max_us: u64,
-    /// Time this run's cgroup spent held back by its CPU quota.
-    pub throttled_us: Option<u64>,
+    /// In how many of the periods in which this run did something a CPU quota held it back.
+    pub throttled_pct: f64,
 }
 
 impl HostReport {
     /// Well below the delays being judged, which start at tens of milliseconds.
     const MAX_LAG_P99_US: u64 = 20_000;
+    /// A period is a tenth of a second. A quota that is large enough is met now and then.
+    const MAX_THROTTLED_PCT: f64 = 5.0;
 
     pub fn kept_up(&self) -> bool {
         self.wakeup_lag_p99_us <= Self::MAX_LAG_P99_US
+            && self.throttled_pct <= Self::MAX_THROTTLED_PCT
     }
 }
 
 pub struct HostProbe {
     load_before: String,
-    throttled_before: Option<u64>,
+    throttled_before: Vec<(u64, u64)>,
     stop: Arc<AtomicBool>,
     lags: JoinHandle<Vec<u64>>,
 }
@@ -59,7 +62,7 @@ impl HostProbe {
         });
         Self {
             load_before: load(),
-            throttled_before: throttled_us(),
+            throttled_before: throttled(),
             stop,
             lags,
         }
@@ -72,14 +75,18 @@ impl HostProbe {
             .join()
             .map_err(|_| anyhow::anyhow!("the host probe crashed"))?;
         lags.sort_unstable();
+        let throttled = throttled().into_iter().zip(self.throttled_before);
+        let throttled = throttled.map(|(after, before)| {
+            let periods = after.0.saturating_sub(before.0).max(1);
+            after.1.saturating_sub(before.1) as f64 * 100.0 / periods as f64
+        });
+        let throttled_pct = throttled.fold(0.0, f64::max);
         Ok(HostReport {
             load_before: self.load_before,
             load_after: load(),
             wakeup_lag_p99_us: quantile(&lags, 0.99).unwrap_or(u64::MAX),
             wakeup_lag_max_us: lags.last().copied().unwrap_or(u64::MAX),
-            throttled_us: throttled_us()
-                .zip(self.throttled_before)
-                .map(|(after, before)| after - before),
+            throttled_pct,
         })
     }
 }
@@ -91,14 +98,21 @@ fn load() -> String {
         .to_owned()
 }
 
-fn throttled_us() -> Option<u64> {
-    let cgroup = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = cgroup.trim().strip_prefix("0::")?;
-    // The quota is above.
-    let path = path.strip_suffix(OWN_CGROUP).unwrap_or(path);
-    let stat = fs::read_to_string(format!("/sys/fs/cgroup{path}/cpu.stat")).ok()?;
-    stat.lines()
-        .find_map(|line| line.strip_prefix("throttled_usec "))?
-        .parse()
-        .ok()
+/// In how many periods something ran, and in how many of those it was held back, for every cgroup from the top down to
+/// this one. The quota can be in any of them.
+fn throttled() -> Vec<(u64, u64)> {
+    let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let path = cgroup.trim().strip_prefix("0::/").unwrap_or_default();
+    let mut above: Vec<_> = Path::new(path).ancestors().collect();
+    above.reverse();
+    let counts = above.into_iter().map(|path| {
+        let path = Path::new("/sys/fs/cgroup").join(path).join("cpu.stat");
+        let stat = fs::read_to_string(path).unwrap_or_default();
+        let count = |name| {
+            let mut counts = stat.lines().filter_map(|line| line.strip_prefix(name));
+            counts.next().map_or(0, |count| count.parse().unwrap_or(0))
+        };
+        (count("nr_periods "), count("nr_throttled "))
+    });
+    counts.collect()
 }
