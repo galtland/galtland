@@ -27,6 +27,9 @@ pub const HEARTBEAT: Millis = 200;
 
 /// A parent that sent nothing at all for this long has vanished.
 pub const SILENT: Millis = 600;
+/// How long the connection to a silent parent is kept when that same peer is asked again. While there is one, a new one
+/// goes the same way, though the peer may be reached another way by now. After a short pause the old one goes on sooner.
+const HUNG: Millis = 900;
 /// A parent that brought no new frame for this long is of no use, whatever else it sends. Longer than it takes the
 /// child of a vanished node to recover, so that its own children stay with it.
 const STARVED: Millis = 1_200;
@@ -1220,6 +1223,20 @@ impl Swarm {
             }
         }
         self.ask_someone(needs_parent, now);
+        self.leave_hung(now);
+    }
+
+    fn leave_hung(&mut self, now: Millis) {
+        let Some(up) = &mut self.up else { return };
+        let Some(asked) = up.asking.as_ref().map(|asking| asking.link.peer) else {
+            return;
+        };
+        let is_hung = |parent: &Parent| parent.link.peer == asked && now > parent.link.heard + HUNG;
+        let parent = up.parent.take_if(|parent| is_hung(parent));
+        let former = up.former.take_if(|(former, _)| is_hung(former));
+        let hung = parent.into_iter().chain(former.map(|(former, _)| former));
+        self.actions
+            .extend(hung.map(|parent| Action::Leave(parent.link.session)));
     }
 
     /// The parent names this node to others, so it has to know where that is.

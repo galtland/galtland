@@ -80,10 +80,14 @@ messages on. Then both send, and the connection moves to the direct path. The ir
 - **Several direct paths.** Two nodes can often reach each other over IPv4, over IPv6 and through a VPN. All connections
   between them share the choice of one path. A node takes the direct one with the shortest round trip among those that
   are open when it chooses, and keeps it while iroh has it open on any of the connections. By its own rule iroh changes
-  for a gain of about 5 ms. A connection that did not have the new path yet could then end, up to 0.1.6. The price: a
-  path that dies in silence is kept until iroh gives it up on all of them. Its limit is 3 seconds without a sign of
-  life, and more on a path with a long round trip. A path that still carries a little, but too slowly, is kept too. The
-  node then looks for another parent, as with any parent that brings nothing.
+  for a gain of about 5 ms. A connection that did not have the new path yet could then end, up to 0.1.6. A path that
+  still carries a little, but too slowly, is kept too. The node then looks for another parent, as with any parent that
+  brings nothing.
+- **A path that dies in silence.** iroh gives it up after 3 seconds without a sign of life, and later if its round trip
+  is long. Until then it sends everything to that peer the same way, also the first packets of a new connection. So a
+  node that asks its silent parent again closes the old connection to it 0.9 seconds after the last sign of life, and
+  iroh then tries all addresses it knows. The parent, for its part, prefers any other direct path to one on which it
+  heard nothing for 0.4 seconds. Up to 0.1.7 neither did so, and viewers were without a picture for up to 8 seconds.
 - **Refused through a relay.** A node that was refused before there was a direct path keeps the connection for up to 1.5
   seconds, until there is one. iroh looks for a path to the same node only every 5 seconds, so without this the next
   requests to that node had no chance.

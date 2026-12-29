@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use galtcore::browser;
 use galtcore::id::{PeerId, RelayId};
 use galtcore::receive::Violation;
+use galtcore::swarm::SILENT;
 use galtcore::wire::{ALPN, MAX_CONTROL_LEN, Reach};
-use iroh::endpoint::transports::{PathSelection, PathSelectionContext, PathSelector};
+use iroh::endpoint::transports::{FourTuple, PathSelection, PathSelectionContext, PathSelector};
 use iroh::endpoint::{
-    Connection, Path, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
+    Connection, LocalTransportAddr, Path, QuicTransportConfig, ReadExactError, RecvStream,
+    SendStream, VarInt, presets,
 };
 use iroh::unstable_net_report::NetReport;
 use iroh::{Endpoint, TransportAddr, Watcher};
@@ -119,7 +122,7 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
 ///
 /// All connections to a peer share the choice. By default iroh changes it for 5 ms, also to a path that only one of them
 /// has. The others then have no chosen path for a round trip, and may use the relay, so [`stops_being_direct`] ends them.
-/// The price is that a path that dies in silence stays the choice until iroh gives it up.
+/// A path that dies in silence stays open for seconds, so one that is [`Quiet`] has to give way to another.
 #[derive(Debug)]
 struct Steady;
 
@@ -129,21 +132,82 @@ impl PathSelector for Steady {
         let open: Vec<_> = open
             .filter_map(|path| Some((path.stats()?.rtt, path)))
             .collect();
+        let quiet = Quiet::all();
+        let is_quiet = |path: &FourTuple| match path {
+            FourTuple::Ip { remote, local } => quiet.values().any(|way| *way == (*remote, *local)),
+            _ => false,
+        };
         let mut choice = PathSelection::none();
         let stays = open.iter().any(|(_, path)| {
             let path = path.network_path();
-            path.is_ip() && Some(path) == context.current()
+            path.is_ip() && Some(path) == context.current() && !is_quiet(path)
         });
         // An empty choice leaves everything as it is.
         if !stays {
-            let best = open
-                .iter()
-                .min_by_key(|(rtt, path)| (!path.network_path().is_ip(), *rtt));
+            let best = open.iter().min_by_key(|(rtt, path)| {
+                let path = path.network_path();
+                (!path.is_ip(), is_quiet(path), *rtt)
+            });
             if let Some((_, path)) = best {
                 choice.set(path);
             }
         }
         choice
+    }
+}
+
+/// The address of a peer and the one of this node that a direct path is between. A node with two networks is reached at
+/// two addresses, and may see the same address of a peer from both.
+type Way = (SocketAddr, Option<IpAddr>);
+
+/// Notices when nothing comes over the direct path of a connection any more, until it is dropped. If the peer comes back
+/// another way, that is the one to use at once: the peer has given up the old connection, and cannot say so.
+#[derive(Default)]
+pub struct Quiet {
+    id: Option<usize>,
+    /// Datagrams that came, and when the last of them was noticed.
+    heard: Option<(u64, Instant)>,
+}
+
+impl Quiet {
+    /// The quiet ones, by connection.
+    fn all() -> MutexGuard<'static, BTreeMap<usize, Way>> {
+        static ALL: Mutex<BTreeMap<usize, Way>> = Mutex::new(BTreeMap::new());
+        ALL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// To be called with every heartbeat, which the peer confirms.
+    pub fn look(&mut self, conn: &Connection) {
+        /// Before a peer gives up a silent connection.
+        const QUIET: Duration = Duration::from_millis(SILENT * 2 / 3);
+
+        let paths = conn.paths();
+        let Some(path) = paths.iter().find(carries_directly) else {
+            return;
+        };
+        let (datagrams, now) = (path.stats().udp_rx.datagrams, Instant::now());
+        let before = self.heard.filter(|(before, _)| *before == datagrams);
+        let (_, since) = *self.heard.insert(before.unwrap_or((datagrams, now)));
+        let (TransportAddr::Ip(remote), LocalTransportAddr::Ip(local)) =
+            (path.remote_addr(), path.local_addr())
+        else {
+            return;
+        };
+        let id = conn.stable_id();
+        self.id = Some(id);
+        if now >= since + QUIET {
+            Self::all().insert(id, (*remote, *local));
+        } else {
+            Self::all().remove(&id);
+        }
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            Self::all().remove(&id);
+        }
     }
 }
 

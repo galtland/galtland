@@ -1231,6 +1231,47 @@ fn a_node_with_a_new_network_asks_its_parent_first() {
     }
 }
 
+/// While the old connection to a peer is there, a new one goes the same way, which may be dead.
+#[test]
+fn a_silent_parent_is_left_when_it_is_asked_again() {
+    let root = Candidate {
+        peer: peer(ROOT),
+        relay: None,
+        addrs: vec![addr()],
+    };
+    let mut node = Swarm::new(peer(1), Some(root), 0, 0);
+    let actions = node.poll(1);
+    let [Action::Connect { session: old, .. }] = actions[..] else {
+        panic!("{actions:?}");
+    };
+    let accepted = Notice {
+        kind: NoticeKind::Accepted,
+        path: vec![peer(ROOT)],
+        candidates: Vec::new(),
+        complete_us: 0,
+        clock_us: 0,
+    };
+    assert_eq!(node.notice(old, accepted, 10), Ok(()));
+    node.frame(old, Some(10), 10);
+    let mut asked_at = None;
+    let mut left_at = Vec::new();
+    for now in 11..2_000 {
+        for action in node.poll(now) {
+            match action {
+                Action::Connect { ask, .. } if ask.want == Want::Stream => {
+                    asked_at.get_or_insert(now);
+                }
+                Action::Leave(session) if session == old => left_at.push(now),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        (asked_at, left_at),
+        (Some(10 + SILENT + 1), vec![10 + HUNG + 1])
+    );
+}
+
 /// Relays may take longer to say where a node is than it takes to find a parent.
 #[test]
 fn a_node_that_is_located_late_can_still_be_found() {

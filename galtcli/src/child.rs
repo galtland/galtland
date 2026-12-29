@@ -25,8 +25,9 @@ use tracing::debug;
 use crate::cache::{GroupFrames, LiveCache};
 use crate::line::{Line, Owed};
 use crate::net::{
-    CLOSE_DONE, CLOSE_VIOLATION, SETUP_TIMEOUT, SessionError, becomes_direct, direct_addr, now_us,
-    peer_id, read_control, stops_being_direct, unexpected_bi, unexpected_uni, write_control,
+    CLOSE_DONE, CLOSE_VIOLATION, Quiet, SETUP_TIMEOUT, SessionError, becomes_direct, direct_addr,
+    now_us, peer_id, read_control, stops_being_direct, unexpected_bi, unexpected_uni,
+    write_control,
 };
 use crate::node::Event;
 use crate::setups::Setup;
@@ -169,6 +170,7 @@ async fn talk(
     let mut serving = pin!(None);
     let mut is_dismissed = false;
     let mut received = 0;
+    let mut quiet = Quiet::default();
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -207,6 +209,7 @@ async fn talk(
             },
             error = &mut requests => return Err(error),
             _ = heartbeat.tick(), if place.is_none() => {
+                quiet.look(conn);
                 // It confirms every heartbeat, if nothing else.
                 let datagrams = conn.stats().udp_rx.datagrams;
                 if datagrams != received {
@@ -292,13 +295,15 @@ async fn serve(
 async fn report(conn: &Connection, line: &Arc<Line>, owed: &Owed) {
     let mut copy = line.begin();
     let mut ticks = interval(Duration::from_millis(100));
+    let (mut heard, mut arrived) = (0, 0);
     loop {
         ticks.tick().await;
-        let sent = conn.stats();
-        copy.report(
-            owed.oldest(),
-            sent.udp_tx.bytes.saturating_sub(sent.lost_bytes),
-        );
+        let stats = conn.stats();
+        // What was sent since the child was last heard counts as lost only when it is heard again.
+        if mem::replace(&mut heard, stats.udp_rx.datagrams) != stats.udp_rx.datagrams {
+            arrived = stats.udp_tx.bytes.saturating_sub(stats.lost_bytes);
+        }
+        copy.report(owed.oldest(), arrived);
     }
 }
 
