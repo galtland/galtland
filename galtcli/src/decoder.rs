@@ -143,6 +143,8 @@ fn filter() -> anyhow::Result<BpfProgram> {
     let refused = [
         // Sockets lead to the network, and to programs that do things for the user, such as the session bus.
         libc::SYS_socket,
+        // One of a pair can send to a named one as well.
+        libc::SYS_socketpair,
         libc::SYS_io_uring_setup,
         // Changes to files without opening them.
         libc::SYS_truncate,

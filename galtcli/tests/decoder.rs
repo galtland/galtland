@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::fs::{PermissionsExt, chown, symlink};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::{env, process};
@@ -63,6 +63,10 @@ const ATTEMPTS: &[Attempt] = &[
         TcpStream::connect(("127.0.0.1", at.port)).map(drop)
     }),
     ("send packets", |_| UdpSocket::bind("127.0.0.1:0").map(drop)),
+    ("send to a program", |at| {
+        let (socket, _other) = UnixDatagram::pair()?;
+        socket.send_to(b"!", at.dir.join("log")).map(drop)
+    }),
     ("signal a program", |_| {
         Ok(kill_process(
             getppid().ok_or(ErrorKind::NotFound)?,
@@ -131,6 +135,7 @@ fn main() -> anyhow::Result<()> {
     furnish(&free)?;
     furnish(&locked)?;
     let _buses = [&free, &locked].map(|dir| UnixListener::bind(dir.join("bus")));
+    let _logs = [&free, &locked].map(|dir| UnixDatagram::bind(dir.join("log")));
     let port = TcpListener::bind("127.0.0.1:0")?;
     let at = |dir: PathBuf| -> io::Result<Place> {
         // Unlike the first one, the second stays open in whatever this starts.
