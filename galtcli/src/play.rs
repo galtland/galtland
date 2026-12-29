@@ -18,7 +18,7 @@ use galtcore::playout::{Clock, Next, Playout, Take};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Notify;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::info;
 
 use crate::decoder;
@@ -82,7 +82,11 @@ pub async fn check() -> anyhow::Result<()> {
 /// Shows what is in the queue until that is closed and played, or until the user closes the window. `played` sees what
 /// goes to the player.
 pub async fn run(queue: &Queue, mut played: impl FnMut(Position, &Media)) -> anyhow::Result<()> {
+    /// Between two windows, or a publisher could have programs started all the time.
+    const PAUSE: Duration = Duration::from_secs(1);
+
     let mut window: Option<Window> = None;
+    let mut may_open = Instant::now();
     let mut can_decode = false;
     loop {
         let next = tokio::select! {
@@ -101,6 +105,10 @@ pub async fn run(queue: &Queue, mut played: impl FnMut(Position, &Media)) -> any
                 .as_ref()
                 .is_none_or(|window| window.config != *config)
             {
+                // Ends the old one first.
+                drop(window.take());
+                sleep_until(may_open).await;
+                may_open = Instant::now() + PAUSE;
                 window = Some(Window::open(config.clone())?);
             }
         }
