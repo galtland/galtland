@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use galtcore::id::{BroadcastId, ChannelKey};
 use iroh::SecretKey;
+use tracing::warn;
 
 use crate::net::now_us;
 
@@ -47,14 +48,14 @@ pub fn open(key_file: Option<&Path>) -> anyhow::Result<(ChannelKey, BroadcastId)
             BroadcastId(now_us()),
         ));
     };
-    // Two publishers that begin at once must not take the same id. The other files are replaced, so none of them will do.
-    let lock_file = key_file.with_added_extension("lock");
-    let mut options = OpenOptions::new();
-    let lock = options.write(true).create(true).truncate(false).mode(0o600);
-    let lock = lock
-        .open(&lock_file)
-        .with_context(|| at("open", &lock_file))?;
-    lock.lock().with_context(|| at("lock", &lock_file))?;
+    // Two publishers that begin at once must not take the same id. The files are replaced, and any other name could be
+    // that of a key. Some file systems cannot lock a folder, and some users cannot read it.
+    let folder = folder_of(key_file);
+    let lock = File::open(folder).and_then(|folder| folder.lock().map(|()| folder));
+    if let Err(error) = &lock {
+        let folder = folder.display();
+        warn!("never start two streams of one channel at once: could not lock {folder}: {error}");
+    }
 
     let secret: [u8; 32] = match fs::read(key_file) {
         Ok(secret) => {
@@ -100,8 +101,9 @@ pub fn open(key_file: Option<&Path>) -> anyhow::Result<(ChannelKey, BroadcastId)
     };
     let broadcast = BroadcastId::next(now_us(), last);
     let id = broadcast.0.to_string();
-    let new = format!("{}-{}.new", std::process::id(), now_us());
-    let new_file = last_file.with_added_extension(new);
+    // Short, since the name of the key may be as long as names can be.
+    let new_file = format!(".galt-{}-{}.new", std::process::id(), now_us());
+    let new_file = last_file.with_file_name(new_file);
     write_new(&new_file, id.as_bytes())
         .with_context(|| at("write the broadcast id to", &new_file))?;
     if let Err(error) = fs::rename(&new_file, &last_file) {
@@ -132,12 +134,15 @@ fn write_new(file: &Path, content: &[u8]) -> io::Result<()> {
     written
 }
 
+fn folder_of(file: &Path) -> &Path {
+    let folder = file.parent();
+    let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
+    folder.unwrap_or(Path::new("."))
+}
+
 /// Waits until the name of this file or folder is on the disk, which is in the folder around it.
 fn keep_name(file: &Path) -> anyhow::Result<()> {
-    let folder = file
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty());
-    let folder = folder.unwrap_or(Path::new("."));
+    let folder = folder_of(file);
     match File::open(folder).and_then(|folder| folder.sync_all()) {
         // Some file systems have no such thing, and some folders above are not for this user to read.
         Err(error)
@@ -166,17 +171,20 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("galt-channel-{}-{}", std::process::id(), now_us()));
         fs::create_dir(&dir)?;
-        let file = dir.join("key");
+        // As long as it can be with the file beside it.
+        let name = "k".repeat(255 - ".broadcast".len());
+        let file = dir.join(&name);
+        let last_file = dir.join(name + ".broadcast");
         let (first_key, first) = open(Some(&file))?;
         assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
         // As if the clock had been far ahead during an earlier run.
         let ahead = first.0 + 1_000_000_000_000;
-        fs::write(dir.join("key.broadcast"), ahead.to_string())?;
+        fs::write(&last_file, ahead.to_string())?;
         let (second_key, second) = open(Some(&file))?;
         assert_eq!(first_key.id(), second_key.id());
         assert_eq!(second, BroadcastId(ahead + 1));
-        // The key, the last id and the lock.
-        assert_eq!(fs::read_dir(&dir)?.count(), 3);
+        // The key and the last id.
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
         // Whoever begins at the same time gets another id.
         let ids = std::thread::scope(|scope| {
             let begin = || open(Some(&file)).map(|(_, id)| id.0);
@@ -184,7 +192,7 @@ mod tests {
             begun.map(|one| one.join().expect("no panic").expect("an id"))
         });
         assert_eq!(BTreeSet::from(ids).len(), ids.len());
-        let last: u64 = fs::read_to_string(dir.join("key.broadcast"))?.parse()?;
+        let last: u64 = fs::read_to_string(&last_file)?.parse()?;
         assert_eq!(ids.into_iter().max(), Some(last));
         fs::write(&file, [0; 32])?;
         assert!(open(Some(&file)).is_err());
