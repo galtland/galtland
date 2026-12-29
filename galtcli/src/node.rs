@@ -158,9 +158,9 @@ pub async fn run(
     let mut last: Option<(u64, Instant)> = None;
     let relays = node.relays.clone();
     let mut home = pin!(relays.keep_home(endpoint));
+    node.locate();
     loop {
-        node.locate();
-        needs_relay &= home_relay(endpoint).is_none();
+        needs_relay = needs_relay && home_relay(endpoint).is_none();
         if needs_relay && node.started.elapsed() > NO_RELAY {
             needs_relay = false;
             // A publisher heard it before the link was made.
@@ -208,8 +208,8 @@ pub async fn run(
                 node.welcome(incoming);
             }
             Some(_) = node.tasks.join_next() => {}
-            Ok(_) = addrs.updated() => {}
-            Ok(_) = reports.updated() => {}
+            Ok(_) = addrs.updated() => node.locate(),
+            Ok(_) = reports.updated() => node.locate(),
             () = &mut home => {}
             _ = ticks.tick() => node.look_at_line(),
             () = updates.finished(), if is_publisher => break,
