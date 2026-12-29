@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A publisher that viewers can reach in two ways, each of which dies in silence for a while.
+//! A publisher that viewers can reach in two ways, each of which dies in silence for a while, and then both for a moment.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -32,13 +32,15 @@ const FAST: Link = Link {
 /// How long a way is dead, and how long both are there before that.
 const DEAD: Duration = Duration::from_secs(8);
 const ALIVE: Duration = Duration::from_secs(12);
+/// How long both are dead at the end, as when a line has a hiccup.
+const PAUSE: Duration = Duration::from_millis(1_500);
 /// As after a change of networks.
 const MAX_GAP_US: u64 = 3_000_000;
 
 /// What the viewers noticed when a way died.
 #[derive(Debug, Serialize)]
 struct Death {
-    is_fast: bool,
+    way: &'static str,
     gaps_ms: Vec<u64>,
     /// The same while both ways were there before it.
     gaps_before_ms: Vec<u64>,
@@ -46,6 +48,7 @@ struct Death {
 
 pub async fn run(galt: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     const ROUNDS: usize = 3;
+    const WAYS: [(&str, &str, Link); 2] = [("fast", SECOND_IFACE, FAST), ("slow", IFACE, SLOW)];
 
     let network = Network::new().await?;
     let relay = Relay::start(&network, "relay", 10, dir).await?;
@@ -67,20 +70,32 @@ pub async fn run(galt: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     }
     sleep(ALIVE).await;
     let begun = now_us();
-    let mut spans: Vec<(bool, Range<u64>, Range<u64>)> = Vec::new();
+    let mut spans: Vec<(&str, Range<u64>, Range<u64>)> = Vec::new();
     for _ in 0..ROUNDS {
-        for (is_fast, iface, link) in [(true, SECOND_IFACE, FAST), (false, IFACE, SLOW)] {
+        for (way, iface, link) in WAYS {
             let before = now_us();
             sleep(ALIVE).await;
             let died = now_us();
             silence_way(&publisher.device, iface).await?;
             sleep(DEAD).await;
             restore_way(&publisher.device, iface, link).await?;
-            spans.push((is_fast, before..died, died..now_us()));
+            spans.push((way, before..died, died..now_us()));
         }
     }
+    // Nobody can have all of the stream in time after a hiccup.
+    let window = begun..now_us();
+    let before = now_us();
     sleep(ALIVE).await;
-    let window = begun..now_us() - 5_000_000;
+    let died = now_us();
+    for (_, iface, _) in WAYS {
+        silence_way(&publisher.device, iface).await?;
+    }
+    sleep(PAUSE).await;
+    for (_, iface, link) in WAYS {
+        restore_way(&publisher.device, iface, link).await?;
+    }
+    sleep(ALIVE).await;
+    spans.push(("both", before..died, died..now_us()));
     publisher.stop().await?;
     let mut logs = Vec::new();
     for viewer in &mut viewers {
@@ -94,8 +109,8 @@ pub async fn run(galt: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     };
     let deaths: Vec<Death> = spans
         .iter()
-        .map(|(is_fast, before, after)| Death {
-            is_fast: *is_fast,
+        .map(|(way, before, after)| Death {
+            way,
             gaps_ms: gaps(after),
             gaps_before_ms: gaps(before),
         })
