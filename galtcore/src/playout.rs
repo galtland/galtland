@@ -70,9 +70,18 @@ impl Playout {
         if self.next.is_none() && position.frame == 0 {
             self.next = Some(at);
         }
-        // Late, or more than a player that keeps up would leave here.
-        if self.next.is_none_or(|next| at < next) || self.bytes + payload.len() > self.max_bytes {
+        if self.next.is_none_or(|next| at < next) {
             return;
+        }
+        // More than a player that keeps up would leave here, or a frame is missing. What waits behind that can only be
+        // played once a later group begins.
+        if self.bytes + payload.len() > self.max_bytes {
+            if position.frame == 0 {
+                self.skip_to(position.group);
+            }
+            if self.bytes + payload.len() > self.max_bytes {
+                return;
+            }
         }
         let group = self.groups.entry(position.group).or_insert_with(|| Group {
             frames: BTreeMap::new(),
@@ -264,6 +273,20 @@ mod tests {
             push(&mut playout, 1, frame, LARGE, now);
         }
         assert!(playout.bytes <= MAX_BYTES);
+    }
+
+    #[test]
+    fn a_hole_in_a_group_that_fills_the_memory_ends_with_the_next_one() {
+        let (mut playout, now) = (Playout::new(100), 0);
+        push(&mut playout, 1, 0, 10, now);
+        for frame in 2..=LAST {
+            push(&mut playout, 1, frame, 20, now);
+        }
+        assert_eq!(taken(&mut playout, now), [(1, 0, true)]);
+        push(&mut playout, 2, 0, 30, now);
+        push(&mut playout, 2, 1, 20, now);
+        assert_eq!(taken(&mut playout, now), [(2, 0, false), (2, 1, true)]);
+        assert_eq!(playout.bytes, 0);
     }
 
     #[test]
