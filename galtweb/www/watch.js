@@ -128,7 +128,7 @@ export async function watch(link, { relays, stun }, changed, clock = Date.now) {
     answer?.catch(() => {});
     const named = await greeting;
     // A gateway that has just begun knows none.
-    if (named.length) helpers = named;
+    if (named.length && connections.has(id)) helpers = named;
     if (!state.greet(id, talk, clock())) return run();
     if (!answer) {
       pc.setConfiguration(ask(helpers));
