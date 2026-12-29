@@ -122,7 +122,12 @@ impl Limit {
         let mut wait: f64 = 0.0;
         for (place, rate) in limits.into_iter().flatten() {
             let over = taken[place].at(rate, now) + amount.min(rate.burst) - rate.burst;
-            wait = wait.max(over / rate.per_second);
+            let is_closed = rate.burst == 0.0 && rate.per_second == 0.0;
+            wait = wait.max(if is_closed {
+                f64::INFINITY
+            } else {
+                over / rate.per_second
+            });
         }
         // Less than the clock can tell.
         if wait > 1e-6 {
@@ -236,6 +241,16 @@ mod tests {
         // Larger than any burst, so that it would never fit.
         assert!(take(4, 1_000.0, after(3_000)).is_ok());
         assert!(take(4, 1.0, after(3_001)).is_err());
+    }
+
+    #[test]
+    fn a_limit_of_nothing_lets_nothing_through() {
+        let nothing = Rate {
+            burst: 0.0,
+            per_second: 0.0,
+        };
+        let limit = Limit::new(nothing, nothing);
+        assert_eq!(limit.take(ip(1), 1), Err(Duration::MAX));
     }
 
     #[test]

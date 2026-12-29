@@ -59,9 +59,11 @@ impl Summary {
             .groups
             .first_key_value()
             .zip(self.groups.last_key_value());
-        let span = ends.map_or(0, |((first, _), (last, _))| last - first + 1);
-        let missing = span - self.groups.len() as u64;
-        known + missing * known / (self.groups.len() as u64).max(1)
+        // The publisher chooses the numbers, so they may be as far apart as they like.
+        let span = ends.map_or(0, |((first, _), (last, _))| u128::from(last - first) + 1);
+        let groups = self.groups.len() as u128;
+        let missing = (span - groups) * u128::from(known) / groups.max(1);
+        known.saturating_add(u64::try_from(missing).unwrap_or(u64::MAX))
     }
 }
 
@@ -125,5 +127,20 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("longest gap: 6.10 s"), "{text}");
+    }
+
+    #[test]
+    fn a_publisher_may_skip_nearly_all_numbers() {
+        let mut summary = Summary::default();
+        for group in [0, u64::MAX] {
+            let position = Position {
+                group,
+                frame: 1,
+                timestamp_us: 0,
+                flags: Flags::NONE,
+            };
+            summary.frame(position, 0);
+        }
+        assert_eq!(summary.expected(), u64::MAX);
     }
 }

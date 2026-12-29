@@ -27,6 +27,7 @@ use std::time::Instant;
 use ::http::HeaderValue;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use iroh::RelayUrl;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
@@ -211,7 +212,8 @@ fn policy(settings: &serde_json::Value) -> anyhow::Result<HeaderValue> {
     let mut connect = String::from("'self'");
     let relays = settings["relays"].as_array().into_iter().flatten();
     for relay in relays.filter_map(|relay| relay.as_str()) {
-        let origin = relay.trim_end_matches('/');
+        // With a path, only that very path would be allowed.
+        let origin = relay.parse::<RelayUrl>()?.origin().ascii_serialization();
         connect += &format!(" {origin} {}", origin.replacen("http", "ws", 1));
     }
     let policy = format!(

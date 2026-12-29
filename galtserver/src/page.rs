@@ -68,6 +68,7 @@ impl Page {
                 Some("css") => "text/css; charset=utf-8",
                 Some("js") => "text/javascript; charset=utf-8",
                 Some("wasm") => "application/wasm",
+                Some("svg") => "image/svg+xml",
                 _ => continue,
             };
             let name = path.file_name().and_then(|name| name.to_str());

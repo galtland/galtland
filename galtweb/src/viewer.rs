@@ -433,7 +433,7 @@ impl Viewer {
                 let peer = self.leave(id)?.peer;
                 self.find(peer)?.barred = Some(violation);
                 // Do not wait to notice that nothing comes any more.
-                self.timely_us = self.timely_us.min(now_us - STALLED_US);
+                self.timely_us = self.timely_us.min(now_us.saturating_sub(STALLED_US));
                 self.attempted_us = 0;
                 return None;
             }
