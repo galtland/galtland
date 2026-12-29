@@ -9,6 +9,7 @@ use galtcore::browser;
 use galtcore::id::{PeerId, RelayId};
 use galtcore::receive::Violation;
 use galtcore::wire::{ALPN, MAX_CONTROL_LEN, Reach};
+use iroh::endpoint::transports::{PathSelection, PathSelectionContext, PathSelector};
 use iroh::endpoint::{
     Connection, Path, QuicTransportConfig, ReadExactError, RecvStream, SendStream, VarInt, presets,
 };
@@ -105,12 +106,45 @@ pub async fn bind(config: NetConfig) -> anyhow::Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .alpns(alpns)
         .transport_config(transport)
+        .path_selector(Arc::new(Steady))
         .relay_mode(relays.mode())
         .ca_tls_config(relays.tls());
     if let Some(addr) = bind {
         builder = builder.clear_ip_transports().bind_addr(addr)?;
     }
     builder.bind().await.context("could not open a socket")
+}
+
+/// Stays with a direct path to a peer while a connection has it open, though another may be a little faster.
+///
+/// All connections to a peer share the choice. By default iroh changes it for 5 ms, also to a path that only one of them
+/// has. The others then have no chosen path for a round trip, and may use the relay, so [`stops_being_direct`] ends them.
+/// The price is that a path that dies in silence stays the choice until iroh gives it up.
+#[derive(Debug)]
+struct Steady;
+
+impl PathSelector for Steady {
+    fn select(&self, context: &PathSelectionContext<'_>) -> PathSelection {
+        let open = context.paths();
+        let open: Vec<_> = open
+            .filter_map(|path| Some((path.stats()?.rtt, path)))
+            .collect();
+        let mut choice = PathSelection::none();
+        let stays = open.iter().any(|(_, path)| {
+            let path = path.network_path();
+            path.is_ip() && Some(path) == context.current()
+        });
+        // An empty choice leaves everything as it is.
+        if !stays {
+            let best = open
+                .iter()
+                .min_by_key(|(rtt, path)| (!path.network_path().is_ip(), *rtt));
+            if let Some((_, path)) = best {
+                choice.set(path);
+            }
+        }
+        choice
+    }
 }
 
 pub fn peer_id(conn: &Connection) -> PeerId {

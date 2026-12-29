@@ -68,14 +68,22 @@ messages on. Then both send, and the connection moves to the direct path. The ir
 - **A relay that is gone.** With a list of its own, a node asks for another one at all relays in that list, since the
   other may have moved. When its own relay is gone for a second, it has iroh measure all of them again and moves to the
   best. By itself iroh does that only every half minute.
-- **No media through relays.** Over a relayed connection a node only asks whether there is a slot, which reserves
+- **Media only over direct paths.** Over a relayed connection a node only asks whether there is a slot, which reserves
   nothing. It asks for the stream once the path is direct. The parent waits for the direct path as well before it
-  sends, and either side ends the session when it no longer is. A standby counts once its path is direct.
+  sends, and either side ends the session once it sees that the path is no longer direct. What waits to be sent at that
+  moment can still go through the relay, encrypted as everything is. A standby counts once its path is direct.
 - **Reach.** A node learns from the relays how others see it. It is **open** if its public address is its own,
   **confined** if its router uses another port for each destination (symmetric NAT), and **usual** otherwise. A confined
   node can have a direct path only to an open one. Nodes do not refer it to others, and it serves nobody.
 - **Asking early.** Finding all this out takes 3 seconds if one of the relays is slow. A node waits 0.7 seconds for it
   and then asks for the stream. What it learns later it tells its parent, which names it to others.
+- **Several direct paths.** Two nodes can often reach each other over IPv4, over IPv6 and through a VPN. All connections
+  between them share the choice of one path. A node takes the direct one with the shortest round trip among those that
+  are open when it chooses, and keeps it while iroh has it open on any of the connections. By its own rule iroh changes
+  for a gain of about 5 ms. A connection that did not have the new path yet could then end, up to 0.1.6. The price: a
+  path that dies in silence is kept until iroh gives it up on all of them. Its limit is 3 seconds without a sign of
+  life, and more on a path with a long round trip. A path that still carries a little, but too slowly, is kept too. The
+  node then looks for another parent, as with any parent that brings nothing.
 - **Refused through a relay.** A node that was refused before there was a direct path keeps the connection for up to 1.5
   seconds, until there is one. iroh looks for a path to the same node only every 5 seconds, so without this the next
   requests to that node had no chance.
@@ -314,7 +322,7 @@ ran before video was added, and were not repeated.
 | `nat`: 20 viewers behind routers | All that can reach some node directly get the full stream | 20 of 20 | 20 of 20 | yes |
 | `nat` | 95% of all frames within 2 s | 0.97 s | 1.03 s | yes |
 | `nat`: a node with 2 or more children goes silent | No node below it has a gap over 2 s | 1.54 s | 1.57 s | yes |
-| `nat` and `phone` | [No media through a relay](#what-the-relays-carried) | none | none | yes |
+| `nat` and `phone` | [What the relays carry](#what-the-relays-carried) stays below what a stream would need | in all runs | in all runs | yes |
 | `phone`: 6 of the 20 are phones | All get the full stream | 20 of 20 | 20 of 20 | yes |
 | `phone` | 95% of all frames within 2 s | 1.13 s | 1.14 s | yes |
 | `phone`: a viewer that shares nothing | Receives at most 1.15 times the payload | 1.105 | 1.119 | yes |
@@ -437,13 +445,15 @@ cost 24 to 39 kB on average, for the handshake and for finding a path, and up to
 stays open for a minute. That is the same amount in both directions. Before video was added it was 22 to 30 kB, and 309
 kB in the busiest second. Since then a refused viewer keeps its connection longer to find a path.
 
-The requirement is that no media goes through a relay. The simulator takes it as broken if the relays carry as much as
-one copy of the stream in any second from the start of the window, or in all 1% of the media that viewers received. Two
+The requirement is that no node sends media over a relayed path. Only what already waits when a direct path is lost can
+still go that way, encrypted. The simulator cannot tell it from introductions. It takes the requirement as broken if the
+relays carry as much as one copy of the stream in any second from the start of the window, or in all 1% of the media
+that viewers received. So it would not notice a short burst. Two
 earlier limits, set before those costs were known, were too low: 2.5 MB in all, and 30 kB for each connection. A build
 that does send media over relays fails the check, with 592 kB in the busiest second and 10.7 MB in all. So the check has
 little room on either side: 400 kB in the busiest second of `nat` 3 were connections only, and `phone` 3 came to 0.91%
 of the media. A development run in which six phones changed networks failed the check with 1.01%, at 300 kB in its
-busiest second. What rules out media on a relayed path is that both sides refuse it, which has tests of its own.
+busiest second. What keeps media off a relayed path is that both sides refuse it. That has tests of its own.
 
 ### Phones
 
