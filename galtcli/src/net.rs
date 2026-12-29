@@ -232,10 +232,11 @@ fn uptime_us() -> u64 {
     now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1_000
 }
 
-/// The peer's address, if packets can go straight to it.
+/// The peer's address, if packets go straight to it. Other paths that are open may be on trial, or on their way out.
 pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
     let paths = conn.paths();
-    paths.iter().find_map(|path| match path.remote_addr() {
+    let mut paths = paths.iter().filter(carries_directly);
+    paths.find_map(|path| match path.remote_addr() {
         TransportAddr::Ip(addr) => Some(*addr),
         _ => None,
     })
