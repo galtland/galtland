@@ -85,9 +85,13 @@ messages on. Then both send, and the connection moves to the direct path. The ir
   brings nothing.
 - **A path that dies in silence.** iroh gives it up after 3 seconds without a sign of life, and later if its round trip
   is long. Until then it sends everything to that peer the same way, also the first packets of a new connection. So a
-  node that asks its silent parent again closes the old connection to it 0.9 seconds after the last sign of life, and
-  iroh then tries all addresses it knows. The parent, for its part, prefers any other direct path to one on which it
-  heard nothing for 0.4 seconds. Up to 0.1.7 neither did so, and viewers were without a picture for up to 8 seconds.
+  node that asks its silent parent again, and has no answer 0.9 seconds after the last sign of life, closes the old
+  connection to it. Once the last connection to a peer is closed, iroh tries all addresses it knows. The price: if there
+  is no other path, and the old one comes back a moment later, the node has to set up a new connection first. The
+  parent, for its part, looks with every heartbeat whether something came. When iroh next asks it to choose, it prefers
+  any other direct path to one on which no connection heard anything for 0.4 seconds. It can be wrong for a heartbeat
+  when a connection on that path has just begun or ended. Up to 0.1.7 neither did so, and in the scenario `ways` nothing
+  reached the viewers for up to 8 seconds.
 - **Refused through a relay.** A node that was refused before there was a direct path keeps the connection for up to 1.5
   seconds, until there is one. iroh looks for a path to the same node only every 5 seconds, so without this the next
   requests to that node had no chance.
@@ -155,10 +159,11 @@ Every node applies these rules on its own. Nobody sees the whole tree.
 - **Standbys.** A node keeps two other nodes connected that have a free slot. They do not depend on each other, on its
   parent (unless that is the publisher) or on the node itself. A node that shares nothing asks four others at a time for
   them, and then pauses, for 2 seconds at first and up to 32. In a full tree the search would never end otherwise, since
-  each refusal names more nodes to ask. All others ask eight, rest, and go on where they stopped. They rest for half a
-  second at first and up to 8, or up to 2 while they have no standby. Losing a parent or a standby ends the rest. To
-  start again from the publisher after a rest does harm: the slots near it are taken first, so the search never gets to
-  the free ones.
+  each refusal names more nodes to ask. All others ask eight, rest, and go on where they stopped. Such a rest takes half
+  a second at first and up to 8, or up to 2 while they have no standby. Losing a parent or a standby ends the rest, and
+  so does a refusal from the last standby. Whoever has asked all that were named starts again from the publisher after a
+  pause. To start again from the publisher after a rest does harm: the slots near it are taken first, so the search
+  never gets to the free ones.
 - **Switching.** A node leaves a parent that has sent nothing for 0.6 seconds. One that is there but brings no new frame
   is left after 0.7 seconds if it is a child of the publisher, which always has the stream, and otherwise 1.2 seconds
   after it first says that it has more than the node. A parent that has nothing new either is itself looking for one.
@@ -832,7 +837,7 @@ only one of them gets its slot. In 27 runs of `nat` over all versions a gap over
 - Many real networks and routers. Only [one home and one data centre](#over-the-real-internet) were, and never two homes. Everything else ran on
   simulated links on one machine, with one shared clock and over IPv4. The routers there are models of common kinds.
 - A real phone, its battery, and mobile operating systems, which stop programs in the background.
-- Routers that open a port on request (UPnP and the like). Nodes do not ask for it.
+- Routers that open a port on request (UPnP and the like). Nodes ask only for the port that browsers connect to.
 - How fairly the congestion controller shares a link with other traffic, and what a queue that others keep full does to
   the stream.
 - `farther` with a phone, or with only a few routes that change.

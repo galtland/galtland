@@ -663,7 +663,7 @@ impl Browsers {
         const QUIC: u8 = 0x40;
 
         let first = packet.first().copied().unwrap_or_default();
-        // No browser sends any. A path of one can seem to begin where these come from, which anybody can pretend.
+        // No browser sends any on a direct path. A path of one can seem to begin where these come from, which anybody can pretend.
         if first & QUIC != 0 {
             let _ = self.for_quic.try_send((packet.to_vec(), source));
             return;
