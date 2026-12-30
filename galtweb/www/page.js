@@ -127,7 +127,7 @@ class Session {
     const askedMs = Date.now();
     let response;
     try {
-      response = await fetch("./settings.json", { cache: "no-store", signal: AbortSignal.timeout(ANSWER_MS) });
+      response = await fetch("./settings.json", { cache: "no-store", signal: AbortSignal.timeout?.(ANSWER_MS) });
     } catch {
       return;
     }
