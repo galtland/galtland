@@ -1,5 +1,7 @@
 # Changed libraries
 
+`musl` has only the license of the C library that Rust puts into `galt` and `galt-server`.
+
 ## dcsctp
 
 The sources of [dcsctp](https://github.com/webrtc/dcsctp) 0.1.18 as published on crates.io, without its examples and

@@ -4,7 +4,7 @@
 # Builds the web page into a folder that any web server can serve: target/page, or the one given.
 set -eu
 cd "$(dirname "$0")/.."
-command -v wasm-bindgen >/dev/null || exec nix develop .#web -c "$0" "$@"
+command -v wasm-bindgen >/dev/null && command -v python3 >/dev/null || exec nix develop .#web -c "$0" "$@"
 
 target=${CARGO_TARGET_DIR:-$PWD/target}
 page=${1:-$target/page}

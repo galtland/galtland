@@ -50,7 +50,7 @@ let
   # run on any Linux.
   program = arch: extra: pkgs.stdenv.mkDerivation (common // rec {
     target = "${arch}-unknown-linux-musl";
-    nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook pkgs.llvmPackages_18.clang-unwrapped pkgs.llvmPackages_18.llvm ];
+    nativeBuildInputs = [ rust pkgs.python3 pkgs.rustPlatform.cargoSetupHook pkgs.llvmPackages_18.clang-unwrapped pkgs.llvmPackages_18.llvm ];
     "CC_${arch}_unknown_linux_musl" = "clang";
     "CFLAGS_${arch}_unknown_linux_musl" =
       "-nostdlibinc -isystem ${headers arch}/include -resource-dir ${pkgs.llvmPackages_18.libclang.lib}/lib/clang/18";
@@ -64,8 +64,8 @@ let
     GALT_SERVER_VERSION = version;
     installPhase = ''
       mkdir -p $out
-      cp target/x86_64-unknown-linux-musl/release/galt-server packaging/galt-server.* packaging/install.sh LICENSE $out
-      { cat vendor/iroh/NOTICE; echo; cat vendor/iroh/LICENSE-*; } > $out/LICENSE-iroh
+      cp target/x86_64-unknown-linux-musl/release/galt-server packaging/galt-server.* packaging/install.sh $out
+      python3 scripts/licenses.py galtserver $target > $out/LICENSES.txt
       llvm-strip $out/galt-server
       cp -r ${page} $out/page
     '';
@@ -81,9 +81,8 @@ let
     GALT_VERSION = version;
     installPhase = ''
       mkdir -p $out
-      cp target/${arch}-unknown-linux-musl/release/galt LICENSE $out
-      cp vendor/dcsctp/LICENSE $out/LICENSE-dcsctp
-      { cat vendor/iroh/NOTICE; echo; cat vendor/iroh/LICENSE-*; } > $out/LICENSE-iroh
+      cp target/${arch}-unknown-linux-musl/release/galt $out
+      python3 scripts/licenses.py galtcli $target > $out/LICENSES.txt
       llvm-strip $out/galt
     '';
   };
