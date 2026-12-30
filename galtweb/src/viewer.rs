@@ -414,7 +414,7 @@ impl Viewer {
 
     /// Does not ask this one again soon.
     fn postpone(&mut self, peer: PeerId, now_us: u64) {
-        let longest_us = if now_us < self.timely_us + LOST_US {
+        let longest_us = if self.timely_us > 0 && now_us < self.timely_us + LOST_US {
             LOST_RETRY_US
         } else {
             LONGEST_RETRY_US

@@ -88,8 +88,10 @@ impl Relays {
         let mut was_there = false;
         while let Some((_, url)) = self.known.first() {
             let is_there = |status: Vec<RelayStatus>| status.iter().any(RelayStatus::is_connected);
-            if is_there(status.get()) || !was_there {
-                was_there |= is_there(status.get());
+            // Read once, since a change between two readings would go unnoticed.
+            let is_there_now = is_there(status.get());
+            was_there |= is_there_now;
+            if is_there_now || !was_there {
                 if status.updated().await.is_err() {
                     break;
                 }
