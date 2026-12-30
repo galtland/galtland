@@ -437,6 +437,18 @@ more of its processor. So the quarter of a core is harder than that, and the slo
 Ten seconds after the tab went to the background without sound, or the phone was locked, nothing was downloaded. With
 sound the stream went on. All buttons were on the screen and at least 44 points high, upright and sideways.
 
+### The publisher was offline
+
+`web-outage`: the publisher's line is dead for one and for three minutes while Chromium and Firefox watch. From when the
+line is back until the picture moves again, nobody touching anything, on 2026-12-30:
+
+| Offline for | Before 0.1.9, one run | Now, one run |
+|---|---|---|
+| 1 minute | 4.0 and 4.3 s | 3.6 and 3.6 s |
+| 3 minutes | 26.0 and 26.0 s | 4.7 and 4.5 s |
+
+The publisher was there again after about 5 seconds before, too. But the page then asked only every half minute.
+
 ### A line of 3 Mbit/s
 
 `web-slow`: a line slower than the 4 Mbit/s stream. Chromium has it for itself, and Firefox shares it with a large

@@ -67,9 +67,9 @@ messages on. Then both send, and the connection moves to the direct path. The ir
   Whoever made the link can, over HTTPS and only by name.
 - **A relay that is gone.** With a list of its own, a node asks for another one at all relays in that list, since the
   other may have moved. When its own relay is gone for a second, it has iroh measure all of them again and moves to the
-  best. By itself iroh does that only every half minute. A relay that does not answer is tried again after a pause that
-  grows to 3 seconds, and up to twice that by chance. iroh as published waits up to 16 seconds and more, which [our
-  copy](../vendor/README.md) changes.
+  best, or back to the same once it answers. By itself iroh does that only every half minute. A relay that does not
+  answer is tried again after a pause that grows to 3 seconds, and up to twice that by chance. iroh as published waits
+  up to 16 seconds and more, which [our copy](../vendor/README.md) changes.
 - **Media only over direct paths.** Over a relayed connection a node only asks whether there is a slot, which reserves
   nothing. It asks for the stream once the path is direct. The parent waits for the direct path as well before it
   sends, and either side ends the session once it sees that the path is no longer direct. What waits to be sent at that
