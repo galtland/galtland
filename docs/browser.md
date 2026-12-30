@@ -172,7 +172,7 @@ anything invalid is left at once and never asked again. The one exception is a f
 to an honest gateway when the device was asleep. A gateway without a stream of its own offers no slot.
 
 If an attempt with a gateway fails, it asks that one again after a second, then after two, and so on up to 30 seconds. In
-the five minutes after the last frame that came in time the pause is 5 seconds at most, whatever the reason, since a
+the five minutes after the last frame that came in time the pause is 2 seconds at most, whatever the reason, since a
 publisher whose router starts again is mostly back by then. The attempt itself takes time as well: up to 6 seconds
 without an answer, 6 more after a greeting until the channel opens, and 6 more until something comes through it.
 
@@ -448,10 +448,10 @@ line is back until the picture moves again, nobody touching anything, on 2026-12
 | 1 minute | 4.0 and 4.3 s | 9.7 and 10.0 s, 10.1 and 10.3 s |
 | 3 minutes | 26.0 and 26.0 s | 4.5 and 2.3 s, 2.1 and 2.2 s |
 
-After one minute it is no faster than before. Another run took 3.6 s. It probably depends on when the line comes back
-between two attempts of the page, which take about 11 seconds together with the pause.
+After one minute it was no faster than before. In both runs an attempt of the page ended just before the publisher could
+be reached again, about 4 seconds after its line was back, and then the page paused for 5 seconds.
 
-Before, the page paused for up to 30 seconds after each attempt that failed, and now for 5. The line drops all packets
+Before, the page paused for up to 30 seconds after each attempt that failed, in 0.1.9 for 5, and now for 2. The line drops all packets
 here. The router and the source of the stream keep running, unlike in some real outages.
 
 ### A line of 3 Mbit/s

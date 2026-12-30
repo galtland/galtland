@@ -32,7 +32,7 @@ const RETRY_US: u64 = 1_000_000;
 const LONGEST_RETRY_US: u64 = 30_000_000;
 /// The same for so long after a stream was lost. It mostly comes back within minutes, for example with the publisher's
 /// router, and somebody waits for it.
-const LOST_RETRY_US: u64 = 5_000_000;
+const LOST_RETRY_US: u64 = 2_000_000;
 const LOST_US: u64 = 300_000_000;
 /// Gateways to remember. Those that one gateway names are never more than [`MAX_GATEWAYS`].
 const MAX_KNOWN: usize = 5 * MAX_GATEWAYS;
@@ -777,7 +777,7 @@ mod tests {
         assert!(send(&mut viewer, 1, 4, NOW).is_some());
         let (lost, much_later) = (NOW + LOST_US, NOW + 2 * LOST_US);
         let actions = run(&mut viewer, NOW, lost);
-        assert_eq!(longest_ms(&actions), Some(11_000));
+        assert_eq!(longest_ms(&actions), Some(8_000));
         let actions = run(&mut viewer, lost, much_later);
         assert_eq!(longest_ms(&actions), Some(36_000));
     }
