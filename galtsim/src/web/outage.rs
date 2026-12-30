@@ -36,12 +36,14 @@ struct Viewer {
     outage_s: u64,
     /// The longest time without a new picture just before.
     before_ms: f64,
+    pictures_before: usize,
     /// Pictures shown although the line had been dead for a while.
     pictures_during: usize,
     /// From when the line was back until the next picture.
     back_ms: Option<f64>,
     /// The longest time without a new picture after that.
     gap_ms: Option<f64>,
+    pictures_after: usize,
     messages: BTreeSet<String>,
 }
 
@@ -65,7 +67,7 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
     let checks = BTreeMap::from([
         (
             "everybody watched before",
-            all(|viewer| viewer.before_ms <= MAX_GAP_MS),
+            all(|viewer| viewer.before_ms <= MAX_GAP_MS && viewer.pictures_before > 60),
         ),
         (
             "the picture is back within 15 s, and nobody has to do anything",
@@ -77,7 +79,9 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
         ),
         (
             "it goes on until the end",
-            all(|viewer| viewer.gap_ms.is_some_and(|ms| ms <= MAX_GAP_MS)),
+            all(|viewer| {
+                viewer.gap_ms.is_some_and(|ms| ms <= MAX_GAP_MS) && viewer.pictures_after > 600
+            }),
         ),
     ]);
     let report = json!({ "checks": checks, "viewers": viewers, "host": host });
@@ -125,14 +129,18 @@ async fn measure(
         pictures.sort_by(f64::total_cmp);
         let back = pictures.iter().copied().find(|at| *at >= restored);
         let dead = died + REST_MS..restored;
+        // The last second may not have been reported.
+        let end = end - 2_000.0;
+        let count = |span: Range<f64>| pictures.iter().filter(|at| span.contains(at)).count();
         viewers.push(Viewer {
             kind: browser.kind,
             outage_s,
             before_ms: longest_gap(&pictures, died - PROOF_MS..died),
-            pictures_during: pictures.iter().filter(|at| dead.contains(at)).count(),
+            pictures_before: count(died - PROOF_MS..died),
+            pictures_during: count(dead),
             back_ms: back.map(|at| at - restored),
-            // The last second may not have been reported.
-            gap_ms: back.map(|at| longest_gap(&pictures, at..end - 2_000.0)),
+            gap_ms: back.map(|at| longest_gap(&pictures, at..end)),
+            pictures_after: count(restored..end),
             messages: reports.into_iter().map(|r| r.sight.message).collect(),
         });
     }
