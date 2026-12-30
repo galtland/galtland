@@ -20,14 +20,20 @@ The change is ours alone. It can go once a published version does the same.
 
 ## iroh
 
-The sources of [iroh](https://github.com/n0-computer/iroh) 1.7.0 as published on crates.io, without its examples, tests
-and project files, under its own licenses, [MIT](iroh/LICENSE-MIT) or [Apache-2.0](iroh/LICENSE-APACHE), and
-[BSD-3-Clause](iroh/LICENSE-BSD3) for some parts. Our change is marked with "Changed for galtland":
+The sources of [iroh](https://github.com/n0-computer/iroh) 1.7.0 as published on crates.io, without its examples, its
+two standalone tests and project files, under its own licenses, [MIT](iroh/LICENSE-MIT) or
+[Apache-2.0](iroh/LICENSE-APACHE), and [BSD-3-Clause](iroh/LICENSE-BSD3) for some parts. Our change is marked with
+"Changed for galtland":
 
-- `build_backoff` in `src/socket/transports/relay/actor.rs`: the pause between two attempts to reach a relay grows to 3
-  seconds at most, and some random time on top. In the published version it is 16.
+- `build_backoff` in `src/socket/transports/relay/actor.rs`: the pause after a failed attempt to reach a relay
+  grows to 3 seconds, and up to as much again at random. In the published version it grows to 16.
 
-After an outage of a minute nobody new could find a node before that pause was over, up to half a minute after the line
-was back: see [the measurements](../docs/swarm.md#a-line-that-is-dead-for-a-while). There is no way to end it from
-outside. The change can go once a published version tries again as soon as the network is back, which is
+Whoever can only find a node through its relay has to wait until that pause is over. In five simulations with the
+published version somebody new came 3 seconds after a line that was dead for a minute was back, and waited 11 to 30
+seconds for the first frame. With the change it was less: see
+[the measurements](../docs/swarm.md#a-line-that-is-dead-for-a-while). There is no way to end the pause from outside.
+
+The price is that a node asks more often for as long as a relay does not answer or refuses it, about 800 times an hour
+instead of 150 if each attempt fails at once. This is true of the public relays as well. The change can go once a
+published version tries again as soon as the network is back, which is
 [issue 4690](https://github.com/n0-computer/iroh/issues/4690) there.

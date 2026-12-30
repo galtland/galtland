@@ -171,9 +171,10 @@ it heard of. It keeps listening to the old one meanwhile and goes on at the fram
 anything invalid is left at once and never asked again. The one exception is a frame that is too old, since that happens
 to an honest gateway when the device was asleep. A gateway without a stream of its own offers no slot.
 
-If nobody answers, it asks each of them again after a second, then after two, and so on up to 30 seconds, on top of the 6
-that it waits for an answer. In the five minutes after it lost a stream it is 5 seconds at most, since a publisher whose
-router starts again is mostly back by then.
+If an attempt with a gateway fails, it asks that one again after a second, then after two, and so on up to 30 seconds. In
+the five minutes after the last frame that came in time the pause is 5 seconds at most, whatever the reason, since a
+publisher whose router starts again is mostly back by then. The attempt itself takes time as well: up to 6 seconds
+without an answer, 6 more after a greeting until the channel opens, and 6 more until something comes through it.
 
 **A gateway is judged by what can be played.** Only the next frame in order counts, and only in time. One that leaves
 out groups, or the rest of each, therefore looks as if it sent nothing, and the browser goes on with another. Besides,
@@ -447,7 +448,8 @@ line is back until the picture moves again, nobody touching anything, on 2026-12
 | 1 minute | 4.0 and 4.3 s | 3.6 and 3.6 s |
 | 3 minutes | 26.0 and 26.0 s | 4.7 and 4.5 s |
 
-The publisher was there again after about 5 seconds before, too. But the page then asked only every half minute.
+Before, the page paused for up to 30 seconds after each attempt that failed, and now for 5. The line drops all packets
+here. The router and the source of the stream keep running, unlike in some real outages.
 
 ### A line of 3 Mbit/s
 
@@ -532,7 +534,10 @@ before.
 ### Router pairs
 
 `web-pairs` tries every pair of these routers with both browsers. From the start of loading the page to the first frame,
-seconds, median of 3 runs. "No" means that it never worked, in any run. No pair worked only sometimes.
+seconds, median of 3 runs. "No" means that it never worked, in any run. No pair worked only sometimes. A run counts as
+passed if the pairs of public and home routers with somebody who helps, and a router that opened a port with every
+browser that can send UDP, had a frame within 5 seconds, and if under 500 kB went through a relay. All other pairs are
+only reported.
 
 With an open gateway that helps, or with STUN servers in the settings of the page:
 

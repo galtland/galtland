@@ -848,7 +848,9 @@ line is back. On 2026-12-30 it ran five times with iroh as published, and three 
 | First frame of the newcomer, publisher away for 60 s | **11.1 to 30.1 s** | 1.1 to 5.9 s |
 | The same in all other cases | 1.1 to 2.2 s | 1.1 to 2.2 s |
 
-The times for frames are counted from the moment the line was back. The scenario allows 10 seconds for everything.
+The times for frames are counted from the moment the line was back, and those of the newcomer from its own start 3 seconds
+later. The scenario allows 10 seconds for each, and then 3 seconds without a frame. It drops all packets on a simulated
+line. The router and the source of the stream keep running, unlike in some real outages.
 
 ## What was not tested
 
