@@ -109,7 +109,7 @@ pub async fn run(
     println!("most bytes through the relay of a network: {relayed_most}");
     let checks = BTreeMap::from([
         ("first frame within 5 s where it has to connect", are_quick),
-        ("no media went through a relay", relayed_most < 500_000),
+        ("under 500 kB went through a relay", relayed_most < 500_000),
     ]);
     let report = serde_json::json!({
         "checks": checks,

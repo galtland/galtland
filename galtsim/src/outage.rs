@@ -30,6 +30,8 @@ const BEFORE: Duration = Duration::from_secs(15);
 const NEWCOMER: Duration = Duration::from_secs(3);
 const AFTER: Duration = Duration::from_secs(40);
 const MAX_BACK_MS: u64 = 10_000;
+/// How long before the outage everybody has to watch without a gap, and how long after its start frames may still arrive.
+const PROOF_US: u64 = 5_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +44,10 @@ enum Who {
 struct Outage {
     who: Who,
     seconds: u64,
+    /// The longest time without a frame just before.
+    before_ms: u64,
+    /// Frames that arrived although the line had been dead for a while.
+    during: usize,
     /// From when the line was back until frames arrived again, for each viewer that had none.
     back_ms: Vec<Option<u64>>,
     /// The longest time without a frame after that.
@@ -72,6 +78,14 @@ pub async fn run(galt: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     let is_soon = |ms: &Option<u64>| ms.is_some_and(|ms| ms <= MAX_BACK_MS);
     let all = |holds: &dyn Fn(&Outage) -> bool| outages.iter().all(holds);
     let checks = BTreeMap::from([
+        (
+            "everybody watched before",
+            all(&|outage| outage.before_ms <= 1_000),
+        ),
+        (
+            "nothing arrives during the outage",
+            all(&|outage| outage.during == 0),
+        ),
         (
             "frames arrive again within 10 s",
             all(&|outage| outage.back_ms.iter().all(is_soon)),
@@ -117,6 +131,7 @@ async fn measure(who: Who, seconds: u64, galt: &Path, dir: &Path) -> anyhow::Res
         Who::Publisher => &publisher.device,
         Who::Viewer => &viewers[0].device,
     };
+    let died = now_us();
     silence(device).await?;
     sleep(Duration::from_secs(seconds)).await;
     restore(device, LINK).await?;
@@ -130,11 +145,14 @@ async fn measure(who: Who, seconds: u64, galt: &Path, dir: &Path) -> anyhow::Res
         Who::Viewer => 1,
     };
     let mut back_ms = Vec::new();
-    let mut gap_ms = 0;
+    let (mut before_ms, mut during, mut gap_ms) = (0, 0, 0);
     for viewer in &mut viewers[..affected] {
         viewer.stop().await?;
         let log = viewer.log()?;
+        before_ms = before_ms.max(log.longest_gap_us(&(died - PROOF_US..died)) / 1_000);
         let mut arrivals = log.frames.iter().map(|frame| frame.logged_us);
+        let dead = died + PROOF_US..restored;
+        during += arrivals.clone().filter(|at| dead.contains(at)).count();
         let back = arrivals.find(|at| *at >= restored);
         back_ms.push(back.map(|at| (at - restored) / 1_000));
         if let Some(back) = back {
@@ -150,6 +168,8 @@ async fn measure(who: Who, seconds: u64, galt: &Path, dir: &Path) -> anyhow::Res
     Ok(Outage {
         who,
         seconds,
+        before_ms,
+        during,
         back_ms,
         gap_ms,
         newcomer_ms,

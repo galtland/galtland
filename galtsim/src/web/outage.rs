@@ -23,15 +23,23 @@ use crate::{Verdict, now_us};
 const BEFORE: Duration = Duration::from_secs(20);
 const AFTER: Duration = Duration::from_secs(60);
 const MAX_BACK_MS: f64 = 15_000.0;
+/// How long the page may still show what it had when the line died.
+const REST_MS: f64 = 15_000.0;
+/// How long before the end of the test the last picture may be.
+const MAX_REST_MS: f64 = 5_000.0;
 
 #[derive(Debug, Serialize)]
 struct Viewer {
     kind: Kind,
     outage_s: u64,
     pictures_before: usize,
+    /// Pictures shown although the line had been dead for a while.
+    pictures_during: usize,
     /// From when the line was back until the next picture.
     back_ms: Option<f64>,
     pictures_after: usize,
+    /// From the last picture to the end of the test.
+    rest_ms: Option<f64>,
     messages: BTreeSet<String>,
 }
 
@@ -61,7 +69,17 @@ pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdic
             "the picture is back within 15 s, and nobody has to do anything",
             all(|viewer| viewer.back_ms.is_some_and(|ms| ms <= MAX_BACK_MS)),
         ),
-        ("it goes on", all(|viewer| viewer.pictures_after > 600)),
+        (
+            "the picture stood still during the outage",
+            all(|viewer| viewer.pictures_during == 0),
+        ),
+        (
+            "it goes on until the end",
+            all(|viewer| {
+                let is_there = viewer.rest_ms.is_some_and(|ms| ms <= MAX_REST_MS);
+                viewer.pictures_after > 600 && is_there
+            }),
+        ),
     ]);
     let report = json!({ "checks": checks, "viewers": viewers, "host": host });
     Ok((judge(&checks, &host), report))
@@ -98,6 +116,7 @@ async fn measure(
     restore(&broadcast.publisher.device, line).await?;
     let restored = ms();
     sleep(AFTER).await;
+    let end = ms();
     let mut viewers = Vec::new();
     for browser in &mut browsers {
         browser.stop().await?;
@@ -105,12 +124,15 @@ async fn measure(
         let pictures = reports.iter().flat_map(|report| &report.sight.pictures);
         let pictures: Vec<f64> = pictures.map(|picture| picture.0).collect();
         let back = pictures.iter().find(|at| **at >= restored);
+        let dead = died + REST_MS..restored;
         viewers.push(Viewer {
             kind: browser.kind,
             outage_s,
             pictures_before: pictures.iter().filter(|at| **at < died).count(),
+            pictures_during: pictures.iter().filter(|at| dead.contains(at)).count(),
             back_ms: back.map(|at| at - restored),
             pictures_after: pictures.iter().filter(|at| **at >= restored).count(),
+            rest_ms: pictures.last().map(|at| end - at),
             messages: reports.into_iter().map(|r| r.sight.message).collect(),
         });
     }
