@@ -1,0 +1,6 @@
+This contains a changed copy of iroh 1.7.0, https://github.com/n0-computer/iroh, under the licenses below: MIT or
+Apache-2.0, and BSD-3-Clause for the parts that iroh took from Tailscale.
+
+Changed for galtland on 2026-12-30: src/socket/transports/relay/actor.rs waits a shorter time before it tries to reach a
+relay again. The changed sources are in https://github.com/galtland/galtland, in the folder vendor/iroh.
+

@@ -13,6 +13,7 @@ mkdir -p "$page"
 wasm-bindgen --target web --no-typescript --out-dir "$page" "$target/wasm32-unknown-unknown/web/galtweb.wasm"
 wasm-opt -Os -o "$page/galtweb_bg.wasm" "$page/galtweb_bg.wasm"
 cp galtweb/www/* "$page"
+cat LICENSE vendor/iroh/NOTICE vendor/iroh/LICENSE-* > "$page/licenses.txt"
 for file in "$page"/*; do
     echo "$(gzip -9c "$file" | wc -c) bytes compressed: $file"
 done
