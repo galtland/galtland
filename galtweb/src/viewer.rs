@@ -30,6 +30,10 @@ const PATIENCE_US: u64 = 6_000_000;
 /// When to ask a gateway again that failed. The time doubles with each failure.
 const RETRY_US: u64 = 1_000_000;
 const LONGEST_RETRY_US: u64 = 30_000_000;
+/// The same for so long after a stream was lost. It mostly comes back within minutes, for example with the publisher's
+/// router, and somebody waits for it.
+const LOST_RETRY_US: u64 = 5_000_000;
+const LOST_US: u64 = 300_000_000;
 /// Gateways to remember. Those that one gateway names are never more than [`MAX_GATEWAYS`].
 const MAX_KNOWN: usize = 5 * MAX_GATEWAYS;
 /// How long to watch before judging how much of it can be played.
@@ -410,10 +414,15 @@ impl Viewer {
 
     /// Does not ask this one again soon.
     fn postpone(&mut self, peer: PeerId, now_us: u64) {
+        let longest_us = if now_us < self.timely_us + LOST_US {
+            LOST_RETRY_US
+        } else {
+            LONGEST_RETRY_US
+        };
         if let Some(known) = self.find(peer) {
             let wait_us = RETRY_US << known.failures.min(5);
             known.failures += 1;
-            known.retry_us = now_us + wait_us.min(LONGEST_RETRY_US);
+            known.retry_us = now_us + wait_us.min(longest_us);
         }
     }
 
@@ -754,6 +763,23 @@ mod tests {
             viewer.fail(id, now_us);
             assert_eq!(viewer.trouble(), Some(trouble));
         }
+    }
+
+    #[test]
+    fn it_asks_more_often_in_the_minutes_after_it_lost_a_stream() {
+        let mut viewer = viewer(1);
+        let longest_ms = |actions: &[(u64, Action)]| {
+            let asked = asked(actions);
+            asked.windows(2).map(|pair| pair[1].0 - pair[0].0).max()
+        };
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        assert!(send(&mut viewer, 1, 4, NOW).is_some());
+        let (lost, much_later) = (NOW + LOST_US, NOW + 2 * LOST_US);
+        let actions = run(&mut viewer, NOW, lost);
+        assert_eq!(longest_ms(&actions), Some(11_000));
+        let actions = run(&mut viewer, lost, much_later);
+        assert_eq!(longest_ms(&actions), Some(36_000));
     }
 
     #[test]

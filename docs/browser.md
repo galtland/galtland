@@ -171,6 +171,10 @@ it heard of. It keeps listening to the old one meanwhile and goes on at the fram
 anything invalid is left at once and never asked again. The one exception is a frame that is too old, since that happens
 to an honest gateway when the device was asleep. A gateway without a stream of its own offers no slot.
 
+If nobody answers, it asks each of them again after a second, then after two, and so on up to 30 seconds, on top of the 6
+that it waits for an answer. In the five minutes after it lost a stream it is 5 seconds at most, since a publisher whose
+router starts again is mostly back by then.
+
 **A gateway is judged by what can be played.** Only the next frame in order counts, and only in time. One that leaves
 out groups, or the rest of each, therefore looks as if it sent nothing, and the browser goes on with another. Besides,
 over each eight seconds nine tenths of the time have to be playable. If not, another gateway gets five seconds to do
