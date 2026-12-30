@@ -2,6 +2,7 @@
 
 //! Which routers let a browser reach a gateway, and how long that takes.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +16,10 @@ use tokio::time::{Instant, sleep, sleep_until};
 use super::browser::{Browser, Kind, View};
 use super::{BITRATE, home};
 use crate::Verdict;
+use crate::host::HostProbe;
 use crate::network::{Access, Network};
 use crate::relay::Relay;
+use crate::server::judge;
 use crate::swarm::Node;
 
 /// How long a browser gets. It tries again after six seconds and then one more.
@@ -56,6 +59,7 @@ pub async fn run(
     /// Networks at once, with two browsers each.
     const AT_ONCE: usize = 8;
 
+    let host = HostProbe::start();
     let room = Arc::new(Semaphore::new(AT_ONCE));
     let mut measuring = JoinSet::new();
     let ways = [
@@ -87,6 +91,7 @@ pub async fn run(
         pairs.extend(both);
         relayed.push(bytes);
     }
+    let host = host.finish()?;
     pairs.sort_by_key(|pair| (pair.help, pair.gateway, pair.browser, pair.kind));
     for pair in &pairs {
         println!("{pair:?}");
@@ -102,13 +107,17 @@ pub async fn run(
     // Two browsers took a few megabytes each where they could.
     let relayed_most = relayed.into_iter().max().unwrap_or(0);
     println!("most bytes through the relay of a network: {relayed_most}");
-    let verdict = if are_quick && relayed_most < 500_000 {
-        Verdict::Pass
-    } else {
-        Verdict::Fail
-    };
-    let report = serde_json::json!({"pairs": pairs, "relayed_bytes_most": relayed_most});
-    Ok((verdict, report))
+    let checks = BTreeMap::from([
+        ("first frame within 5 s where it has to connect", are_quick),
+        ("no media went through a relay", relayed_most < 500_000),
+    ]);
+    let report = serde_json::json!({
+        "checks": checks,
+        "host": host,
+        "pairs": pairs,
+        "relayed_bytes_most": relayed_most,
+    });
+    Ok((judge(&checks, &host), report))
 }
 
 async fn measure(
