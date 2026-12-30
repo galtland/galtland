@@ -17,3 +17,17 @@ until a loss is noticed, after which `cwnd_mtus_min` holds. In simulations it wa
 lost for 0.8 s.
 
 The change is ours alone. It can go once a published version does the same.
+
+## iroh
+
+The sources of [iroh](https://github.com/n0-computer/iroh) 1.7.0 as published on crates.io, without its examples, tests
+and project files, under its own licenses, [MIT](iroh/LICENSE-MIT) or [Apache-2.0](iroh/LICENSE-APACHE), and
+[BSD-3-Clause](iroh/LICENSE-BSD3) for some parts. Our change is marked with "Changed for galtland":
+
+- `build_backoff` in `src/socket/transports/relay/actor.rs`: the pause between two attempts to reach a relay grows to 3
+  seconds at most, and some random time on top. In the published version it is 16.
+
+After an outage of a minute nobody new could find a node before that pause was over, up to half a minute after the line
+was back: see [the measurements](../docs/swarm.md#a-line-that-is-dead-for-a-while). There is no way to end it from
+outside. The change can go once a published version tries again as soon as the network is back, which is
+[issue 4690](https://github.com/n0-computer/iroh/issues/4690) there.

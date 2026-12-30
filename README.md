@@ -108,5 +108,6 @@ that run `galt` must be right to about 2 seconds. The page can do with a wrong o
 
 ## License
 
-AGPL-3.0-only. See [LICENSE](LICENSE). `galt` contains a changed copy of dcsctp, which is under
-[Apache-2.0](vendor/dcsctp/LICENSE).
+AGPL-3.0-only. See [LICENSE](LICENSE). `galt` contains [changed copies](vendor/README.md) of dcsctp, which is
+under [Apache-2.0](vendor/dcsctp/LICENSE), and of iroh, which is under [MIT](vendor/iroh/LICENSE-MIT) or
+[Apache-2.0](vendor/iroh/LICENSE-APACHE), and [BSD-3-Clause](vendor/iroh/LICENSE-BSD3) in parts.

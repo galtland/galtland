@@ -24,9 +24,10 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# As published, but for one change: see vendor/README.md.
+# As published, but for one change each: see vendor/README.md.
 [patch.crates-io]
 dcsctp = { path = "vendor/dcsctp" }
+iroh = { path = "vendor/iroh" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

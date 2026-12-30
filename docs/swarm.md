@@ -67,7 +67,9 @@ messages on. Then both send, and the connection moves to the direct path. The ir
   Whoever made the link can, over HTTPS and only by name.
 - **A relay that is gone.** With a list of its own, a node asks for another one at all relays in that list, since the
   other may have moved. When its own relay is gone for a second, it has iroh measure all of them again and moves to the
-  best. By itself iroh does that only every half minute.
+  best. By itself iroh does that only every half minute. A relay that does not answer is tried again after a pause that
+  grows to 3 seconds, and up to twice that by chance. iroh as published waits up to 16 seconds and more, which [our
+  copy](../vendor/README.md) changes.
 - **Media only over direct paths.** Over a relayed connection a node only asks whether there is a slot, which reserves
   nothing. It asks for the stream once the path is direct. The parent waits for the direct path as well before it
   sends, and either side ends the session once it sees that the path is no longer direct. What waits to be sent at that
@@ -831,6 +833,22 @@ served by two others. No viewer should have a gap over 2 seconds. Of 2000 such t
 seconds**. With the search for standbys of 0.1.7 and before it was 18, with 3.29 seconds. In these trees almost everybody
 hangs from the one that vanishes, a child of the publisher. So its children have nobody who could stand by for them, and
 only one of them gets its slot. In 27 runs of `nat` over all versions a gap over 2 seconds was seen once, with 2.22.
+
+### A line that is dead for a while
+
+In `outage` the line of the publisher, or of one viewer, loses everything for 10, 30 or 60 seconds, as when a router
+starts again. All are behind home routers or a carrier's. Three viewers watch, and somebody new comes 3 seconds after the
+line is back. On 2026-12-30 it ran five times with iroh as published, and three times with our change:
+
+| | iroh as published | Changed |
+|---|---|---|
+| Frames again after an outage of 10 s | 2.9 to 4.3 s | 2.8 to 4.2 s |
+| After 30 s | 2.7 to 7.2 s | 2.4 to 7.1 s |
+| After 60 s | 3.9 to 10.1 s | 4.2 to 9.3 s |
+| First frame of the newcomer, publisher away for 60 s | **11.1 to 30.1 s** | 1.1 to 5.9 s |
+| The same in all other cases | 1.1 to 2.2 s | 1.1 to 2.2 s |
+
+The times for frames are counted from the moment the line was back. The scenario allows 10 seconds for everything.
 
 ## What was not tested
 

@@ -7,7 +7,7 @@
 - `galtcli`: the `galt` program and its networking, on [iroh](https://github.com/n0-computer/iroh).
 - `galtweb`: the web page and its player, with `galtcore` and iroh compiled to WebAssembly.
 - `galtserver`: the `galt-server` program. `packaging` has its service, and tests of it on virtual machines.
-- `vendor`: dcsctp 0.1.18 with [a change of ours](../vendor/README.md).
+- `vendor`: dcsctp 0.1.18 and iroh 1.7.0, each with [a change of ours](../vendor/README.md).
 - `galtsim`: runs real `galt` processes and browsers on a simulated network and judges what they measured. It needs
   unprivileged user namespaces, not root.
 
@@ -42,6 +42,7 @@ scripts/sim.sh web-phone   # the same on a phone's link with a quarter of the sp
 scripts/sim.sh web-touch   # a phone's screen: touch, turning, another tab, a locked phone, a line that breaks
 scripts/sim.sh web-slow    # a line slower than the stream, and what else is on it
 scripts/sim.sh web-far     # the first picture, over relays as far away as the public ones
+scripts/sim.sh outage      # a line that is dead for up to a minute, and who comes just after
 scripts/sim.sh ports       # does a router open its port, and close it in the end?
 scripts/sim.sh web-server  # two servers of our own, killed in turn while people watch
 scripts/sim.sh server-crowd # 200 viewers come to a server within a minute
