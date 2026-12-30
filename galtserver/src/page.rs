@@ -63,13 +63,15 @@ impl Page {
         });
         for entry in entries.transpose()?.into_iter().flatten() {
             let path = entry?.path();
+            let is_licenses = path.file_name().is_some_and(|name| name == "licenses.txt");
             let kind = match path.extension().and_then(|kind| kind.to_str()) {
                 Some("html") => "text/html; charset=utf-8",
                 Some("css") => "text/css; charset=utf-8",
                 Some("js") => "text/javascript; charset=utf-8",
                 Some("wasm") => "application/wasm",
                 Some("svg") => "image/svg+xml",
-                Some("txt") => "text/plain; charset=utf-8",
+                // No other text, which may be a note or a key of whoever runs this.
+                Some("txt") if is_licenses => "text/plain; charset=utf-8",
                 _ => continue,
             };
             let name = path.file_name().and_then(|name| name.to_str());

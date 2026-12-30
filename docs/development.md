@@ -82,8 +82,12 @@ nix build .#galt && mkdir release && cp result/* release && scripts/sign-release
 `KEY` is an SSH key that signs nothing else: `ssh-keygen -t ed25519 -C galtland -f KEY`. It stays away from the internet,
 and from the computer that builds. The script writes `SHA256SUMS` and one `.sig` for each archive.
 
-Each archive has the program and the licenses of galtland, dcsctp and iroh. Those of all other libraries go into a file
-`THIRD-PARTY-LICENSES.txt` beside the archives. The page has its own at `/licenses.txt`.
+Each archive has the program and the licenses of galtland, dcsctp and iroh. Those of all libraries go into a file beside
+the archives, and those of the page's are at `/licenses.txt`:
+
+```sh
+scripts/licenses.py galtcli x86_64-unknown-linux-musl aarch64-unknown-linux-musl > release/THIRD-PARTY-LICENSES.txt
+```
 
 The two archives, their signatures, `SHA256SUMS` and that file go into a release on GitHub, where
 [README.md](../README.md) sends people. The README has the public key because whoever replaces a file could replace a

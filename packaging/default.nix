@@ -17,6 +17,7 @@ let
       ../vendor
       ../LICENSE
       ../scripts/build-page.sh
+      ../scripts/licenses.py
       ./galt-server.service
       ./galt-server.toml
       ./install.sh
@@ -64,7 +65,7 @@ let
     installPhase = ''
       mkdir -p $out
       cp target/x86_64-unknown-linux-musl/release/galt-server packaging/galt-server.* packaging/install.sh LICENSE $out
-      cat vendor/iroh/NOTICE vendor/iroh/LICENSE-* > $out/LICENSE-iroh
+      { cat vendor/iroh/NOTICE; echo; cat vendor/iroh/LICENSE-*; } > $out/LICENSE-iroh
       llvm-strip $out/galt-server
       cp -r ${page} $out/page
     '';
@@ -82,7 +83,7 @@ let
       mkdir -p $out
       cp target/${arch}-unknown-linux-musl/release/galt LICENSE $out
       cp vendor/dcsctp/LICENSE $out/LICENSE-dcsctp
-      cat vendor/iroh/NOTICE vendor/iroh/LICENSE-* > $out/LICENSE-iroh
+      { cat vendor/iroh/NOTICE; echo; cat vendor/iroh/LICENSE-*; } > $out/LICENSE-iroh
       llvm-strip $out/galt
     '';
   };

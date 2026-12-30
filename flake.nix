@@ -37,7 +37,7 @@
         '';
       };
       web = pkgs.mkShell {
-        packages = [ rust wasmBindgen pkgs.binaryen ];
+        packages = [ rust wasmBindgen pkgs.binaryen pkgs.python3 ];
         # One dependency has C code.
         CC_wasm32_unknown_unknown = "${llvm.clang-unwrapped}/bin/clang";
         CFLAGS_wasm32_unknown_unknown = "-resource-dir ${llvm.libclang.lib}/lib/clang/18";

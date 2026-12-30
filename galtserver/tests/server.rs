@@ -58,6 +58,8 @@ impl Server {
         fs::write(folder.join("chain.pem"), made.cert.pem())?;
         fs::write(folder.join("key.pem"), made.signing_key.serialize_pem())?;
         fs::write(folder.join("page/index.html"), "a page".repeat(100))?;
+        fs::write(folder.join("page/licenses.txt"), "licenses")?;
+        fs::write(folder.join("page/key.txt"), "a secret")?;
         let mut ports = [0; 4];
         // Held until all are chosen, so that no two are the same.
         let mut held = Vec::new();
@@ -251,6 +253,8 @@ async fn visit(server: &Server) -> anyhow::Result<()> {
     let policy = page.headers()["content-security-policy"].to_str()?;
     assert!(policy.contains("wss://other.example"), "{policy}");
     assert_eq!(page.text().await?, "a page".repeat(100));
+    assert_eq!(server.get("/licenses.txt").await?.status(), 200);
+    assert_eq!(server.get("/key.txt").await?.status(), 404);
     let settings: Value = serde_json::from_str(&server.get("/settings.json").await?.text().await?)?;
     let [https, http, discovery, stun] = server.ports;
     let own = format!("https://{HERE}:{https}/");
