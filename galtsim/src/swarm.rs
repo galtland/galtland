@@ -728,7 +728,15 @@ pub async fn run(
         }
         if scenario.hostile && second == TURN_AT {
             let top = scenario.hostile_top.then(|| publisher.log());
-            turn_parents(&mut viewers, top.transpose()?, &mut random)?;
+            if let Err(error) = turn_parents(&mut viewers, top.transpose()?, &mut random) {
+                // A computer that cannot keep up builds another tree than the one that the attack needs.
+                let host = host.finish()?;
+                if host.kept_up() {
+                    return Err(error);
+                }
+                let report = serde_json::json!({ "error": format!("{error:#}"), "host": host });
+                return Ok((Verdict::Invalid, report));
+            }
         }
     }
     sleep(Duration::from_micros(DEADLINE_US)).await;
