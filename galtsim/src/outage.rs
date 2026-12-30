@@ -44,7 +44,7 @@ enum Who {
 struct Outage {
     who: Who,
     seconds: u64,
-    /// The longest time without a frame just before.
+    /// The longest time without a frame just before, for whoever is cut off from the stream.
     before_ms: u64,
     /// Frames that arrived although the line had been dead for a while.
     during: usize,
@@ -52,6 +52,8 @@ struct Outage {
     back_ms: Vec<Option<u64>>,
     /// The longest time without a frame after that.
     gap_ms: u64,
+    /// The longest time without a frame for the other viewers, from before the outage to the end. Only reported.
+    others_gap_ms: Option<u64>,
     /// How long somebody who came soon after waited for the first frame.
     newcomer_ms: Option<u64>,
 }
@@ -79,7 +81,7 @@ pub async fn run(galt: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     let all = |holds: &dyn Fn(&Outage) -> bool| outages.iter().all(holds);
     let checks = BTreeMap::from([
         (
-            "everybody watched before",
+            "who is cut off watched before",
             all(&|outage| outage.before_ms <= 1_000),
         ),
         (
@@ -162,9 +164,13 @@ async fn measure(who: Who, seconds: u64, galt: &Path, dir: &Path) -> anyhow::Res
     newcomer.stop().await?;
     let first = newcomer.log()?.frames.first().map(|frame| frame.logged_us);
     let newcomer_ms = first.map(|at| (at - newcomer.started_us) / 1_000);
-    for node in viewers[affected..].iter_mut().chain([&mut publisher]) {
-        node.stop().await?;
+    let mut others_gap_ms = None;
+    for viewer in &mut viewers[affected..] {
+        viewer.stop().await?;
+        let gap_us = viewer.log()?.longest_gap_us(&(died - PROOF_US..end));
+        others_gap_ms = others_gap_ms.max(Some(gap_us / 1_000));
     }
+    publisher.stop().await?;
     Ok(Outage {
         who,
         seconds,
@@ -172,6 +178,7 @@ async fn measure(who: Who, seconds: u64, galt: &Path, dir: &Path) -> anyhow::Res
         during,
         back_ms,
         gap_ms,
+        others_gap_ms,
         newcomer_ms,
     })
 }

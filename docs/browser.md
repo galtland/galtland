@@ -536,8 +536,8 @@ before.
 `web-pairs` tries every pair of these routers with both browsers. From the start of loading the page to the first frame,
 seconds, median of 3 runs. "No" means that it never worked, in any run. No pair worked only sometimes. A run counts as
 passed if the pairs of public and home routers with somebody who helps, and a router that opened a port with every
-browser that can send UDP, had a frame within 5 seconds, and if under 500 kB went through a relay. All other pairs are
-only reported.
+browser that can send UDP, had a frame within 5 seconds, if under 500 kB went through the relay in every network, and if
+the computer kept up. When the other pairs had their first frame is only reported.
 
 With an open gateway that helps, or with STUN servers in the settings of the page:
 
