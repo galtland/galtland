@@ -443,10 +443,13 @@ sound the stream went on. All buttons were on the screen and at least 44 points 
 `web-outage`: the publisher's line is dead for one and for three minutes while Chromium and Firefox watch. From when the
 line is back until the picture moves again, nobody touching anything, on 2026-12-30:
 
-| Offline for | Before 0.1.9, one run | Now, one run |
+| Offline for | Before 0.1.9, one run | 0.1.9, two runs |
 |---|---|---|
-| 1 minute | 4.0 and 4.3 s | 3.6 and 3.6 s |
-| 3 minutes | 26.0 and 26.0 s | 4.7 and 4.5 s |
+| 1 minute | 4.0 and 4.3 s | 9.7 and 10.0 s, 10.1 and 10.3 s |
+| 3 minutes | 26.0 and 26.0 s | 4.5 and 2.3 s, 2.1 and 2.2 s |
+
+After one minute it is no faster than before. Another run took 3.6 s. It probably depends on when the line comes back
+between two attempts of the page, which take about 11 seconds together with the pause.
 
 Before, the page paused for up to 30 seconds after each attempt that failed, and now for 5. The line drops all packets
 here. The router and the source of the stream keep running, unlike in some real outages.
