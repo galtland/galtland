@@ -76,8 +76,8 @@ impl Relays {
         known.filter(move |url| *url == last || !self.is_public)
     }
 
-    /// Notices when the relay where others ask for this node is gone, and has another one chosen. iroh does so by itself,
-    /// but only every half minute. Never ends.
+    /// Notices when the relay where others ask for this node is gone, and has another one chosen, or the same once it is
+    /// back. iroh does so by itself, but only every half minute. Never ends.
     pub(crate) async fn keep_home(&self, endpoint: &Endpoint) {
         /// The same relay may be back at once.
         const PATIENCE: Duration = Duration::from_secs(1);
@@ -86,7 +86,7 @@ impl Relays {
 
         let mut status = endpoint.home_relay_status();
         let mut was_there = false;
-        while self.known.len() > 1 {
+        while let Some((_, url)) = self.known.first() {
             let is_there = |status: Vec<RelayStatus>| status.iter().any(RelayStatus::is_connected);
             if is_there(status.get()) || !was_there {
                 was_there |= is_there(status.get());
@@ -97,9 +97,8 @@ impl Relays {
             }
             sleep(PATIENCE).await;
             if !is_there(status.get()) {
-                debug!("the relay is gone, looking for another");
+                debug!("the relay is gone, measuring all again");
                 // Nothing is new about it, but after this iroh measures all of them again.
-                let (_, url) = &self.known[0];
                 let same = Arc::new(url.clone().into());
                 endpoint.insert_relay(url.clone(), same).await;
                 sleep(PAUSE).await;
