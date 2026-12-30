@@ -6,6 +6,7 @@ mod broadcast;
 mod browser;
 mod crowd;
 mod far;
+mod outage;
 mod pairs;
 mod play;
 mod remote;
@@ -16,6 +17,7 @@ mod watch;
 
 pub use self::crowd::run as crowd;
 pub use self::far::run as far;
+pub use self::outage::run as outage;
 pub use self::pairs::run as pairs;
 pub use self::play::{Viewers, run as play};
 pub use self::server::run as server;

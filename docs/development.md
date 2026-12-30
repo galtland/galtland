@@ -41,6 +41,7 @@ scripts/sim.sh web-play    # do browsers show the right pictures in time, with t
 scripts/sim.sh web-phone   # the same on a phone's link with a quarter of the speed
 scripts/sim.sh web-touch   # a phone's screen: touch, turning, another tab, a locked phone, a line that breaks
 scripts/sim.sh web-slow    # a line slower than the stream, and what else is on it
+scripts/sim.sh web-outage  # the publisher is offline for minutes while people watch in a browser
 scripts/sim.sh web-far     # the first picture, over relays as far away as the public ones
 scripts/sim.sh outage      # a line that is dead for up to a minute, and who comes just after
 scripts/sim.sh ports       # does a router open its port, and close it in the end?

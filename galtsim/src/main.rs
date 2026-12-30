@@ -99,6 +99,8 @@ enum Name {
     WebTouch,
     /// What a line that is slower than the broadcast does to the viewer, and to other traffic on that line.
     WebSlow,
+    /// People watch in a browser while the publisher's line is dead for one and for three minutes.
+    WebOutage,
     /// Browsers behind home and carrier routers watch through gateways behind home routers, two of which vanish.
     Web,
     /// The same, with gateways that forge and alter, and hostile browsers at the others.
@@ -200,6 +202,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Name::WebTouch => web::touch(&galt, &page, &dir).await?,
         Name::WebSlow => web::slow(&galt, &page, &dir).await?,
+        Name::WebOutage => web::outage(&galt, &page, &dir).await?,
         Name::WebPairs => web::pairs(seed, &galt, &page, &dir).await?,
         Name::Web => web::run(web::Scenario::Vanish, seed, &galt, &page, &dir).await?,
         Name::WebCrowd => web::crowd(seed, &galt, &page, &dir).await?,
