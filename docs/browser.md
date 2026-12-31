@@ -446,29 +446,31 @@ sound the stream went on. All buttons were on the screen and at least 44 points 
 and confirm the stream and show nothing. The last is Chromium with the real page. What counts is every frame of all
 groups that the publisher logged from beginning to end within 30 seconds, on 2026-12-31:
 
-| | Limit | Seeds 1, 2, 3 |
+| | Limit | Seeds 3, 11, 12 |
 |---|---|---|
 | Browsers served, and lost meanwhile | 32, 0 | 32, 0 in each |
-| Sent by the publisher | 3.8 Mbit/s for each | 136 Mbit/s |
-| First frame in Chromium | 10 s | 1.4, 1.4, 1.3 s |
-| Pictures shown | 29 per second | 29.1, 29.7, 29.6 |
-| Longest stop | 2 s | 0.05, 0.05, 0.07 s |
-| 95% of the frames within | 3 s for 99.9% | 0.06, 0.06, 0.07 s |
-| Processor and memory of the publisher | | 40% of a core, 31 MB |
+| Frames that each stand-in got, compared by a hash of their content | all | all 2,260 in each |
+| Frames that Chromium got within 3 s of publishing | 99.9% | 100% in each |
+| 95% of them within | | 0.07, 0.16, 0.16 s |
+| First frame in Chromium | 10 s | 1.5, 1.3, 1.3 s |
+| Pictures shown | 29 per second | 30.0 in each |
+| Longest stop | 2 s | 0.07, 0.05, 0.05 s |
+| Sent by the publisher | | 137, 136, 136 Mbit/s |
+| Processor and memory of the publisher | | 40, 37, 36% of a core, 33 to 37 MB |
 
-Few home lines have so much upload. In runs that do not count, because the simulator itself got too little processor time,
-the publisher left up to 6 of the stand-ins within those 30 seconds. They all share one thread, unlike real viewers.
-Chromium went on meanwhile.
+Few home lines have so much upload. In earlier runs that do not count, because the simulator itself got too little
+processor time, the publisher left up to 6 of the stand-ins within those 30 seconds. They all share one thread, unlike
+real viewers. Chromium went on meanwhile.
 
 ### The publisher was offline
 
 `web-outage`: the publisher's line is dead for one and for three minutes while Chromium and Firefox watch. From when the
-line is back until the picture moves again, nobody touching anything, on 2026-12-30:
+line is back until the picture moves again, nobody touching anything, on 2026-12-30 and 31:
 
-| Offline for | Before 0.1.9, one run | 0.1.9, five runs | Now, three runs |
+| Offline for | Before 0.1.9, one run | 0.1.9, five runs | Now, five runs |
 |---|---|---|---|
-| 1 minute | 4.0 and 4.3 s | 3.5 to 10.3 s | 3.9 to 5.1 s |
-| 3 minutes | 26.0 and 26.0 s | 2.1 to 11.3 s | 3.9 to 6.3 s |
+| 1 minute | 4.0 and 4.3 s | 3.5 to 10.3 s | 3.7 to 5.1 s |
+| 3 minutes | 26.0 and 26.0 s | 2.1 to 11.3 s | 3.7 to 6.3 s |
 
 The publisher can be reached 1.5 to 4 seconds after its line is back. If an attempt of the page ends just before, the
 page pauses first. Before 0.1.9 it did so for up to 30 seconds, in 0.1.9 for 5, and now for 2. The line drops all packets
