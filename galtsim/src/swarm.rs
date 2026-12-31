@@ -735,13 +735,11 @@ pub async fn run(
         }
         if scenario.hostile && second == TURN_AT {
             let top = scenario.hostile_top.then(|| publisher.log());
-            if let Err(error) = turn_parents(&mut viewers, top.transpose()?, &mut random) {
+            if let Some(unfit) = turn_parents(&mut viewers, top.transpose()?, &mut random)? {
                 // A computer that cannot keep up builds another tree than the one that the attack needs.
                 let host = host.finish()?;
-                if host.kept_up() {
-                    return Err(error);
-                }
-                let report = serde_json::json!({ "error": format!("{error:#}"), "host": host });
+                anyhow::ensure!(!host.kept_up(), unfit);
+                let report = serde_json::json!({ "error": unfit, "host": host });
                 return Ok((Verdict::Invalid, report));
             }
         }
@@ -803,21 +801,21 @@ impl Tree {
     }
 }
 
-/// Turns nodes with children hostile, one for each behaviour. With the publisher's log, its children come first.
+/// Turns nodes with children hostile, one for each behaviour. With the publisher's log, its children come first. If the
+/// tree does not allow that, turns none and says why.
 fn turn_parents(
     viewers: &mut [Node],
     publisher: Option<NodeLog>,
     random: &mut Random,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<&'static str>> {
     let tree = Tree::read(viewers)?;
     let able = (0..viewers.len()).filter(|index| viewers[*index].can_turn);
     let mut able: Vec<usize> = able
         .filter(|index| tree.children(*index).next().is_some())
         .collect();
-    anyhow::ensure!(
-        able.len() >= BEHAVIOURS.len(),
-        "too few of the nodes that can turn have children"
-    );
+    if able.len() < BEHAVIOURS.len() {
+        return Ok(Some("too few of the nodes that can turn have children"));
+    }
     random.shuffle(&mut able);
     let mut behaviours = BEHAVIOURS;
     if let Some(publisher) = publisher {
@@ -828,10 +826,9 @@ fn turn_parents(
         let logs = logs.collect::<anyhow::Result<Vec<_>>>()?;
         let is_top = |index: &usize| logs[*index].parent_at(u64::MAX) == Some(&*publisher.peer);
         able.sort_by_key(|index| !is_top(index));
-        anyhow::ensure!(
-            able.iter().take_while(|index| is_top(index)).count() == 2,
-            "the publisher's children cannot both turn"
-        );
+        if able.iter().take_while(|index| is_top(index)).count() != 2 {
+            return Ok(Some("the publisher's children cannot both turn"));
+        }
     }
     for (index, behaviour) in able.into_iter().zip(behaviours) {
         let node = &mut viewers[index];
@@ -841,7 +838,7 @@ fn turn_parents(
         fs::rename(&draft, node.turn())?;
         node.hostile = Some(behaviour);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Cuts off random viewers that serve at least two others, and notes who hangs below them.
