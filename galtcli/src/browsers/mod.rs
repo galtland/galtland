@@ -453,10 +453,15 @@ impl Browser {
         serving.copy.report(serving.waits_since, sent);
     }
 
-    /// Whether it has to be left: it did not get through, or does not confirm what it got.
-    fn is_overdue(&self, now: Instant) -> bool {
+    /// Why it has to be left, if it has to.
+    fn fails(&self, now: Instant) -> Option<&'static str> {
         let is_late = now >= self.deadline;
-        is_late && self.serving.as_ref().is_none_or(Serving::owes) || self.rtc.is_lost()
+        match &self.serving {
+            _ if self.rtc.is_lost() => Some("it does not answer"),
+            None if is_late => Some("it did not get through"),
+            Some(serving) if is_late && serving.owes() => Some("it does not confirm what it got"),
+            _ => None,
+        }
     }
 
     fn has_everything(&self) -> bool {
@@ -559,7 +564,9 @@ impl Browsers {
         let Some(browser) = self.browsers.get_mut(&id) else {
             return Ok(());
         };
-        anyhow::ensure!(!browser.is_overdue(now), "it does not answer");
+        if let Some(why) = browser.fails(now) {
+            anyhow::bail!(why);
+        }
         if let (Some(others), Some(serving)) = (others, &mut browser.serving) {
             serving.tell_at = now + TELL;
             serving.send(&mut browser.rtc, others)?;
