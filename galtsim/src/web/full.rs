@@ -29,7 +29,7 @@ const IN_TIME_MS: f64 = 3_000.0;
 /// For the stand-ins to get their slots, and then for Chromium to get going.
 const SETTLING: Duration = Duration::from_secs(15);
 const WATCHING: Duration = Duration::from_secs(30);
-/// Until the last frames and reports of that time are there. The stand-ins report a group two groups later.
+/// Until the last frames and reports of that time are there.
 const REPORTING: Duration = Duration::from_secs(5);
 
 pub async fn run(
@@ -81,22 +81,21 @@ pub async fn run(
     let until_us = crate::now_us();
     sleep(REPORTING).await;
 
-    // All groups that began and ended within that time.
+    // All groups that began and ended within that time. One has ended if the log goes on with the next.
     let published = broadcast.publisher.log()?.frames;
     let mut groups = BTreeMap::<u64, Vec<Entry>>::new();
     for frame in published {
         groups.entry(frame.group).or_default().push(frame);
     }
     let within = |frame: &Entry| (from_us..until_us).contains(&frame.logged_us);
-    groups.retain(|_, frames| frames.iter().all(within));
+    let last = groups.keys().next_back().copied().unwrap_or(0);
+    groups.retain(|group, frames| *group < last && frames.iter().all(within));
     let expected: usize = groups.values().map(Vec::len).sum();
     let taken = others.taken();
     let got = |viewer| {
-        let each = groups.iter().map(|(group, frames)| {
-            let got: usize = taken.get(&(viewer, *group)).copied().unwrap_or(0);
-            got.min(frames.len())
-        });
-        each.sum::<usize>()
+        let frames = groups.values().flatten();
+        let got = |frame: &&Entry| taken.contains(&(viewer, frame.group, frame.frame, frame.hash));
+        frames.filter(got).count()
     };
     let least_got = (0..SLOTS - 1).map(got).min().unwrap_or(0);
 
@@ -136,7 +135,7 @@ pub async fn run(
     let memory_mb = usage.peak_memory_kb as f64 / 1024.0;
     println!(
         "{served} served, {lost} lost, {sent_mbit:.1} Mbit/s, {cpu_percent:.1}% of a core, {memory_mb:.0} MB; of \
-         {expected} frames each stand-in got {least_got} or more; Chromium: {:.2}% in time, first frame \
+         {expected} frames each stand-in got at least {least_got} whole and unaltered; Chromium: {:.2}% in time, first frame \
          {first_ms:?} ms, {pictures_per_s:.1} pictures per second, longest stop {longest_stop_ms:.0} ms, half of \
          the frames within {:?} ms, 95% within {:?} ms",
         in_time * 100.0,

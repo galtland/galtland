@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -480,19 +480,24 @@ impl Node {
         self.stderr.text().matches("serving browser").count()
     }
 
-    /// How many frames of each group the stand-ins for browsers in this program got, by their number.
-    pub fn taken(&self) -> BTreeMap<(usize, u64), usize> {
-        let mut taken = BTreeMap::new();
-        for line in self.stdout.text().lines() {
+    /// The frames that each of the stand-ins for browsers in this program got whole: its number, then the group, the
+    /// number and the hash of each.
+    pub fn taken(&self) -> BTreeSet<(usize, u64, u32, u64)> {
+        let text = self.stdout.text();
+        let taken = text.lines().filter_map(|line| {
             let fields: Vec<&str> = line.split(',').collect();
-            if let ["taken", viewer, group, frames] = fields[..]
-                && let (Ok(viewer), Ok(group), Ok(frames)) =
-                    (viewer.parse(), group.parse(), frames.parse())
-            {
-                taken.insert((viewer, group), frames);
-            }
-        }
-        taken
+            let ["taken", viewer, group, frame, hash] = fields[..] else {
+                return None;
+            };
+            let hash = u64::from_str_radix(hash, 16).ok()?;
+            Some((
+                viewer.parse().ok()?,
+                group.parse().ok()?,
+                frame.parse().ok()?,
+                hash,
+            ))
+        });
+        taken.collect()
     }
 
     /// How many of them left or were left so far.

@@ -2,7 +2,6 @@
 
 //! Many browsers at once that want everything a gateway has.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -28,7 +27,8 @@ fn aim(target: &WebLink) -> anyhow::Result<(Gateway, Track)> {
 }
 
 /// Watches as so many browsers, until it is stopped. Whoever finds no slot is in the way of others who look for a path,
-/// and tries again. All have new keys each time. Prints how many frames of each group each of them got.
+/// and tries again. All have new keys each time. Prints every frame that one of them got whole, with a hash of
+/// its payload as in the log of a node.
 pub async fn crowd(target: WebLink, relays: Relays, count: usize) -> anyhow::Result<()> {
     let (gateway, track) = aim(&target)?;
     let crowd = LocalSet::new();
@@ -59,18 +59,32 @@ async fn watch(
     let mut browser = timeout(PATIENCE, connects).await??;
     browser.say(Up::Start(None))?;
     let (mut taken, mut confirmed) = (0, 0);
-    let mut groups = BTreeMap::<u64, usize>::new();
+    let mut frame = None;
     loop {
         let message = timeout(PATIENCE, browser.message()).await??;
         taken += message.len() as u64;
-        if let Some(Down::Frame { group, .. }) = Down::decode(&message) {
-            *groups.entry(group).or_default() += 1;
-            // Frames of two groups can come in turn.
-            if groups.len() > 2
-                && let Some((group, frames)) = groups.pop_first()
-            {
-                println!("taken,{viewer},{group},{frames}");
+        match Down::decode(&message) {
+            Some(Down::Frame {
+                group,
+                header,
+                payload,
+            }) => {
+                // Its number comes first, and the length of its payload after a time and a byte of flags.
+                let number = u32::from_be_bytes(header[..4].try_into()?);
+                let len = u32::from_be_bytes(header[13..17].try_into()?) as usize;
+                frame = Some((group, number, len, payload.to_vec()));
             }
+            Some(Down::More(more)) => {
+                let (.., payload) = frame.as_mut().context("the rest of no frame")?;
+                payload.extend_from_slice(more);
+            }
+            _ => {}
+        }
+        if let Some((group, number, _, payload)) =
+            frame.take_if(|(.., len, payload)| payload.len() >= *len)
+        {
+            let hash = blake3::hash(&payload).to_hex();
+            println!("taken,{viewer},{group},{number},{}", &hash[..16]);
         }
         if taken - confirmed >= CONFIRM_EVERY {
             confirmed = taken;
