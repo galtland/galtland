@@ -438,6 +438,25 @@ more of its processor. So the quarter of a core is harder than that, and the slo
 Ten seconds after the tab went to the background without sound, or the phone was locked, nothing was downloaded. With
 sound the stream went on. All buttons were on the screen and at least 44 points high, upright and sideways.
 
+### A full gateway
+
+`web-full`: a publisher streams a clip and serves 32 browsers, the most it takes. 31 of them are stand-ins, which take
+and confirm the stream and show nothing. The last is Chromium with the real page. 30 seconds each on 2026-12-31:
+
+| | Limit | Seeds 1, 2, 3 |
+|---|---|---|
+| Browsers served, and lost meanwhile | 32, 0 | 32, 0 in each |
+| Sent by the publisher | 3.8 Mbit/s for each | 136 Mbit/s |
+| First frame in Chromium | 10 s | 1.4, 1.4, 1.3 s |
+| Pictures shown | 29 per second | 29.1, 29.7, 29.6 |
+| Longest stop | 2 s | 0.05, 0.05, 0.07 s |
+| 95% of the frames within | 3 s for 99.9% | 0.06, 0.06, 0.07 s |
+| Processor and memory of the publisher | | 40% of a core, 31 MB |
+
+Few home lines have so much upload. In runs that do not count, because the simulator itself got too little processor time,
+the publisher left up to 6 of the stand-ins within those 30 seconds. They all share one thread, unlike real viewers.
+Chromium went on meanwhile.
+
 ### The publisher was offline
 
 `web-outage`: the publisher's line is dead for one and for three minutes while Chromium and Firefox watch. From when the
@@ -716,5 +735,5 @@ A browser on a network with only IPv6 cannot watch now, unless its provider tran
 - Two real homes, each behind its own router. Also more than one pair of real networks, and Firefox between them.
 - Real home routers. Ports were opened only by miniupnpd, on a simulated router.
 - IPv6. The socket for browsers uses IPv4 only.
-- More than 11 browsers at once, and more than 10 at one gateway.
+- More than 11 real browsers at once. Of the [32 at one gateway](#a-full-gateway) 31 were stand-ins.
 - Browsers with their own power saving, which may stop a page in the background altogether.
