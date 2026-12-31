@@ -64,7 +64,8 @@ that are there can go on. You can [run a server of your own](docs/server.md), an
 
 **How many can watch** depends on your upload. Each person in a browser takes a whole copy from somebody with `galt`: of the
 12 Mbit/s that `galt` takes at most by itself, a stream of 4 Mbit/s fits in twice. If you have more, say so with
-`--upload-kbit`. People with `galt` who give upload make room for more.
+`--upload-kbit`. People with `galt` who give upload make room for more. `galt` tells you the first time that somebody finds
+no free place.
 
 **If something does not work**, `galt` says what, and mostly what to do. If many people see the stream stop and jump, your
 upload is probably too small for it: choose a lower bitrate in OBS. If it is one person, it can be their line.
