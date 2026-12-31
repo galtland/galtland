@@ -2,13 +2,14 @@
 
 //! Many browsers at once that want everything a gateway has.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Context;
 use galtcli::browsers::client::{Browser, Talk};
 use galtcli::browsers::rtc::Identity;
 use galtcli::relays::Relays;
-use galtcore::browser::{Ask, CONFIRM_EVERY, Gateway, Reply, Up, WebLink};
+use galtcore::browser::{Ask, CONFIRM_EVERY, Down, Gateway, Reply, Up, WebLink};
 use galtcore::id::Track;
 use galtcore::random::Random;
 use tokio::net::UdpSocket;
@@ -27,15 +28,15 @@ fn aim(target: &WebLink) -> anyhow::Result<(Gateway, Track)> {
 }
 
 /// Watches as so many browsers, until it is stopped. Whoever finds no slot is in the way of others who look for a path,
-/// and tries again. All have new keys each time.
+/// and tries again. All have new keys each time. Prints how many frames of each group each of them got.
 pub async fn crowd(target: WebLink, relays: Relays, count: usize) -> anyhow::Result<()> {
     let (gateway, track) = aim(&target)?;
     let crowd = LocalSet::new();
-    for _ in 0..count {
+    for viewer in 0..count {
         let relays = relays.clone();
         crowd.spawn_local(async move {
             loop {
-                let _ = watch(&relays, gateway, track).await;
+                let _ = watch(&relays, gateway, track, viewer).await;
                 let _ = offer_and_wait(&relays, gateway).await;
                 sleep(Duration::from_millis(100)).await;
             }
@@ -46,15 +47,31 @@ pub async fn crowd(target: WebLink, relays: Relays, count: usize) -> anyhow::Res
 }
 
 /// Takes the stream as a viewer does.
-async fn watch(relays: &Relays, gateway: Gateway, track: Track) -> anyhow::Result<()> {
+async fn watch(
+    relays: &Relays,
+    gateway: Gateway,
+    track: Track,
+    viewer: usize,
+) -> anyhow::Result<()> {
     const PATIENCE: Duration = Duration::from_secs(3);
 
     let connects = Browser::connect(relays, gateway, track);
     let mut browser = timeout(PATIENCE, connects).await??;
     browser.say(Up::Start(None))?;
     let (mut taken, mut confirmed) = (0, 0);
+    let mut groups = BTreeMap::<u64, usize>::new();
     loop {
-        taken += timeout(PATIENCE, browser.message()).await??.len() as u64;
+        let message = timeout(PATIENCE, browser.message()).await??;
+        taken += message.len() as u64;
+        if let Some(Down::Frame { group, .. }) = Down::decode(&message) {
+            *groups.entry(group).or_default() += 1;
+            // Frames of two groups can come in turn.
+            if groups.len() > 2
+                && let Some((group, frames)) = groups.pop_first()
+            {
+                println!("taken,{viewer},{group},{frames}");
+            }
+        }
         if taken - confirmed >= CONFIRM_EVERY {
             confirmed = taken;
             browser.say(Up::Confirm(taken))?;

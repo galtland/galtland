@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -477,6 +478,21 @@ impl Node {
     /// How many browsers got a slot here so far.
     pub fn browsers_served(&self) -> usize {
         self.stderr.text().matches("serving browser").count()
+    }
+
+    /// How many frames of each group the stand-ins for browsers in this program got, by their number.
+    pub fn taken(&self) -> BTreeMap<(usize, u64), usize> {
+        let mut taken = BTreeMap::new();
+        for line in self.stdout.text().lines() {
+            let fields: Vec<&str> = line.split(',').collect();
+            if let ["taken", viewer, group, frames] = fields[..]
+                && let (Ok(viewer), Ok(group), Ok(frames)) =
+                    (viewer.parse(), group.parse(), frames.parse())
+            {
+                taken.insert((viewer, group), frames);
+            }
+        }
+        taken
     }
 
     /// How many of them left or were left so far.
