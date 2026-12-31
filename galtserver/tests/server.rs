@@ -253,14 +253,15 @@ async fn connect_tls(server: &Server) -> anyhow::Result<TlsStream<TcpStream>> {
     Ok(tls.connect(ServerName::try_from(HERE)?, stream).await?)
 }
 
-/// The files that the page has in its sources. So a new one cannot be forgotten in the list of what is served.
+/// The files that the page has in its sources, and those that are made. So a new one cannot be forgotten in the list of
+/// what is served.
 fn names_of_page() -> anyhow::Result<Vec<String>> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../galtweb/www");
-    let mut names = Vec::new();
+    let mut names = vec!["galtweb.js".to_owned(), "galtweb_bg.wasm".to_owned()];
     for file in fs::read_dir(folder)? {
         names.extend(file?.file_name().into_string());
     }
-    anyhow::ensure!(names.len() > 1, "the page has no files");
+    anyhow::ensure!(names.len() > 3, "the page has no files");
     Ok(names)
 }
 

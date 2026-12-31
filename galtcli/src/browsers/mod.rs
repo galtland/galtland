@@ -556,17 +556,15 @@ impl Browsers {
         };
         let place = browser.place();
         // Before the handshake, which takes a few signatures.
-        let peer = browser.peer;
         let room = (browser.serving.is_none()).then(|| self.room(place));
         if matches!(room, Some(None)) {
-            self.turn_away(peer);
+            self.config.upload.turn_browser_away();
             anyhow::bail!("no slot for it");
         }
         let room = room.flatten();
-        let others = (self.browsers.get(&id))
-            .and_then(|browser| browser.serving.as_ref())
+        let others = (browser.serving.as_ref())
             .is_some_and(|serving| now >= serving.tell_at)
-            .then(|| Down::others(&self.directory.free(&mut self.random, peer)));
+            .then(|| Down::others(&self.directory.free(&mut self.random, browser.peer)));
         let Some(browser) = self.browsers.get_mut(&id) else {
             return Ok(());
         };
@@ -664,14 +662,6 @@ impl Browsers {
             return Some(Room::Free);
         }
         gives_way(&self.places(true), place).map(Room::Of)
-    }
-
-    /// There is no slot for this browser. If no other gateway has one either, the user should know.
-    fn turn_away(&mut self, peer: PeerId) {
-        let upload = &self.config.upload;
-        if !upload.is_without_browsers() && self.directory.free(&mut self.random, peer).is_empty() {
-            upload.turn_away();
-        }
     }
 
     /// Whether a slot is free. Somebody else is better while this node looks for the stream itself.
@@ -777,7 +767,7 @@ impl Browsers {
             }
             Ask::Hello(_) => {
                 if self.room(None).is_none() {
-                    self.turn_away(peer);
+                    self.config.upload.turn_browser_away();
                 }
                 Some(self.welcome(peer, None, may_come, now))
             }
@@ -885,7 +875,11 @@ impl Browsers {
         if let Some(id) = old.find(|(_, old)| old.peer == peer).map(|(id, _)| *id) {
             self.leave(id, &anyhow::anyhow!("it came back"));
         }
-        anyhow::ensure!(self.room(None).is_some(), "no slot");
+        if self.room(None).is_none() {
+            // Another one was quicker.
+            self.config.upload.turn_browser_away();
+            anyhow::bail!("no slot");
+        }
         anyhow::ensure!(self.offers.has_room(now), "too many in a second");
         self.offers.count();
         let opening = self.places(false);

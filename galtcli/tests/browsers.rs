@@ -364,9 +364,9 @@ async fn an_address_has_every_slot_only_until_another_one_comes() -> anyhow::Res
         let mut first = gateway.watcher(many).await?;
         let _second = gateway.watcher(many).await?;
         let mut third = gateway.watcher(many).await?;
-        assert!(!gateway.upload.has_turned_away());
+        assert!(!gateway.upload.has_turned_browser_away());
         assert!(gateway.watcher(many).await.is_err());
-        assert!(gateway.upload.has_turned_away());
+        assert!(gateway.upload.has_turned_browser_away());
         let _fourth = gateway.watcher(other).await?;
         // Now it is one against two, and nobody gains by a change.
         assert!(gateway.watcher(other).await.is_err());

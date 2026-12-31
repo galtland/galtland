@@ -31,7 +31,7 @@ pub struct Upload {
     /// Slots that browsers have now, and that they may have.
     browsers: AtomicU8,
     for_browsers: watch::Sender<u8>,
-    /// Whether somebody found no place here, and nobody else to ask.
+    /// Whether a browser ever found every slot here taken.
     turned_away: AtomicBool,
 }
 
@@ -59,16 +59,19 @@ impl Upload {
         self.is_told
     }
 
-    /// Whether the user wants no browsers here at all.
-    pub fn is_without_browsers(&self) -> bool {
-        self.fixed.is_some_and(|(_, browsers)| browsers == 0)
+    /// How many browsers the user lets in, if they said that.
+    pub fn told_browsers(&self) -> Option<u8> {
+        self.fixed.map(|(_, browsers)| browsers)
     }
 
-    pub fn turn_away(&self) {
-        self.turned_away.store(true, Ordering::Relaxed);
+    /// Every slot is taken, and a browser wanted one. A user who wants no browsers has nothing to learn from that.
+    pub fn turn_browser_away(&self) {
+        if self.told_browsers() != Some(0) {
+            self.turned_away.store(true, Ordering::Relaxed);
+        }
     }
 
-    pub fn has_turned_away(&self) -> bool {
+    pub fn has_turned_browser_away(&self) -> bool {
         self.turned_away.load(Ordering::Relaxed)
     }
 

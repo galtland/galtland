@@ -63,9 +63,9 @@ it before it gives you links, the page does not open, and whoever loses their co
 that are there can go on. You can [run a server of your own](docs/server.md), and name it with `--server`.
 
 **How many can watch** depends on your upload. Each person in a browser takes a whole copy from somebody with `galt`: of the
-12 Mbit/s that `galt` takes at most by itself, a stream of 4 Mbit/s fits in twice. If you have more, say so with
-`--upload-kbit`. People with `galt` who give upload make room for more. `galt` tells you the first time that somebody finds
-no free place.
+12 Mbit/s of upload that `galt` plans with by itself, a stream of 4 Mbit/s fits in twice. If you have more, say so with
+`--upload-kbit`. People with `galt` who give upload make room for more. `galt` tells you the first time that somebody asks
+to watch and finds every place at your computer taken.
 
 **If something does not work**, `galt` says what, and mostly what to do. If many people see the stream stop and jump, your
 upload is probably too small for it: choose a lower bitrate in OBS. If it is one person, it can be their line.
@@ -74,7 +74,7 @@ upload is probably too small for it: choose a lower bitrate in OBS. If it is one
 | Option | What for |
 |---|---|
 | `--bitrate 6000000` | A stream of up to 6 Mbit/s in place of 4 |
-| `--upload-kbit 20000` | How much of your upload `galt` may take, in place of 12,000 kbit/s |
+| `--upload-kbit 20000` | How much upload `galt` plans with, in place of 12,000 kbit/s |
 | `--no-port-mapping` | Ask the router for nothing. People in some networks cannot watch then |
 | `--no-browsers` | Only for people with `galt` |
 | `--key FILE`, `--new-channel` | Another stream key than the one that is kept, or one for this time only |
@@ -94,8 +94,9 @@ somebody sent you:
 If you have upload to give, `--upload-kbit 10000` passes the stream on to others. `./galt relay` does that without a
 window. The part that decodes what others send is locked in: it has no network and none of your files.
 
-Some networks let nobody through, such as those of some companies. `galt` and the page say so. The clocks of all computers
-that run `galt` must be right to about 2 seconds. The page can do with a wrong one in many cases.
+Some networks let nobody through, such as those of some companies. `galt` and the page say so when they reach nobody
+directly. The clocks of all computers that run `galt` must be right to about 2 seconds. The page can do with a wrong one
+in many cases.
 
 ## More
 

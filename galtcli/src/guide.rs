@@ -87,8 +87,8 @@ impl Guide<'_> {
             eprintln!("- {server} introduces viewers to you. It sees addresses, never the video.");
         }
         eprintln!(
-            "- The video goes straight to people who watch, and some may pass it on. They see your IP address, and you theirs.\n- It takes up to {} \
-             Mbit/s of your upload.",
+            "- The video goes straight to people who watch, and some may pass it on. They see your IP address, and you theirs.\n- It plans with {} \
+             Mbit/s of your upload, which decides how many copies of the stream it sends at a time.",
             f64::from(self.upload_kbit) / 1000.0
         );
         eprintln!(

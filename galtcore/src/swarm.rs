@@ -168,6 +168,7 @@ pub struct Swarm {
     accusations: Vec<Accusation>,
     /// Peers whose accusation had another one replaced, and those that were replaced. No accusation of theirs counts.
     spent: PeerSet,
+    has_turned_away: bool,
     /// The child this node displaced. A slot is held for it until then.
     expected: Option<(PeerId, Millis)>,
     /// `None` for the publisher.
@@ -309,6 +310,7 @@ impl Swarm {
             open: Vec::new(),
             accusations: Vec::new(),
             spent: PeerSet::default(),
+            has_turned_away: false,
             expected: None,
             up: root.map(|root| Up {
                 root,
@@ -434,6 +436,11 @@ impl Swarm {
         mem::take(&mut self.actions)
     }
 
+    /// Whether somebody who wanted the stream was ever refused because every slot was taken.
+    pub fn has_turned_away(&self) -> bool {
+        self.has_turned_away
+    }
+
     /// How many children this node serves.
     pub fn served(&self) -> usize {
         self.with_role(Role::Served).len()
@@ -551,6 +558,7 @@ impl Swarm {
             Want::Stream | Want::Slot => free > 0 || victim.is_some(),
         };
         if !has_room {
+            self.has_turned_away |= ask.want != Want::Standby && self.reach.joins(ask.reach);
             let notice = self.refusal(peer, ask.reach);
             return self.actions.push(Action::Notify(id, notice));
         }

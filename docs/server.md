@@ -275,7 +275,8 @@ The service runs as a user of its own that exists only while it runs. It may lis
 else, sees no home folders or devices, writes only to `/var/lib/galt-server`, and gets at most 1.5 GB of memory.
 
 The page is read once at the start and served from memory. Only the files that belong to it are served, by name,
-whatever else is in the folder. Its headers let it contact only the servers in its settings.
+whatever else is in the folder. Its headers let it open HTTP and WebSocket connections only to this server and to those in
+its settings. The video comes over WebRTC, which no such header covers.
 
 ## Measured results
 

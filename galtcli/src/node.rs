@@ -16,7 +16,7 @@ use galtcore::link::Candidate;
 use galtcore::media::Media;
 use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation, WRONG_CLOCK_US};
 use galtcore::swarm::{Action, ChildId, Millis, ParentId, SILENT, Swarm};
-use galtcore::wire::{Notice, NoticeKind, Request, Want};
+use galtcore::wire::{Notice, NoticeKind, Request};
 use iroh::endpoint::{Connection, Incoming};
 use iroh::{Endpoint, Watcher};
 use tokio::sync::{mpsc, watch};
@@ -184,11 +184,13 @@ pub async fn run(
         if !is_publisher && !node.was_direct && node.started.elapsed() > NO_PATH {
             anyhow::ensure!(
                 node.silence.was_answered(),
-                "nobody who passes this broadcast on answered. Perhaps it is over, or this computer has no internet"
+                "nobody who passes this broadcast on answered within 30 seconds. Perhaps it is over, or this computer has \
+                 no internet"
             );
             anyhow::bail!(
-                "no direct connection to any node was possible. Relays only introduce nodes, they carry no video. The \
-                 router or network here may block direct connections"
+                "no direct connection to anybody was possible within 30 seconds. Relays only introduce nodes, they \
+                 carry no video. The router or network here may block direct connections, or everybody who answered was \
+                 busy"
             );
         }
         if node.swarm.is_unknown() {
@@ -241,10 +243,8 @@ struct Node {
     /// Whether the user knows that the line carries less than they said, and that the only child gets too little.
     knows_full: bool,
     knows_only_one: bool,
-    /// Whether the user knows that somebody found no place.
+    /// Whether the user knows that every slot was taken when somebody asked.
     knows_turned_away: bool,
-    /// How many nodes may get the stream from here now.
-    slots: u8,
     swarm: Swarm,
     timeline: Timeline,
     cache: Arc<LiveCache>,
@@ -264,6 +264,8 @@ struct Node {
     /// How far this node's clock is ahead of the publisher's, if that is too far.
     clock_error_us: Option<i64>,
     silence: Silence,
+    /// Has a slot for this node, which waits for a direct path.
+    held: Option<ParentId>,
 }
 
 struct Child {
@@ -273,8 +275,6 @@ struct Child {
     resume: Option<(u64, u32)>,
     /// Whether it is a child or a standby, and no stranger any more.
     is_settled: bool,
-    /// Whether it asked for the stream itself, and not only for somebody to turn to later.
-    wants_stream: bool,
     is_served: bool,
     /// Whether it was told to go. What it asks for then is not heard.
     is_leaving: bool,
@@ -318,7 +318,6 @@ impl Node {
             knows_full: false,
             knows_only_one: false,
             knows_turned_away: false,
-            slots: 0,
             timeline: Timeline::default(),
             cache,
             shared,
@@ -334,6 +333,7 @@ impl Node {
             was_direct: false,
             clock_error_us: None,
             silence: Silence::default(),
+            held: None,
         };
         (node, receiver)
     }
@@ -392,33 +392,36 @@ impl Node {
         }
     }
 
-    /// Tells whoever watches why nothing comes.
+    /// Tells whoever watches what is known while nothing comes.
     fn look_at_silence(&mut self) {
         if self.root.is_none() {
             return;
         }
-        if let Some(why) = self.silence.look(self.now(), self.parent.is_some()) {
-            warn!("{}", why.text());
+        let is_held = self.held.is_some_and(|id| self.parents.contains_key(&id));
+        if let Some(seen) = self.silence.look(self.now(), is_held) {
+            warn!("{}", seen.text());
         }
     }
 
-    /// Tells the publisher that somebody would watch if there were more upload.
+    /// Tells the publisher that more people would watch from here if there were more slots.
     fn look_at_turned_away(&mut self) {
-        let is_publisher = self.root.is_none();
-        if self.knows_turned_away || !is_publisher || !self.upload.has_turned_away() {
+        let by_browser = self.upload.has_turned_browser_away();
+        let is_new = by_browser || self.swarm.has_turned_away();
+        if self.root.is_some() || !is_new || mem::replace(&mut self.knows_turned_away, true) {
             return;
         }
-        self.knows_turned_away = true;
-        let slots = self.judge.slots();
-        let hint = if self.upload.is_told() || self.judge.is_full() {
-            "A lower bitrate in OBS makes room for more"
+        let hint = if by_browser && self.upload.told_browsers().is_some() {
+            "--browsers says how many browsers may watch from here"
+        } else if self.judge.is_full() {
+            "Your line carries no more copies of this stream now. A lower bitrate makes room for more: set it in OBS, and \
+             start galt with a --bitrate that fits"
         } else {
-            "If your line has more than galt takes, say so with --upload-kbit when you start it the next time. A lower \
-             bitrate in OBS makes room, too"
+            "If your line has upload to spare, start galt with a higher --upload-kbit. Or take a lower bitrate: set it in \
+             OBS, and start galt with a --bitrate that fits"
         };
         warn!(
-            "somebody wants to watch and finds no free place: your upload is given to {slots} at a time. {hint}. So do \
-             people who watch with galt and give some of their upload, with --upload-kbit"
+            "somebody asked to watch, and every place here was taken. They can still get in if somebody who watches with \
+             galt has a place for them. {hint}"
         );
     }
 
@@ -426,7 +429,6 @@ impl Node {
     fn decide(&mut self, observe: &mut impl FnMut(Observed<'_>)) {
         let served = u8::try_from(self.swarm.served()).unwrap_or(u8::MAX);
         let slots = self.upload.divide(self.judge.slots(), served);
-        self.slots = slots;
         self.swarm.set_slots(slots);
         let actions = self.swarm.poll(self.now());
         // Children hear of a new path before they get anything over it.
@@ -519,7 +521,6 @@ impl Node {
     }
 
     fn notify(&mut self, id: ChildId, notice: Notice) {
-        let is_full = self.swarm.served() >= usize::from(self.slots);
         let Some(child) = self.children.get_mut(&id) else {
             return;
         };
@@ -529,10 +530,6 @@ impl Node {
             // A former standby counts nowhere, so it must not stay.
             NoticeKind::Refused | NoticeKind::UnknownTrack | NoticeKind::Free => {
                 child.is_leaving = true;
-                let is_lost = notice.kind == NoticeKind::Refused && notice.candidates.is_empty();
-                if is_lost && child.wants_stream && is_full {
-                    self.upload.turn_away();
-                }
             }
             _ => {
                 child.is_settled = true;
@@ -555,12 +552,15 @@ impl Node {
         match event {
             Event::Frame { id, frame } => return self.receive(id, frame, now, observe),
             Event::Notice { id, notice } => {
-                let is_root = self.parents.get(&id).map(|(peer, _)| *peer) == self.root;
-                let is_full = is_root && notice.kind == NoticeKind::Refused;
-                self.silence.answer(now, is_full);
+                // Whatever comes from a connection that this node left counts for nothing.
+                let is_root = Some(self.parents.get(&id)?.0) == self.root;
+                let is_refusal = is_root && notice.kind == NoticeKind::Refused;
                 if let Err(violation) = self.swarm.notice(id, notice, now) {
                     let (peer, _) = self.parents.remove(&id)?;
                     self.bar(peer, violation, observe);
+                } else {
+                    self.silence.answer(now, is_refusal);
+                    self.held.take_if(|held| *held == id);
                 }
             }
             // The publisher's clock is the one that frames are judged by. Whoever else is wrong only harms itself.
@@ -571,7 +571,8 @@ impl Node {
                 }
             }
             Event::Punching(id) => {
-                self.silence.punching(now);
+                self.silence.answer(now, false);
+                self.held = Some(id);
                 self.swarm.punching(id, now);
             }
             Event::Direct => self.was_direct = true,
@@ -599,7 +600,6 @@ impl Node {
                     heard_us,
                     resume: None,
                     is_settled: false,
-                    wants_stream: false,
                     is_served: false,
                     is_leaving: false,
                 };
@@ -622,7 +622,6 @@ impl Node {
                 }
                 if track == self.track {
                     child.resume = resume;
-                    child.wants_stream = ask.want != Want::Standby;
                     self.swarm.request(id, child.peer, addr, &ask, now);
                 } else {
                     let notice = Notice {
@@ -662,9 +661,10 @@ impl Node {
         // Media too old to pass on is no reason to stay with a parent.
         let is_useful = is_new && now_us() <= position.timestamp_us.saturating_add(FORWARD_AGE_US);
         if is_new {
+            self.silence.frame(now);
             // While the publisher has nothing to send, its frames are empty.
-            if !frame.payload().is_empty() && self.silence.end(now) {
-                info!("the broadcast goes on");
+            if is_useful && !frame.payload().is_empty() && self.silence.end(now) {
+                info!("the broadcast is coming in");
             }
             observe(Observed::Frame(&frame));
             self.cache.push(frame);

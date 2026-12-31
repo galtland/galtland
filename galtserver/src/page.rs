@@ -17,6 +17,7 @@ use http::header::{
     IF_NONE_MATCH, RETRY_AFTER, VARY,
 };
 use http::{HeaderMap, Response, StatusCode};
+use tracing::warn;
 
 use crate::http::{Body, body, empty, text};
 use crate::limits::Limit;
@@ -74,7 +75,13 @@ impl Page {
         if let Some(folder) = folder {
             for (name, kind) in FILES {
                 let content = match std::fs::read(folder.join(name)) {
-                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        warn!(
+                            "{name} is missing in {}, so the page may not work",
+                            folder.display()
+                        );
+                        continue;
+                    }
                     read => read.with_context(|| format!("could not read {name} of the page"))?,
                 };
                 files.insert(format!("/{name}"), File::new(kind, content)?);
