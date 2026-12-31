@@ -168,13 +168,15 @@ could be heard before and the sound is still on. There is one quality, so it has
 
 After one second without a frame that it can use, a browser asks three gateways at once, one from its link and two that
 it heard of. It keeps listening to the old one meanwhile and goes on at the frame it lacks. A gateway that sends
-anything invalid is left at once and never asked again. The one exception is a frame that is too old, since that happens
-to an honest gateway when the device was asleep. A gateway without a stream of its own offers no slot.
+anything invalid is left at once and never asked again. The exceptions are frames that seem too old or from the
+future, since that happens to an honest gateway when the device was asleep or its clock is wrong. A gateway without a stream of its own offers no slot.
 
 If an attempt with a gateway fails, it asks that one again after a second, then after two, and so on up to 30 seconds. In
-the five minutes after the last frame that came in time the pause is 2 seconds at most, whatever the reason, since a
-publisher whose router starts again is mostly back by then. The attempt itself takes time as well: up to 6 seconds
-without an answer, 6 more after a greeting until the channel opens, and 6 more until something comes through it.
+the five minutes after the last frame that came in time this pause is 2 seconds at most, since a publisher whose router
+starts again is mostly back by then. The next attempt can still be later, for example while others are under way, and
+after a [connection that is too slow](#a-connection-that-is-too-slow) the page waits for 30 seconds or more. The attempt
+itself takes time as well: up to 6 seconds without an answer, 6 more after a greeting until the channel opens, and 6 more
+until something comes through it.
 
 **A gateway is judged by what can be played.** Only the next frame in order counts, and only in time. One that leaves
 out groups, or the rest of each, therefore looks as if it sent nothing, and the browser goes on with another. Besides,
