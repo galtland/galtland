@@ -7,7 +7,7 @@
 //! no more arrives than they need. One slow child shows nothing, since it may be its own line.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -31,6 +31,8 @@ pub struct Upload {
     /// Slots that browsers have now, and that they may have.
     browsers: AtomicU8,
     for_browsers: watch::Sender<u8>,
+    /// Whether somebody found no place here, and nobody else to ask.
+    turned_away: AtomicBool,
 }
 
 impl Upload {
@@ -43,6 +45,7 @@ impl Upload {
             line: Arc::default(),
             browsers: AtomicU8::new(0),
             for_browsers: watch::Sender::default(),
+            turned_away: AtomicBool::new(false),
         };
         upload.divide(slots, 0);
         upload
@@ -54,6 +57,19 @@ impl Upload {
 
     pub fn is_told(&self) -> bool {
         self.is_told
+    }
+
+    /// Whether the user wants no browsers here at all.
+    pub fn is_without_browsers(&self) -> bool {
+        self.fixed.is_some_and(|(_, browsers)| browsers == 0)
+    }
+
+    pub fn turn_away(&self) {
+        self.turned_away.store(true, Ordering::Relaxed);
+    }
+
+    pub fn has_turned_away(&self) -> bool {
+        self.turned_away.load(Ordering::Relaxed)
     }
 
     /// Says how many of the slots there are now belong to nodes, which have so many, and leaves the rest to browsers.
@@ -267,6 +283,11 @@ impl Judge {
 
     pub fn slots(&self) -> u8 {
         self.slots
+    }
+
+    /// Whether the line carries fewer copies than the user, or galt by itself, would give.
+    pub fn is_full(&self) -> bool {
+        self.slots < self.most
     }
 
     /// `need` is what one copy takes in bits per second, and `fits` says how many fit in so many.

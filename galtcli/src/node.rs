@@ -16,7 +16,7 @@ use galtcore::link::Candidate;
 use galtcore::media::Media;
 use galtcore::receive::{FORWARD_AGE_US, Timeline, Violation, WRONG_CLOCK_US};
 use galtcore::swarm::{Action, ChildId, Millis, ParentId, SILENT, Swarm};
-use galtcore::wire::{Notice, NoticeKind, Request};
+use galtcore::wire::{Notice, NoticeKind, Request, Want};
 use iroh::endpoint::{Connection, Incoming};
 use iroh::{Endpoint, Watcher};
 use tokio::sync::{mpsc, watch};
@@ -219,6 +219,7 @@ pub async fn run(
             _ = ticks.tick() => {
                 node.look_at_line();
                 node.look_at_silence();
+                node.look_at_turned_away();
             }
             () = updates.finished(), if is_publisher => break,
             () = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
@@ -240,6 +241,10 @@ struct Node {
     /// Whether the user knows that the line carries less than they said, and that the only child gets too little.
     knows_full: bool,
     knows_only_one: bool,
+    /// Whether the user knows that somebody found no place.
+    knows_turned_away: bool,
+    /// How many nodes may get the stream from here now.
+    slots: u8,
     swarm: Swarm,
     timeline: Timeline,
     cache: Arc<LiveCache>,
@@ -268,6 +273,8 @@ struct Child {
     resume: Option<(u64, u32)>,
     /// Whether it is a child or a standby, and no stranger any more.
     is_settled: bool,
+    /// Whether it asked for the stream itself, and not only for somebody to turn to later.
+    wants_stream: bool,
     is_served: bool,
     /// Whether it was told to go. What it asks for then is not heard.
     is_leaving: bool,
@@ -310,6 +317,8 @@ impl Node {
             judge,
             knows_full: false,
             knows_only_one: false,
+            knows_turned_away: false,
+            slots: 0,
             timeline: Timeline::default(),
             cache,
             shared,
@@ -393,10 +402,31 @@ impl Node {
         }
     }
 
+    /// Tells the publisher that somebody would watch if there were more upload.
+    fn look_at_turned_away(&mut self) {
+        let is_publisher = self.root.is_none();
+        if self.knows_turned_away || !is_publisher || !self.upload.has_turned_away() {
+            return;
+        }
+        self.knows_turned_away = true;
+        let slots = self.judge.slots();
+        let hint = if self.upload.is_told() || self.judge.is_full() {
+            "A lower bitrate in OBS makes room for more"
+        } else {
+            "If your line has more than galt takes, say so with --upload-kbit when you start it the next time. A lower \
+             bitrate in OBS makes room, too"
+        };
+        warn!(
+            "somebody wants to watch and finds no free place: your upload is given to {slots} at a time. {hint}. So do \
+             people who watch with galt and give some of their upload, with --upload-kbit"
+        );
+    }
+
     /// Carries out what is due.
     fn decide(&mut self, observe: &mut impl FnMut(Observed<'_>)) {
         let served = u8::try_from(self.swarm.served()).unwrap_or(u8::MAX);
         let slots = self.upload.divide(self.judge.slots(), served);
+        self.slots = slots;
         self.swarm.set_slots(slots);
         let actions = self.swarm.poll(self.now());
         // Children hear of a new path before they get anything over it.
@@ -489,6 +519,7 @@ impl Node {
     }
 
     fn notify(&mut self, id: ChildId, notice: Notice) {
+        let is_full = self.swarm.served() >= usize::from(self.slots);
         let Some(child) = self.children.get_mut(&id) else {
             return;
         };
@@ -498,6 +529,10 @@ impl Node {
             // A former standby counts nowhere, so it must not stay.
             NoticeKind::Refused | NoticeKind::UnknownTrack | NoticeKind::Free => {
                 child.is_leaving = true;
+                let is_lost = notice.kind == NoticeKind::Refused && notice.candidates.is_empty();
+                if is_lost && child.wants_stream && is_full {
+                    self.upload.turn_away();
+                }
             }
             _ => {
                 child.is_settled = true;
@@ -564,6 +599,7 @@ impl Node {
                     heard_us,
                     resume: None,
                     is_settled: false,
+                    wants_stream: false,
                     is_served: false,
                     is_leaving: false,
                 };
@@ -586,6 +622,7 @@ impl Node {
                 }
                 if track == self.track {
                     child.resume = resume;
+                    child.wants_stream = ask.want != Want::Standby;
                     self.swarm.request(id, child.peer, addr, &ask, now);
                 } else {
                     let notice = Notice {

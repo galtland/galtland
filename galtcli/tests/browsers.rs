@@ -58,6 +58,7 @@ struct Gateway {
     relays: Relays,
     name: browser::Gateway,
     cache: Arc<LiveCache>,
+    upload: Arc<Upload>,
     serving: JoinHandle<anyhow::Result<()>>,
 }
 
@@ -96,9 +97,10 @@ async fn gateway_at(relay: Server, relays: Relays, slots: u8) -> anyhow::Result<
         browsers: Some(connections),
         ..node::Config::new(track(), None, 2)
     };
+    let upload = Arc::new(Upload::new(4_000_000, slots, true, Some((0, slots))));
     let config = Config {
         track: track(),
-        upload: Arc::new(Upload::new(4_000_000, slots, true, Some((0, slots)))),
+        upload: upload.clone(),
         bind: None,
         relays: relays.clone(),
         root: None,
@@ -121,6 +123,7 @@ async fn gateway_at(relay: Server, relays: Relays, slots: u8) -> anyhow::Result<
         relays,
         name,
         cache,
+        upload,
         serving,
     })
 }
@@ -361,7 +364,9 @@ async fn an_address_has_every_slot_only_until_another_one_comes() -> anyhow::Res
         let mut first = gateway.watcher(many).await?;
         let _second = gateway.watcher(many).await?;
         let mut third = gateway.watcher(many).await?;
+        assert!(!gateway.upload.has_turned_away());
         assert!(gateway.watcher(many).await.is_err());
+        assert!(gateway.upload.has_turned_away());
         let _fourth = gateway.watcher(other).await?;
         // Now it is one against two, and nobody gains by a change.
         assert!(gateway.watcher(other).await.is_err());
