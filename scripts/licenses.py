@@ -83,6 +83,7 @@ add(read(os.path.join(about, "licenses/Unicode-3.0.txt")), "the Rust standard li
 if "musl" in target:
     rows.append("musl 1.2.5: MIT, https://musl.libc.org")
     add(read("vendor/musl/COPYRIGHT"), "musl 1.2.5")
+    add(read("vendor/musl/NOTICES"), "single files of musl 1.2.5")
 if not any(words.startswith("Apache License Version 2.0") for words in texts):
     sys.exit("the text of Apache-2.0 is missing")
 

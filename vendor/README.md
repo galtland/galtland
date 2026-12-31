@@ -1,6 +1,7 @@
 # Changed libraries
 
-`musl` has only the license of the C library that Rust puts into `galt` and `galt-server`.
+`musl` has only the license of the C library that Rust puts into `galt` and `galt-server`, and in `NOTICES` what single
+files of its sources say about their authors, for x86-64 and 64-bit ARM.
 
 ## dcsctp
 
