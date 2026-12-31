@@ -443,7 +443,8 @@ sound the stream went on. All buttons were on the screen and at least 44 points 
 ### A full gateway
 
 `web-full`: a publisher streams a clip and serves 32 browsers, the most it takes. 31 of them are stand-ins, which take
-and confirm the stream and show nothing. The last is Chromium with the real page. 30 seconds each on 2026-12-31:
+and confirm the stream and show nothing. The last is Chromium with the real page. What counts is every frame of all
+groups that the publisher logged from beginning to end within 30 seconds, on 2026-12-31:
 
 | | Limit | Seeds 1, 2, 3 |
 |---|---|---|
