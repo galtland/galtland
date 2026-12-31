@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -33,6 +33,8 @@ use tokio_rustls::client::TlsStream;
 const HERE: &str = "127.0.0.1";
 /// Fits in a packet, as whatever nodes send each other.
 const MESSAGE: usize = 1_000;
+/// In the folder of the page, but no part of it.
+const NOT_SERVED: [&str; 3] = ["key.txt", "old.html", "notes.js"];
 
 struct Server {
     process: Child,
@@ -57,9 +59,14 @@ impl Server {
         let made = rcgen::generate_simple_self_signed([HERE.to_owned()])?;
         fs::write(folder.join("chain.pem"), made.cert.pem())?;
         fs::write(folder.join("key.pem"), made.signing_key.serialize_pem())?;
+        for name in names_of_page()? {
+            fs::write(folder.join("page").join(name), "a part")?;
+        }
         fs::write(folder.join("page/index.html"), "a page".repeat(100))?;
         fs::write(folder.join("page/licenses.txt"), "licenses")?;
-        fs::write(folder.join("page/key.txt"), "a secret")?;
+        for name in NOT_SERVED {
+            fs::write(folder.join("page").join(name), "a secret")?;
+        }
         let mut ports = [0; 4];
         // Held until all are chosen, so that no two are the same.
         let mut held = Vec::new();
@@ -246,6 +253,17 @@ async fn connect_tls(server: &Server) -> anyhow::Result<TlsStream<TcpStream>> {
     Ok(tls.connect(ServerName::try_from(HERE)?, stream).await?)
 }
 
+/// The files that the page has in its sources. So a new one cannot be forgotten in the list of what is served.
+fn names_of_page() -> anyhow::Result<Vec<String>> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../galtweb/www");
+    let mut names = Vec::new();
+    for file in fs::read_dir(folder)? {
+        names.extend(file?.file_name().into_string());
+    }
+    anyhow::ensure!(names.len() > 1, "the page has no files");
+    Ok(names)
+}
+
 /// Uses every part once.
 async fn visit(server: &Server) -> anyhow::Result<()> {
     let page = server.get("/").await?;
@@ -254,7 +272,16 @@ async fn visit(server: &Server) -> anyhow::Result<()> {
     assert!(policy.contains("wss://other.example"), "{policy}");
     assert_eq!(page.text().await?, "a page".repeat(100));
     assert_eq!(server.get("/licenses.txt").await?.status(), 200);
-    assert_eq!(server.get("/key.txt").await?.status(), 404);
+    for name in names_of_page()? {
+        assert_eq!(
+            server.get(&format!("/{name}")).await?.status(),
+            200,
+            "{name}"
+        );
+    }
+    for name in NOT_SERVED {
+        assert_eq!(server.get(&format!("/{name}")).await?.status(), 404);
+    }
     let settings: Value = serde_json::from_str(&server.get("/settings.json").await?.text().await?)?;
     let [https, http, discovery, stun] = server.ports;
     let own = format!("https://{HERE}:{https}/");

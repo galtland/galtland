@@ -3,7 +3,7 @@
 //! The web page, which is read once and then served from memory.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,19 @@ use http::{HeaderMap, Response, StatusCode};
 
 use crate::http::{Body, body, empty, text};
 use crate::limits::Limit;
+
+/// All that is served. Whatever else is in the folder may be a note, a backup or a key of whoever runs this.
+const FILES: [(&str, &str); 9] = [
+    ("galtweb.js", "text/javascript; charset=utf-8"),
+    ("galtweb_bg.wasm", "application/wasm"),
+    ("icon.svg", "image/svg+xml"),
+    ("index.html", "text/html; charset=utf-8"),
+    ("licenses.txt", "text/plain; charset=utf-8"),
+    ("page.css", "text/css; charset=utf-8"),
+    ("page.js", "text/javascript; charset=utf-8"),
+    ("player.js", "text/javascript; charset=utf-8"),
+    ("watch.js", "text/javascript; charset=utf-8"),
+];
 
 pub struct Page {
     /// By path.
@@ -51,34 +64,21 @@ impl File {
 }
 
 impl Page {
-    /// Reads all files of the folder. The settings are not taken from there.
+    /// Reads the files of the page. The settings are not taken from the folder.
     pub fn read(
         folder: Option<&Path>,
         settings: &serde_json::Value,
         limit: Limit,
     ) -> anyhow::Result<Self> {
         let mut files = BTreeMap::new();
-        let entries = folder.map(|folder| {
-            std::fs::read_dir(folder).with_context(|| format!("no page in {}", folder.display()))
-        });
-        for entry in entries.transpose()?.into_iter().flatten() {
-            let path = entry?.path();
-            let is_licenses = path.file_name().is_some_and(|name| name == "licenses.txt");
-            let kind = match path.extension().and_then(|kind| kind.to_str()) {
-                Some("html") => "text/html; charset=utf-8",
-                Some("css") => "text/css; charset=utf-8",
-                Some("js") => "text/javascript; charset=utf-8",
-                Some("wasm") => "application/wasm",
-                Some("svg") => "image/svg+xml",
-                // No other text, which may be a note or a key of whoever runs this.
-                Some("txt") if is_licenses => "text/plain; charset=utf-8",
-                _ => continue,
-            };
-            let name = path.file_name().and_then(|name| name.to_str());
-            let name = name.context("a file of the page has a strange name")?;
-            files.insert(format!("/{name}"), File::new(kind, std::fs::read(&path)?)?);
-        }
         if let Some(folder) = folder {
+            for (name, kind) in FILES {
+                let content = match std::fs::read(folder.join(name)) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    read => read.with_context(|| format!("could not read {name} of the page"))?,
+                };
+                files.insert(format!("/{name}"), File::new(kind, content)?);
+            }
             let index = files.remove("/index.html");
             let index = index.with_context(|| format!("no page in {}", folder.display()))?;
             files.insert("/".into(), index);

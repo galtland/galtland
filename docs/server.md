@@ -274,7 +274,8 @@ and add `[Service]` and `SupplementaryGroups=` with that group. On NixOS, set
 The service runs as a user of its own that exists only while it runs. It may listen on ports below 1024 and nothing
 else, sees no home folders or devices, writes only to `/var/lib/galt-server`, and gets at most 1.5 GB of memory.
 
-The page is read once at the start and served from memory. Its headers let it contact only the servers in its settings.
+The page is read once at the start and served from memory. Only the files that belong to it are served, by name,
+whatever else is in the folder. Its headers let it contact only the servers in its settings.
 
 ## Measured results
 
