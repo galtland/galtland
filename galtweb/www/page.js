@@ -141,6 +141,8 @@ class Session {
     if (performance.now() > askedAt + ANSWER_MS) return;
     const answeredMs = Date.now();
     const fromMs = Date.parse(response.headers.get("date"));
+    // Nobody wants the rest.
+    limit.abort();
     const wasSet = Math.abs(answeredMs - askedMs - (performance.now() - askedAt)) > JUMP_MS;
     if (!response.ok || Number.isNaN(fromMs) || wasSet || !this.#isWrong()) return;
     const behind = behindMs(fromMs, askedMs, answeredMs);
