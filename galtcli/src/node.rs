@@ -31,6 +31,7 @@ use crate::net::{SessionError, home_relay, is_located, now_us, reach};
 use crate::parent;
 use crate::relays::Relays;
 use crate::setups::Setups;
+use crate::silence::Silence;
 
 /// Media track of a broadcast. The only one so far.
 pub const MEDIA_TRACK: u8 = 0;
@@ -181,6 +182,10 @@ pub async fn run(
             );
         }
         if !is_publisher && !node.was_direct && node.started.elapsed() > NO_PATH {
+            anyhow::ensure!(
+                node.silence.was_answered(),
+                "nobody who passes this broadcast on answered. Perhaps it is over, or this computer has no internet"
+            );
             anyhow::bail!(
                 "no direct connection to any node was possible. Relays only introduce nodes, they carry no video. The \
                  router or network here may block direct connections"
@@ -211,7 +216,10 @@ pub async fn run(
             Ok(_) = addrs.updated() => node.locate(),
             Ok(_) = reports.updated() => node.locate(),
             () = &mut home => {}
-            _ = ticks.tick() => node.look_at_line(),
+            _ = ticks.tick() => {
+                node.look_at_line();
+                node.look_at_silence();
+            }
             () = updates.finished(), if is_publisher => break,
             () = async { sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
                 warn!("the broadcast ended with groups missing");
@@ -250,6 +258,7 @@ struct Node {
     was_direct: bool,
     /// How far this node's clock is ahead of the publisher's, if that is too far.
     clock_error_us: Option<i64>,
+    silence: Silence,
 }
 
 struct Child {
@@ -315,6 +324,7 @@ impl Node {
             root: publisher,
             was_direct: false,
             clock_error_us: None,
+            silence: Silence::default(),
         };
         (node, receiver)
     }
@@ -370,6 +380,16 @@ impl Node {
                 );
             }
             _ => {}
+        }
+    }
+
+    /// Tells whoever watches why nothing comes.
+    fn look_at_silence(&mut self) {
+        if self.root.is_none() {
+            return;
+        }
+        if let Some(why) = self.silence.look(self.now(), self.parent.is_some()) {
+            warn!("{}", why.text());
         }
     }
 
@@ -500,6 +520,9 @@ impl Node {
         match event {
             Event::Frame { id, frame } => return self.receive(id, frame, now, observe),
             Event::Notice { id, notice } => {
+                let is_root = self.parents.get(&id).map(|(peer, _)| *peer) == self.root;
+                let is_full = is_root && notice.kind == NoticeKind::Refused;
+                self.silence.answer(now, is_full);
                 if let Err(violation) = self.swarm.notice(id, notice, now) {
                     let (peer, _) = self.parents.remove(&id)?;
                     self.bar(peer, violation, observe);
@@ -512,7 +535,10 @@ impl Node {
                     self.clock_error_us = Some(ahead_us);
                 }
             }
-            Event::Punching(id) => self.swarm.punching(id, now),
+            Event::Punching(id) => {
+                self.silence.punching(now);
+                self.swarm.punching(id, now);
+            }
             Event::Direct => self.was_direct = true,
             Event::ParentLeft { id, peer, why } => {
                 self.parents.remove(&id);
@@ -599,6 +625,10 @@ impl Node {
         // Media too old to pass on is no reason to stay with a parent.
         let is_useful = is_new && now_us() <= position.timestamp_us.saturating_add(FORWARD_AGE_US);
         if is_new {
+            // While the publisher has nothing to send, its frames are empty.
+            if !frame.payload().is_empty() && self.silence.end(now) {
+                info!("the broadcast goes on");
+            }
             observe(Observed::Frame(&frame));
             self.cache.push(frame);
         }

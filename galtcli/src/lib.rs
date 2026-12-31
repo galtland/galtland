@@ -19,4 +19,5 @@ pub mod publish;
 pub mod relays;
 pub mod rtmp;
 mod setups;
+mod silence;
 pub mod summary;
