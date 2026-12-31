@@ -123,17 +123,25 @@ class Session {
   async #setClock() {
     if (this.behindMs || this.isSetBack()) return this.#goBy(0);
     if (performance.now() < this.askedAt + ASK_MS) return;
-    this.askedAt = performance.now();
+    const askedAt = performance.now();
+    this.askedAt = askedAt;
     const askedMs = Date.now();
+    // Not AbortSignal.timeout, which older browsers do not have.
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), ANSWER_MS);
     let response;
     try {
-      response = await fetch("./settings.json", { cache: "no-store", signal: AbortSignal.timeout?.(ANSWER_MS) });
+      response = await fetch("./settings.json", { cache: "no-store", signal: limit.signal });
     } catch {
       return;
+    } finally {
+      clearTimeout(timer);
     }
+    // A page in the background may be late to give up.
+    if (performance.now() > askedAt + ANSWER_MS) return;
     const answeredMs = Date.now();
     const fromMs = Date.parse(response.headers.get("date"));
-    const wasSet = Math.abs(answeredMs - askedMs - (performance.now() - this.askedAt)) > JUMP_MS;
+    const wasSet = Math.abs(answeredMs - askedMs - (performance.now() - askedAt)) > JUMP_MS;
     if (!response.ok || Number.isNaN(fromMs) || wasSet || !this.#isWrong()) return;
     const behind = behindMs(fromMs, askedMs, answeredMs);
     if (behind) this.#goBy(behind);
