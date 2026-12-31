@@ -13,17 +13,25 @@ const RECENT: Millis = 15_000;
 /// While a publisher has nothing to send, its empty frames come several times a second.
 const FLOWING: Millis = 3_000;
 
+/// Whom the node has at the moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Parent,
+    /// Nobody, but one who answered through a relay and could have a slot. There is no direct path to them yet.
+    Relayed,
+    Nobody,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
-    /// Frames arrive, but there is nothing in them.
+    /// Live frames arrive, and there is nothing in them.
     Empty,
-    /// The publisher answers that it has no slot for this node.
+    /// The publisher refused this node.
     Refused,
-    /// Somebody has a slot, and there is no direct path to them yet.
     NoPath,
     /// Nobody answered lately.
     NoAnswer,
-    /// None of these, for example refusals by others.
+    /// None of these, for example refusals by others, or media that is too old.
     Nothing,
 }
 
@@ -31,23 +39,22 @@ impl Seen {
     pub fn text(self) -> &'static str {
         match self {
             Self::Empty => {
-                "connected, but no picture is being sent. The broadcast seems to be paused. Waiting for it to go on"
+                "connected, but the publisher sends no picture or sound now. The broadcast seems to be paused. Waiting for \
+                 it to go on"
             }
             Self::Refused => {
-                "the publisher has no place for this computer now, and nobody else was found who has one. Still looking. \
-                 There are more places if people who watch with galt give some of their upload, with --upload-kbit"
+                "the publisher could not take this computer now. Still looking for somebody who can. There are more \
+                 places if people who watch with galt give some of their upload, with --upload-kbit"
             }
             Self::NoPath => {
-                "somebody has a place, but there is no direct connection to them yet. The router or network here, or \
-                 theirs, may not let it through. Still trying"
+                "somebody answers through a server, but there is no direct connection to them yet, and video needs one. \
+                 Still trying"
             }
             Self::NoAnswer => {
                 "nobody who passes this broadcast on has answered for a while. Perhaps it is over, or this computer has \
                  no internet. Still trying"
             }
-            Self::Nothing => {
-                "nothing of the broadcast arrives. Still looking for somebody who passes it on"
-            }
+            Self::Nothing => "no live picture or sound arrives. Still trying",
         }
     }
 }
@@ -56,7 +63,7 @@ impl Seen {
 #[derive(Debug, Default)]
 pub struct Silence {
     last_media: Millis,
-    last_frame: Option<Millis>,
+    last_empty: Option<Millis>,
     answered: Option<Millis>,
     refused: Option<Millis>,
     /// Since the last picture or sound. Each is told once, however often they take turns.
@@ -64,19 +71,21 @@ pub struct Silence {
 }
 
 impl Silence {
-    /// A new frame came, perhaps with nothing in it.
-    pub fn frame(&mut self, now: Millis) {
-        (self.last_frame, self.answered) = (Some(now), Some(now));
-    }
-
     /// Live picture or sound came. Returns whether the user was told that there is none.
     pub fn end(&mut self, now: Millis) -> bool {
         self.last_media = now;
+        self.last_empty = None;
         self.refused = None;
         !std::mem::take(&mut self.told).is_empty()
     }
 
-    /// Another node answered, perhaps the publisher that it has no slot.
+    /// A live frame came with nothing in it, and the broadcast has not ended.
+    pub fn pause(&mut self, now: Millis) {
+        self.last_empty = Some(now);
+        self.answered = Some(now);
+    }
+
+    /// Another node answered, perhaps the publisher with a refusal.
     pub fn answer(&mut self, now: Millis, is_refusal: bool) {
         self.answered = Some(now);
         if is_refusal {
@@ -88,19 +97,19 @@ impl Silence {
         self.answered.is_some()
     }
 
-    /// Returns what the user should hear now. `is_held` is whether a node with a slot waits for a direct path.
-    pub fn look(&mut self, now: Millis, is_held: bool) -> Option<Seen> {
+    /// Returns what the user should hear now.
+    pub fn look(&mut self, now: Millis, link: Link) -> Option<Seen> {
         if now < self.last_media + LONG {
             return None;
         }
         let within = |at: Option<Millis>, span| at.is_some_and(|at| now < at + span);
-        let seen = if within(self.last_frame, FLOWING) {
+        let seen = if within(self.last_empty, FLOWING) {
             Seen::Empty
-        } else if is_held {
+        } else if link == Link::Relayed {
             Seen::NoPath
-        } else if within(self.refused, RECENT) {
+        } else if link == Link::Nobody && within(self.refused, RECENT) {
             Seen::Refused
-        } else if !within(self.answered, RECENT) {
+        } else if link == Link::Nobody && !within(self.answered, RECENT) {
             Seen::NoAnswer
         } else {
             Seen::Nothing
@@ -120,28 +129,29 @@ mod tests {
 
     #[test]
     fn whoever_waits_hears_what_was_seen_and_only_once() {
+        use Link::{Nobody, Parent, Relayed};
+
         let mut silence = Silence::default();
         silence.answer(1_000, true);
-        assert_eq!(silence.look(9_999, false), None);
-        assert_eq!(silence.look(10_000, false), Some(Seen::Refused));
-        assert_eq!(silence.look(10_050, false), None);
+        assert_eq!(silence.look(9_999, Nobody), None);
+        assert_eq!(silence.look(10_000, Nobody), Some(Seen::Refused));
+        assert_eq!(silence.look(10_050, Nobody), None);
         silence.answer(20_000, false);
-        assert_eq!(silence.look(20_000, false), None);
-        assert_eq!(silence.look(20_050, true), Some(Seen::NoPath));
-        assert_eq!(silence.look(35_000, false), Some(Seen::NoAnswer));
+        assert_eq!(silence.look(20_000, Nobody), None);
+        assert_eq!(silence.look(20_050, Relayed), Some(Seen::NoPath));
+        assert_eq!(silence.look(35_000, Nobody), Some(Seen::NoAnswer));
         silence.answer(36_000, true);
-        assert_eq!(silence.look(36_000, false), None);
+        assert_eq!(silence.look(36_000, Nobody), None);
 
-        silence.frame(40_000);
         assert!(silence.end(40_000));
         assert!(!silence.end(40_040));
-        silence.frame(50_000);
-        assert_eq!(silence.look(50_000, false), None);
-        assert_eq!(silence.look(50_040, false), Some(Seen::Empty));
+        silence.pause(50_000);
+        assert_eq!(silence.look(50_000, Parent), None);
+        assert_eq!(silence.look(50_040, Parent), Some(Seen::Empty));
         assert!(silence.end(60_000));
 
-        // A parent that says it is there, and brings nothing, does not mean a pause.
-        silence.answer(69_000, false);
-        assert_eq!(silence.look(70_000, false), Some(Seen::Nothing));
+        // Whoever was refused and has a parent since then hears nothing of that, nor of a pause that nobody saw.
+        silence.answer(69_000, true);
+        assert_eq!(silence.look(70_000, Parent), Some(Seen::Nothing));
     }
 }

@@ -418,6 +418,11 @@ impl Node {
             .collect()
     }
 
+    /// Whether its first line is here, which can take longer than the first frame when the computer is busy.
+    fn has_log(&self) -> bool {
+        self.log_text().contains('\n')
+    }
+
     fn has_frames(&self) -> bool {
         self.stdout.contains(b"\nframe,")
     }
@@ -695,6 +700,12 @@ pub async fn run(
         }
     })
     .await;
+    let _ = timeout(JOIN_GRACE, async {
+        while !viewers.iter().all(Node::has_log) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
 
     // Everyone who joined owes every frame from now on.
     let mut upload = vec![(now_us(), traffic(&publisher.device)?.sent)];
@@ -756,8 +767,7 @@ pub async fn run(
         }
         if scenario.hostile && second == TURN_AT {
             let top = scenario.hostile_top.then(|| publisher.log());
-            let unfit = turn_parents(&mut viewers, top.transpose()?, &mut random).await?;
-            if let Some(unfit) = unfit {
+            if let Some(unfit) = turn_parents(&mut viewers, top.transpose()?, &mut random)? {
                 // A computer that cannot keep up builds another tree than the one that the attack needs.
                 let host = host.finish()?;
                 anyhow::ensure!(!host.kept_up(), unfit);
@@ -805,16 +815,7 @@ struct Tree {
 }
 
 impl Tree {
-    async fn read(viewers: &[Node]) -> anyhow::Result<Self> {
-        const PATIENCE: Duration = Duration::from_secs(10);
-
-        // The first line of a log can be on its way when the computer is busy.
-        let _ = timeout(PATIENCE, async {
-            while viewers.iter().any(|viewer| viewer.log_text().is_empty()) {
-                sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await;
+    fn read(viewers: &[Node]) -> anyhow::Result<Self> {
         let logs = viewers.iter().map(Node::log);
         let logs = logs.collect::<anyhow::Result<Vec<_>>>()?;
         // Without its first line a log is lost, and says nothing about who takes the stream from whom.
@@ -838,12 +839,12 @@ impl Tree {
 
 /// Turns nodes with children hostile, one for each behaviour. With the publisher's log, its children come first. If the
 /// tree does not allow that, turns none and says why.
-async fn turn_parents(
+fn turn_parents(
     viewers: &mut [Node],
     publisher: Option<NodeLog>,
     random: &mut Random,
 ) -> anyhow::Result<Option<&'static str>> {
-    let tree = Tree::read(viewers).await?;
+    let tree = Tree::read(viewers)?;
     let able = (0..viewers.len()).filter(|index| viewers[*index].can_turn);
     let mut able: Vec<usize> = able
         .filter(|index| tree.children(*index).next().is_some())
@@ -883,7 +884,7 @@ async fn silence_parents(
     which: Silence,
     random: &mut Random,
 ) -> anyhow::Result<Silenced> {
-    let tree = Tree::read(viewers).await?;
+    let tree = Tree::read(viewers)?;
     let (count, is_deep) = match which {
         Silence::Any(count) => (count, false),
         Silence::Deep => (1, true),

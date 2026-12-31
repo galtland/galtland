@@ -178,7 +178,7 @@ async fn talk(
             () = becomes_direct(conn), if !was_direct || may_proceed => {
                 if !was_direct {
                     was_direct = true;
-                    report(events, Event::Direct).await?;
+                    report(events, Event::Direct(id)).await?;
                 }
                 if !may_proceed {
                     continue;

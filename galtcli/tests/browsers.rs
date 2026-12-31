@@ -367,6 +367,7 @@ async fn an_address_has_every_slot_only_until_another_one_comes() -> anyhow::Res
         assert!(!gateway.upload.has_turned_browser_away());
         assert!(gateway.watcher(many).await.is_err());
         assert!(gateway.upload.has_turned_browser_away());
+        assert_eq!(gateway.upload.most_browsers(), Some(3));
         let _fourth = gateway.watcher(other).await?;
         // Now it is one against two, and nobody gains by a change.
         assert!(gateway.watcher(other).await.is_err());

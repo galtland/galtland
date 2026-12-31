@@ -26,12 +26,12 @@ use tracing::{debug, info, warn};
 
 use crate::cache::LiveCache;
 use crate::child::{self, Command, GroupSender, Shared, send_group};
-use crate::line::{Finding, Judge, Upload};
+use crate::line::{Finding, Judge, MAX_BROWSERS, Upload};
 use crate::net::{SessionError, home_relay, is_located, now_us, reach};
 use crate::parent;
 use crate::relays::Relays;
 use crate::setups::Setups;
-use crate::silence::Silence;
+use crate::silence::{Link, Silence};
 
 /// Media track of a broadcast. The only one so far.
 pub const MEDIA_TRACK: u8 = 0;
@@ -50,7 +50,7 @@ pub enum Event {
     /// The parent can take this node, but their path is not direct yet.
     Punching(ParentId),
     /// The path to a parent is direct.
-    Direct,
+    Direct(ParentId),
     Frame {
         id: ParentId,
         frame: Frame,
@@ -188,9 +188,9 @@ pub async fn run(
                  no internet"
             );
             anyhow::bail!(
-                "no direct connection to anybody was possible within 30 seconds. Relays only introduce nodes, they \
-                 carry no video. The router or network here may block direct connections, or everybody who answered was \
-                 busy"
+                "no direct connection to anybody came about within 30 seconds. Video needs one: servers only introduce \
+                 people to each other. Perhaps a router or network does not let it through. Try another network, or \
+                 again later"
             );
         }
         if node.swarm.is_unknown() {
@@ -264,7 +264,7 @@ struct Node {
     /// How far this node's clock is ahead of the publisher's, if that is too far.
     clock_error_us: Option<i64>,
     silence: Silence,
-    /// Has a slot for this node, which waits for a direct path.
+    /// Could have a slot for this node, which waits for a direct path to it.
     held: Option<ParentId>,
 }
 
@@ -397,31 +397,40 @@ impl Node {
         if self.root.is_none() {
             return;
         }
-        let is_held = self.held.is_some_and(|id| self.parents.contains_key(&id));
-        if let Some(seen) = self.silence.look(self.now(), is_held) {
+        let link = if self.parent.is_some() {
+            Link::Parent
+        } else if self.held.is_some_and(|id| self.parents.contains_key(&id)) {
+            Link::Relayed
+        } else {
+            Link::Nobody
+        };
+        if let Some(seen) = self.silence.look(self.now(), link) {
             warn!("{}", seen.text());
         }
     }
 
-    /// Tells the publisher that more people would watch from here if there were more slots.
+    /// Tells the publisher that somebody was refused for lack of a slot.
     fn look_at_turned_away(&mut self) {
         let by_browser = self.upload.has_turned_browser_away();
         let is_new = by_browser || self.swarm.has_turned_away();
         if self.root.is_some() || !is_new || mem::replace(&mut self.knows_turned_away, true) {
             return;
         }
-        let hint = if by_browser && self.upload.told_browsers().is_some() {
-            "--browsers says how many browsers may watch from here"
-        } else if self.judge.is_full() {
-            "Your line carries no more copies of this stream now. A lower bitrate makes room for more: set it in OBS, and \
-             start galt with a --bitrate that fits"
+        if let Some(most) = self.upload.most_browsers().filter(|_| by_browser) {
+            return warn!(
+                "a browser asked for the stream, and there was no place for it here: {most} at a time can watch from this \
+                 computer. --browsers can set another number, up to {MAX_BROWSERS}, if there is upload for them"
+            );
+        }
+        let hint = if self.judge.is_full() {
+            "Your line carries no more copies now"
         } else {
-            "If your line has upload to spare, start galt with a higher --upload-kbit. Or take a lower bitrate: set it in \
-             OBS, and start galt with a --bitrate that fits"
+            "If your line has upload to spare, start galt with a higher --upload-kbit"
         };
         warn!(
-            "somebody asked to watch, and every place here was taken. They can still get in if somebody who watches with \
-             galt has a place for them. {hint}"
+            "somebody asked for the stream, and the upload that galt plans with had no room for them. They can still get \
+             in if somebody who watches with galt has a place. {hint}. A lower bitrate makes room, too: set it in OBS, \
+             and start galt with a --bitrate that fits"
         );
     }
 
@@ -575,7 +584,10 @@ impl Node {
                 self.held = Some(id);
                 self.swarm.punching(id, now);
             }
-            Event::Direct => self.was_direct = true,
+            Event::Direct(id) => {
+                self.was_direct = true;
+                self.held.take_if(|held| *held == id);
+            }
             Event::ParentLeft { id, peer, why } => {
                 self.parents.remove(&id);
                 if let Some(SessionError::Violation(violation)) = why {
@@ -661,9 +673,12 @@ impl Node {
         // Media too old to pass on is no reason to stay with a parent.
         let is_useful = is_new && now_us() <= position.timestamp_us.saturating_add(FORWARD_AGE_US);
         if is_new {
-            self.silence.frame(now);
-            // While the publisher has nothing to send, its frames are empty.
-            if is_useful && !frame.payload().is_empty() && self.silence.end(now) {
+            // While the publisher has nothing to send, its frames are empty. So is the last one.
+            if !is_useful || position.flags.ends_broadcast() {
+                self.silence.answer(now, false);
+            } else if frame.payload().is_empty() {
+                self.silence.pause(now);
+            } else if self.silence.end(now) {
                 info!("the broadcast is coming in");
             }
             observe(Observed::Frame(&frame));

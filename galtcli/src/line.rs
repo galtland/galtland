@@ -59,14 +59,15 @@ impl Upload {
         self.is_told
     }
 
-    /// How many browsers the user lets in, if they said that.
-    pub fn told_browsers(&self) -> Option<u8> {
-        self.fixed.map(|(_, browsers)| browsers)
+    /// How many browsers can watch from here, if that number is what limits them now, and not the upload.
+    pub fn most_browsers(&self) -> Option<u8> {
+        let most = self.fixed.map_or(MAX_BROWSERS, |(_, browsers)| browsers);
+        Some(most).filter(|most| *self.for_browsers.borrow() == *most)
     }
 
     /// Every slot is taken, and a browser wanted one. A user who wants no browsers has nothing to learn from that.
     pub fn turn_browser_away(&self) {
-        if self.told_browsers() != Some(0) {
+        if self.fixed.is_none_or(|(_, browsers)| browsers > 0) {
             self.turned_away.store(true, Ordering::Relaxed);
         }
     }
