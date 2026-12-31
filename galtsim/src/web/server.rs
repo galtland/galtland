@@ -63,7 +63,6 @@ pub async fn run(
             page.display()
         ))
     };
-    let host = HostProbe::start();
 
     let node = |name: &str, link| Node::new(&network, name.into(), link, Access::Home, dir);
     let mut gateways = Vec::new();
@@ -101,6 +100,7 @@ pub async fn run(
     }
     let publisher = publisher(&network, dir).await?;
     let mut broadcast = Broadcast::start(publisher, &args, 0, None, galt, dir).await?;
+    let host = HostProbe::start();
     // The link names the servers, so nobody else has to.
     let link = broadcast.publisher.link().await?;
     let mut links = Vec::new();

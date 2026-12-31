@@ -75,7 +75,6 @@ pub async fn run(
     page: &Path,
     dir: &Path,
 ) -> anyhow::Result<(Verdict, serde_json::Value)> {
-    let host = HostProbe::start();
     let network = Network::new().await?;
     let relay = Relay::start(&network, "relay", 10, dir).await?;
     let server = network.add("server", home(100_000, 10)).await?;
@@ -88,6 +87,7 @@ pub async fn run(
     }
     let publisher = publisher(&network, dir).await?;
     let broadcast = Broadcast::start(publisher, &relay.args()?, 3, None, galt, dir).await?;
+    let host = HostProbe::start();
     let mut others = Vec::new();
     for (browser, has_download) in &browsers {
         others.push(Others::start(&browser.device, server, *has_download)?);
