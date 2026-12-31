@@ -36,6 +36,7 @@ scripts/sim.sh narrow      # a publisher whose line carries less than it assumes
 scripts/sim.sh web         # 10 real browsers behind routers, while two of their gateways vanish
 scripts/sim.sh web-hostile # the same with gateways that cheat, and browsers that attack
 scripts/sim.sh web-crowd   # one address with 50 browsers at a gateway with 4 slots, and people who come later
+scripts/sim.sh web-full    # a gateway with 32 browsers, the most it takes, one of them real
 scripts/sim.sh web-pairs   # which routers let a browser reach a gateway?
 scripts/sim.sh web-play    # do browsers show the right pictures in time, with the sound that belongs to them?
 scripts/sim.sh web-phone   # the same on a phone's link with a quarter of the speed

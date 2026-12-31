@@ -107,6 +107,8 @@ enum Name {
     WebHostile,
     /// One computer that is fifty browsers, at a gateway with four slots, and people who come later.
     WebCrowd,
+    /// A gateway with as many browsers as it takes at most, one of them real.
+    WebFull,
     /// How long the first picture takes over relays as far away as the public ones, not all of which answer.
     WebFar,
     /// Two servers with the page. One is killed in mid-stream while people watch, and later the other one.
@@ -206,6 +208,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Name::WebPairs => web::pairs(seed, &galt, &page, &dir).await?,
         Name::Web => web::run(web::Scenario::Vanish, seed, &galt, &page, &dir).await?,
         Name::WebCrowd => web::crowd(seed, &galt, &page, &dir).await?,
+        Name::WebFull => web::full(seed, &galt, &page, &dir).await?,
         Name::WebFar => web::far(seed, &galt, &page, &dir).await?,
         Name::WebServer => web::server(seed, &galt, &page, &dir).await?,
         Name::ServerCrowd => server::crowd(seed, &galt, &page, &dir).await?,

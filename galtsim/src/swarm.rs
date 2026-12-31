@@ -479,6 +479,13 @@ impl Node {
         self.stderr.text().matches("serving browser").count()
     }
 
+    /// How many of them left or were left so far.
+    pub fn browsers_gone(&self) -> usize {
+        let text = self.stderr.text();
+        let gone = |line: &&str| line.contains("browser ") && line.contains(" is gone: ");
+        text.lines().filter(gone).count()
+    }
+
     fn save(&self) -> anyhow::Result<()> {
         fs::write(self.path.with_extension("csv"), self.log_text())?;
         fs::write(self.path.with_extension("err"), self.stderr.text())?;

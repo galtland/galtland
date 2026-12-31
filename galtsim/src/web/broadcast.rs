@@ -56,7 +56,8 @@ impl Broadcast {
         make_clip(&clip).await?;
         let mut args = vec!["publish", "--rtmp=127.0.0.1:1935"];
         let slots = format!("--browsers={slots}");
-        args.extend(["--upload-kbit=20000", &slots]);
+        let upload = format!("--upload-kbit={}", publisher.link.up_kbit);
+        args.extend([&upload, &slots].map(String::as_str));
         args.extend(servers.iter().map(String::as_str));
         publisher.start(galt, &args)?;
         let key = publisher.stream_key().await?;

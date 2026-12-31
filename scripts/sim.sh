@@ -4,7 +4,7 @@
 # sim.sh SCENARIO [--seed N] [--out DIR]
 #
 # Runs one named scenario (links, pairs, control, small, tree, base, vanish, leeches, farther, hostile, hostile-top,
-# ways, outage, nat, phone, narrow, ports, web-pairs, web, web-hostile, web-crowd, web-play, web-phone, web-touch, web-slow, web-outage, web-far, web-server,
+# ways, outage, nat, phone, narrow, ports, web-pairs, web, web-hostile, web-crowd, web-full, web-play, web-phone, web-touch, web-slow, web-outage, web-far, web-server,
 # server-crowd, server-abuse) on a simulated network, without root.
 # Those that begin with web run real browsers, which come with a dev shell of their own. Exits 0 if it went as it must,
 # 1 if it did not, 2 if the run is invalid.
