@@ -807,6 +807,10 @@ impl Tree {
     fn read(viewers: &[Node]) -> anyhow::Result<Self> {
         let logs = viewers.iter().map(Node::log);
         let logs = logs.collect::<anyhow::Result<Vec<_>>>()?;
+        // Without its first line a log is lost, and says nothing about who takes the stream from whom.
+        for (viewer, log) in viewers.iter().zip(&logs) {
+            anyhow::ensure!(!log.peer.is_empty(), "{} has no log", viewer.name);
+        }
         let index = |peer: &str| logs.iter().position(|log| log.peer == peer);
         let parents = logs.iter().map(|log| index(log.parent_at(u64::MAX)?));
         Ok(Self {
