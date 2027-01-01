@@ -116,7 +116,7 @@ There is no TURN, so no server ever forwards media.
   from the page's own button. In the full screen of an iPhone it is not visible: leave that to press it.
 - **A plain message** when nobody answers, everybody is full, there is a path but the broadcast does not start, the
   network or the browser itself lets nothing through, a clock is wrong, the connection is too slow, the link is wrong,
-  everybody it knows sends what it does not understand, or the browser cannot play this.
+  everybody it knows sent what it does not understand, or the browser cannot play this.
 - **A clock that is wrong.** If nothing comes, and whoever passes the broadcast on says that this device's clock is wrong,
   the page asks the server it comes from. If that answers within two seconds, with the usual `Date` header, and its time is
   certainly another one too, the page tries that one. `Date` has only whole seconds, so with a clock that is wrong by
@@ -189,9 +189,9 @@ everything a little later, so it keeps its browsers.
 **Many fake gateways.** Keys are free, so one attacker can announce any number. A gateway remembers 64 others. When
 there are more, whichever source has the most loses its oldest, and a source is an IP address, or with IPv6 the network
 of 56 bits around it, from which the announcement came directly. All that came only through a relay count as one source.
-When it names some to a browser, every source gets its turn before any gets another. So an attacker needs about as many
-addresses as there are honest gateways to be named as often, and a browser always asks those of its link in turn with
-the others.
+When it names some to a browser, every source gets its turn before any gets another. So to be named as often as the
+honest ones, an attacker needs about as many sources as they have: an IPv4 address or a whole IPv6 network for each. And
+a browser always asks those of its link in turn with the others.
 
 ### What a gateway allows a browser
 
@@ -445,8 +445,8 @@ sound the stream went on. All buttons were on the screen and at least 44 points 
 
 `web-full`: a publisher streams a clip and serves 32 browsers, the most it takes. 31 of them are stand-ins, which take
 and confirm the stream and show nothing. The last is Chromium with the real page. What counts is every frame of all
-groups that the publisher logged from beginning to end within 30 seconds. With the files that people download, as built
-for 0.1.13, on 2027-01-01:
+groups that the publisher logged from beginning to end within 30 seconds. Three runs without fault on 2027-01-01, with
+the code of 0.1.13 built like the files that people download:
 
 | | Limit | Seeds 3, 11, 12 |
 |---|---|---|
@@ -460,14 +460,20 @@ for 0.1.13, on 2027-01-01:
 | Sent by the publisher | | 136 Mbit/s in each |
 | Processor and memory of the publisher | | 15, 18, 19% of a core, 31 to 35 MB |
 
-Few home lines have so much upload. The stand-ins all share one thread, unlike real viewers. If other programs keep it
-from the processor for some seconds, it loses packets, and the publisher leaves stand-ins that make no progress for eight
-seconds. That spoiled three of seven runs with seed 3 on a busy computer. Chromium went on meanwhile.
+Few home lines have so much upload.
 
-Before 0.1.13 the publisher needed four times as much of the processor, 74 to 82% of a core, since a library wrote every
-packet as text for a log that nobody asked for. Nine runs with the files of 0.1.12 and seed 14: in seven it left 2 to 19
-stand-ins within those 30 seconds, in one only 27 had a slot at their beginning, and one was without fault. With that
-repair alone, in turn with four of them on the same computer, four of four were.
+Of all eleven runs that day, with seeds 3, 11, 12 and 14 on a busy computer, eight were without fault, at 15 to 20% of a
+core. The other three had seed 3, which was without fault in four. The stand-ins all share one thread, unlike real
+viewers. If other programs keep it from the processor for some seconds, it loses packets, and the publisher leaves
+stand-ins that make no progress for eight seconds. In two of the three it had to wait that much: in one 16 stand-ins
+were left, and in the other none, but some missed frames. In the third, 6 were left, and the reason is not known. With
+such a shortage made on purpose, all of four runs failed, and so did four of 0.1.12 with only the repair below. In all
+of the eleven, Chromium got every frame within those 3 seconds.
+
+0.1.12 needed 74 to 82% of a core for this, since a library wrote every packet as text for a log that nobody asked for.
+Nine runs with its files and seed 14: in seven the publisher left 2 to 19 stand-ins within those 30 seconds, in one only
+27 had a slot at their beginning, and one was without fault. With that repair alone, in turn with four of them on the
+same computer, four of four were.
 
 ### The publisher was offline
 
