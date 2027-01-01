@@ -318,6 +318,12 @@ impl Watch {
         Some(trouble.to_owned())
     }
 
+    /// Whether all gateways broke the protocol, so that there is nobody left to ask.
+    #[wasm_bindgen(getter, js_name = isLost)]
+    pub fn is_lost(&self) -> bool {
+        self.viewer.is_lost()
+    }
+
     /// Gateways that broke the protocol, and how.
     #[wasm_bindgen(getter)]
     pub fn barred(&self) -> Vec<String> {

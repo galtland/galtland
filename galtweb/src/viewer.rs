@@ -246,6 +246,11 @@ impl Viewer {
         known.filter_map(|known| Some((known.gateway.peer, known.barred?)))
     }
 
+    /// Whether all that it knows did so. Then there is nobody left to ask.
+    pub fn is_lost(&self) -> bool {
+        self.connections.is_empty() && self.known.iter().all(|known| known.barred.is_some())
+    }
+
     /// Leaves whoever takes too long and looks for others if need be.
     pub fn tick(&mut self, now_us: u64) {
         let connections = self.connections.iter();
@@ -445,10 +450,10 @@ impl Viewer {
             }
             Err(violation) => {
                 let peer = self.leave(id)?.peer;
-                self.find(peer)?.barred = Some(violation);
                 // Do not wait to notice that nothing comes any more.
                 self.timely_us = self.timely_us.min(now_us.saturating_sub(STALLED_US));
                 self.attempted_us = 0;
+                self.find(peer)?.barred = Some(violation);
                 return None;
             }
         };
@@ -840,13 +845,7 @@ mod tests {
         assert_eq!(send(&mut viewer, 2, 5, now_us), None);
     }
 
-    #[test]
-    fn it_never_returns_to_a_gateway_that_sent_an_altered_frame() {
-        let mut viewer = viewer(2);
-        run(&mut viewer, NOW, NOW);
-        open(&mut viewer, 1, NOW);
-        assert!(send(&mut viewer, 1, 4, NOW).is_some());
-        drain(&mut viewer);
+    fn send_altered(viewer: &mut Viewer, id: u32) {
         let position = Position {
             group: 5,
             frame: 0,
@@ -856,9 +855,31 @@ mod tests {
         let frame = Frame::sign(&key(), &viewer.track(), position, vec![7; 100].into());
         let mut message = Chunks::new(frame).next().expect("one message").to_vec();
         *message.last_mut().expect("a payload") ^= 1;
-        assert!(viewer.receive(1, &message, NOW).is_none());
+        assert!(viewer.receive(id, &message, NOW).is_none());
+    }
+
+    #[test]
+    fn it_is_lost_if_the_only_gateway_sent_an_altered_frame() {
+        let mut viewer = viewer(1);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        assert!(!viewer.is_lost());
+        send_altered(&mut viewer, 1);
+        assert!(viewer.is_lost());
+        assert_eq!(viewer.due_us(NOW), None);
+    }
+
+    #[test]
+    fn it_never_returns_to_a_gateway_that_sent_an_altered_frame() {
+        let mut viewer = viewer(2);
+        run(&mut viewer, NOW, NOW);
+        open(&mut viewer, 1, NOW);
+        assert!(send(&mut viewer, 1, 4, NOW).is_some());
+        drain(&mut viewer);
+        send_altered(&mut viewer, 1);
         let barred: Vec<_> = viewer.barred().collect();
         assert_eq!(barred, [(gateway(1).peer, Violation::Payload)]);
+        assert!(!viewer.is_lost());
         // The other one is asked at once, and again and again. Another gateway cannot bring the first back.
         viewer.learn(gateway(2).peer, vec![gateway(1)]);
         let actions = run(&mut viewer, NOW + 700 * MS, NOW + 200_000 * MS);

@@ -3,7 +3,7 @@
 // What the viewer sees and presses.
 
 import { Player, canPlay } from "./player.js";
-import { watch } from "./watch.js";
+import { load, watch } from "./watch.js";
 
 const $ = (id) => document.getElementById(id);
 const [main, video, form] = ["main", "video", "form"].map((name) => document.querySelector(name));
@@ -25,6 +25,7 @@ const FAILURES = {
   decode: "This browser had a problem with the picture or the sound.",
   memory: "This browser has no room for the broadcast.",
   page: "This page did not load completely.",
+  lost: "Whoever passes this broadcast on sends something that this page does not understand. Load the page again. If that does not help, ask for a new link.",
 };
 // How long nobody has to be watching before it stops the download.
 const REST_MS = 10_000;
@@ -87,10 +88,13 @@ class Session {
     let settings;
     try {
       settings = await (await fetch("./settings.json")).json();
-    } catch {
+      $("stun").hidden = !settings.stun.length;
+      await load(settings);
+    } catch (error) {
+      console.warn(error);
       return this.fail("page");
     }
-    $("stun").hidden = !settings.stun.length;
+    if (this.isOver) return;
     try {
       const changed = (_, isNew) => {
         if (isNew) this.frameAt = performance.now();
@@ -228,6 +232,7 @@ class Session {
     }
     if (this.#isWrong()) this.#setClock();
     if (isMoving || this.isPaused || !$("begin").hidden) this.stoppedAt = now;
+    if (state.isLost && now >= this.stoppedAt + STOPPED_MS) return this.fail("lost");
     if (now < this.stoppedAt + STOPPED_MS) show("");
     else show(TROUBLES[this.#trouble()] ?? (state.frames ? "Waiting for the broadcast…" : "Looking for the broadcast…"));
     const publishedMs = state.publishedMs(video.currentTime * 1000);

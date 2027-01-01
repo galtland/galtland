@@ -6,15 +6,19 @@ import init, { Watch } from "./galtweb.js";
 
 const LINGER_MS = 2_000;
 
+// Loads the WebAssembly part. It has to be there before `watch`.
+export async function load({ relays }) {
+  // Looks up the relays and checks their certificates meanwhile.
+  for (const href of relays) document.head.append(Object.assign(document.createElement("link"), { rel: "preconnect", href }));
+  await init();
+}
+
 // Watches the broadcast of a link. Calls `changed` with the state, and true for a new frame or false for anything else.
 // Returns the state, and functions that stop it, let it rest and wake it, or tell it of another network. The
 // settings name relays, and STUN servers to ask beside the gateways. `clock` tells the right time, if this device does not.
 export async function watch(link, { relays, stun }, changed, clock = Date.now) {
   // Only to learn this browser's own address. No TURN: no media goes through a relay.
   const ask = (servers) => ({ iceServers: servers.length ? [{ urls: servers.map((server) => `stun:${server}`) }] : [] });
-  // Looks up the relays and checks their certificates while the WebAssembly loads.
-  for (const href of relays) document.head.append(Object.assign(document.createElement("link"), { rel: "preconnect", href }));
-  await init();
   const state = new Watch(link, relays);
   const connections = new Map();
   // Those that a gateway named last. They matter if the settings name none, or none that answers.
