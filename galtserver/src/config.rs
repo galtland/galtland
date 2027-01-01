@@ -41,7 +41,7 @@ pub struct Config {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Certificate {
-    /// A chain and its key, as PEM, that somebody else renews. They are read again every day.
+    /// A chain and its key, as PEM, that somebody else renews. They are read again every hour at least.
     pub chain: Option<PathBuf>,
     pub key: Option<PathBuf>,
     /// An authority that speaks ACME, in place of Let's Encrypt.

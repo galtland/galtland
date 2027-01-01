@@ -115,8 +115,8 @@ There is no TURN, so no server ever forwards media.
 - **A button** when the browser wants somebody to press one before it plays sound, or reports a pause that did not come
   from the page's own button. In the full screen of an iPhone it is not visible: leave that to press it.
 - **A plain message** when nobody answers, everybody is full, there is a path but the broadcast does not start, the
-  network or the browser itself lets nothing through, a clock is wrong, the connection is too slow, the link is
-  wrong, or the browser cannot play this.
+  network or the browser itself lets nothing through, a clock is wrong, the connection is too slow, the link is wrong,
+  everybody it knows sends what it does not understand, or the browser cannot play this.
 - **A clock that is wrong.** If nothing comes, and whoever passes the broadcast on says that this device's clock is wrong,
   the page asks the server it comes from. If that answers within two seconds, with the usual `Date` header, and its time is
   certainly another one too, the page tries that one. `Date` has only whole seconds, so with a clock that is wrong by
@@ -187,10 +187,11 @@ not if frames came late, since the way may be to blame for that. An honest gatew
 everything a little later, so it keeps its browsers.
 
 **Many fake gateways.** Keys are free, so one attacker can announce any number. A gateway remembers 64 others. When
-there are more, whichever source has the most loses its oldest, and a source is an IP address from which the
-announcement came directly. All that came only through a relay count as one source. When it names some to a browser,
-every source gets its turn before any gets another. So an attacker needs about as many addresses as there are honest
-gateways to be named as often, and a browser always asks those of its link in turn with the others.
+there are more, whichever source has the most loses its oldest, and a source is an IP address, or with IPv6 the network
+of 56 bits around it, from which the announcement came directly. All that came only through a relay count as one source.
+When it names some to a browser, every source gets its turn before any gets another. So an attacker needs about as many
+addresses as there are honest gateways to be named as often, and a browser always asks those of its link in turn with
+the others.
 
 ### What a gateway allows a browser
 
