@@ -94,7 +94,14 @@ impl HostProbe {
 /// How long a program, all its threads together, was ready to go on while others had the processors.
 pub struct WaitProbe {
     stop: Arc<AtomicBool>,
-    waited: JoinHandle<Vec<(Duration, Duration)>>,
+    looks: JoinHandle<Vec<Look>>,
+}
+
+/// One look at how long the program had waited. To look takes time as well, and more if the probe has to wait itself.
+struct Look {
+    from: Duration,
+    until: Duration,
+    waited: Duration,
 }
 
 impl WaitProbe {
@@ -102,37 +109,43 @@ impl WaitProbe {
 
     pub fn start(process: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let waited = thread::spawn({
+        let looks = thread::spawn({
             let stop = stop.clone();
             move || {
                 let start = Instant::now();
-                let mut samples = Vec::new();
+                let mut looks = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
-                    samples.push((start.elapsed(), waited(process)));
+                    let from = start.elapsed();
+                    let waited = waited(process);
+                    let until = start.elapsed();
+                    looks.push(Look {
+                        from,
+                        until,
+                        waited,
+                    });
                     thread::sleep(Duration::from_secs(1));
                 }
-                samples
+                looks
             }
         });
-        Self { stop, waited }
+        Self { stop, looks }
     }
 
-    /// Seconds of each second, in the worst stretch of eight or a little more.
+    /// Seconds of each second, in the worst stretch of eight or a little more, at least.
     pub fn finish(self) -> anyhow::Result<f64> {
         self.stop.store(true, Ordering::Relaxed);
-        let samples = self.waited.join();
-        let samples = samples.map_err(|_| anyhow::anyhow!("the wait probe crashed"))?;
-        Ok(Self::worst(&samples))
+        let looks = self.looks.join();
+        let looks = looks.map_err(|_| anyhow::anyhow!("the wait probe crashed"))?;
+        Ok(Self::worst(&looks))
     }
 
-    /// Of when it looked, and how long the program had waited by then. The probe itself may have to wait, so a stretch
-    /// is as long as it was, and not as long as it should have been.
-    fn worst(samples: &[(Duration, Duration)]) -> f64 {
-        let stretches = samples.iter().enumerate().filter_map(|(first, from)| {
-            let mut later = samples[first..].iter();
-            let until = later.find(|until| until.0 >= from.0 + Self::SPAN)?;
-            let waited = until.1.saturating_sub(from.1);
-            Some(waited.as_secs_f64() / (until.0 - from.0).as_secs_f64())
+    /// A stretch counts as long as it can have been, so that no failed run is called invalid because the probe was late.
+    fn worst(looks: &[Look]) -> f64 {
+        let stretches = looks.iter().enumerate().filter_map(|(first, before)| {
+            let mut later = looks[first..].iter();
+            let after = later.find(|after| after.from >= before.until + Self::SPAN)?;
+            let waited = after.waited.saturating_sub(before.waited);
+            Some(waited.as_secs_f64() / (after.until - before.from).as_secs_f64())
         });
         stretches.fold(0.0, f64::max)
     }
@@ -181,19 +194,25 @@ fn throttled() -> Vec<(u64, u64)> {
 mod tests {
     use super::*;
 
+    /// Looks each so many ms, at a program that waits 0.44 s of each second. To look takes a while, and the value is
+    /// from the end of that.
+    fn worst(every_ms: u64, takes_ms: impl Fn(u64) -> u64) -> f64 {
+        let looks = (0..30).map(|n| {
+            let (from, until) = (n * every_ms, n * every_ms + takes_ms(n));
+            Look {
+                from: Duration::from_millis(from),
+                until: Duration::from_millis(until),
+                waited: Duration::from_micros(until * 440),
+            }
+        });
+        WaitProbe::worst(&looks.collect::<Vec<_>>())
+    }
+
     #[test]
-    fn a_probe_that_had_to_wait_finds_no_longer_waits() {
-        let every = |step_ms: u64, waits_ms: u64| {
-            let sample = |n| {
-                let waited = Duration::from_millis(n * waits_ms);
-                (Duration::from_millis(n * step_ms), waited)
-            };
-            (0..30).map(sample).collect::<Vec<_>>()
-        };
-        for step_ms in [1000, 1250] {
-            let worst = WaitProbe::worst(&every(step_ms, step_ms * 44 / 100));
-            assert!((worst - 0.44).abs() < 1e-9, "{worst}");
-        }
-        assert_eq!(WaitProbe::worst(&every(1000, 0)[..5]), 0.0);
+    fn a_probe_that_is_late_finds_no_longer_waits() {
+        assert!((worst(1_000, |_| 0) - 0.44).abs() < 1e-9);
+        assert!((worst(1_250, |_| 0) - 0.44).abs() < 1e-9);
+        let once_late = worst(1_500, |n| if n == 12 { 1_250 } else { 0 });
+        assert!((0.43..=0.44 + 1e-9).contains(&once_late), "{once_late}");
     }
 }

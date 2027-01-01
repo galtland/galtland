@@ -55,8 +55,9 @@ nix flake check            # follows the README on a clean virtual machine, and 
 Those with browsers fetch Chromium and Firefox from nixpkgs first. `web-pairs` takes four minutes, and the others up to
 three. A scenario prints a verdict and writes its measurements to `results/` as JSON. Run one at a time on a quiet
 machine: a run is invalid if the simulator itself fell behind, and `web-full` also if it failed and its stand-ins waited
-for a processor for more than half of some eight seconds. `phone` and most of those with browsers use cgroups, which
-works without root in a unit of your own: `systemd-run --user --pty -d -p Delegate=yes scripts/sim.sh phone`.
+for a processor for more than half a second of each second, all their threads together, in some stretch of eight seconds
+or a little more. `phone` and most of those with browsers use cgroups, which works without root in a unit of your own:
+`systemd-run --user --pty -d -p Delegate=yes scripts/sim.sh phone`.
 
 GitHub runs the parts of `scripts/ci-local.sh` for the last commit of a push to `master`, and for a pull request as it
 would be merged, unless it was told to skip them or waits for an approval. The simulations do not run there.
