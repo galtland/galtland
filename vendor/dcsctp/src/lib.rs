@@ -63,6 +63,11 @@ pub(crate) mod logging {
     use std::string::String;
 
     pub fn log_packet(name: &str, ts: SocketTime, sent: bool, data: &[u8]) {
+        // Changed for galtland: to write a packet as text takes longer than all else that is done with it.
+        #[cfg(not(test))]
+        if !log::log_enabled!(log::Level::Info) {
+            return;
+        }
         let s = data.iter().fold(String::new(), |mut output, c| {
             let _ = write!(output, " {c:02x}");
             output
