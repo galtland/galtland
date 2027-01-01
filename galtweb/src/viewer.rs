@@ -889,7 +889,7 @@ mod tests {
         assert!(viewer.greet(1, greeting(vec![gateway(2)], NOW), NOW));
         viewer.open(1, NOW);
         // The second one has no other slot, so the first does not name it any more.
-        let now_us = NOW + 1_000 * MS;
+        let now_us = NOW + 1_500 * MS;
         run(&mut viewer, now_us, now_us);
         viewer.learn(gateway(1).peer, Vec::new());
         open(&mut viewer, 2, now_us);
