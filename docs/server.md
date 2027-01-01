@@ -214,8 +214,13 @@ gateway's answers to everybody else wait for that limit.
 
 A viewer needs about 130 kB of introductions, both ways, in its first minutes, and in a browser 1.1 MB for the page. The
 limits for one address leave room for many who share one: 20 viewers who came from one home within six seconds needed
-between 1.4 and 6.2 MB. More than that at once from one address have to wait. If somebody there abuses the server,
-all who share the address feel it.
+between 1.4 and 6.2 MB. A larger burst from one address may have to wait. An example: in each of five tests, 28 viewers
+came with `galt` from one address to one publisher within a minute. Nearly all had the first frame after 1 to 3 seconds.
+Three, each among the last two of its test, had it after about 6 seconds, after about 7, or not before the test was
+over. In all five tests together the server dropped 458 messages because of `relayed_to_one`, and none because of
+another limit. How many viewers fit depends on how much of the introductions goes through the server. Whoever expects
+many people in one building can raise that limit, but then more of a flood from one address reaches the receiver too. If
+somebody there abuses the server, all who share the address can feel it.
 
 **Media does not fit through** at a useful rate: after 6 MB, an address gets 160 kbit/s. The server cannot tell media
 from an introduction, since both are encrypted. What keeps it out is that nodes and gateways refuse to carry any on a
