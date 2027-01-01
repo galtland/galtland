@@ -149,17 +149,17 @@ pub async fn run(
         delay_ms(0.5),
         delay_ms(0.95),
     );
-    let verdict = if !host.kept_up() {
-        Verdict::Invalid
-    } else if served == SLOTS
+    let is_good = served == SLOTS
         && lost == 0
         && expected >= LEAST_FRAMES
         && least_got == expected
         && first_ms.is_some_and(|ms| ms <= FIRST_FRAME_MS)
         && pictures_per_s >= 29.0
         && longest_stop_ms <= 2_000.0
-        && in_time >= 0.999
-    {
+        && in_time >= 0.999;
+    let verdict = if !host.kept_up() {
+        Verdict::Invalid
+    } else if is_good {
         Verdict::Pass
     } else if waited > MOST_WAITED {
         Verdict::Invalid
@@ -174,6 +174,7 @@ pub async fn run(
         "sent_mbit_per_s": sent_mbit,
         "gateway_cpu_percent": cpu_percent,
         "gateway_memory_mb": memory_mb,
+        "is_within_limits": is_good,
         "stand_ins_waited": waited,
         "first_frame_ms": first_ms,
         "pictures_per_s": pictures_per_s,

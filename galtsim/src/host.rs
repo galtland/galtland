@@ -94,51 +94,59 @@ impl HostProbe {
 /// How long a program, all its threads together, was ready to go on while others had the processors.
 pub struct WaitProbe {
     stop: Arc<AtomicBool>,
-    waited_ms: JoinHandle<Vec<u64>>,
+    waited: JoinHandle<Vec<(Duration, Duration)>>,
 }
 
 impl WaitProbe {
-    /// In seconds.
-    const SPAN: usize = 8;
+    const SPAN: Duration = Duration::from_secs(8);
 
     pub fn start(process: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let waited_ms = thread::spawn({
+        let waited = thread::spawn({
             let stop = stop.clone();
             move || {
-                let mut waited_ms = Vec::new();
+                let start = Instant::now();
+                let mut samples = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
-                    waited_ms.push(waited(process));
+                    samples.push((start.elapsed(), waited(process)));
                     thread::sleep(Duration::from_secs(1));
                 }
-                waited_ms
+                samples
             }
         });
-        Self { stop, waited_ms }
+        Self { stop, waited }
     }
 
-    /// Seconds of each second, in the worst stretch of a few.
+    /// Seconds of each second, in the worst stretch of eight or a little more.
     pub fn finish(self) -> anyhow::Result<f64> {
         self.stop.store(true, Ordering::Relaxed);
-        let waited_ms = self.waited_ms.join();
-        let waited_ms = waited_ms.map_err(|_| anyhow::anyhow!("the wait probe crashed"))?;
-        let spans = waited_ms.windows(Self::SPAN + 1);
-        let worst = spans
-            .map(|span| span[Self::SPAN].saturating_sub(span[0]))
-            .max();
-        Ok(worst.unwrap_or(0) as f64 / 1e3 / Self::SPAN as f64)
+        let samples = self.waited.join();
+        let samples = samples.map_err(|_| anyhow::anyhow!("the wait probe crashed"))?;
+        Ok(Self::worst(&samples))
+    }
+
+    /// Of when it looked, and how long the program had waited by then. The probe itself may have to wait, so a stretch
+    /// is as long as it was, and not as long as it should have been.
+    fn worst(samples: &[(Duration, Duration)]) -> f64 {
+        let stretches = samples.iter().enumerate().filter_map(|(first, from)| {
+            let mut later = samples[first..].iter();
+            let until = later.find(|until| until.0 >= from.0 + Self::SPAN)?;
+            let waited = until.1.saturating_sub(from.1);
+            Some(waited.as_secs_f64() / (until.0 - from.0).as_secs_f64())
+        });
+        stretches.fold(0.0, f64::max)
     }
 }
 
-/// In milliseconds since it started, without threads that ended.
-fn waited(process: u32) -> u64 {
+/// Since it started, without threads that ended.
+fn waited(process: u32) -> Duration {
     let threads = fs::read_dir(format!("/proc/{process}/task"));
     let waited_ns = threads.into_iter().flatten().flatten().map(|thread| {
         let schedule = fs::read_to_string(thread.path().join("schedstat")).unwrap_or_default();
         let waited = schedule.split_whitespace().nth(1);
         waited.map_or(0, |waited| waited.parse().unwrap_or(0))
     });
-    waited_ns.sum::<u64>() / 1_000_000
+    Duration::from_nanos(waited_ns.sum())
 }
 
 fn load() -> String {
@@ -167,4 +175,25 @@ fn throttled() -> Vec<(u64, u64)> {
         (count("nr_periods "), count("nr_throttled "))
     });
     counts.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_that_had_to_wait_finds_no_longer_waits() {
+        let every = |step_ms: u64, waits_ms: u64| {
+            let sample = |n| {
+                let waited = Duration::from_millis(n * waits_ms);
+                (Duration::from_millis(n * step_ms), waited)
+            };
+            (0..30).map(sample).collect::<Vec<_>>()
+        };
+        for step_ms in [1000, 1250] {
+            let worst = WaitProbe::worst(&every(step_ms, step_ms * 44 / 100));
+            assert!((worst - 0.44).abs() < 1e-9, "{worst}");
+        }
+        assert_eq!(WaitProbe::worst(&every(1000, 0)[..5]), 0.0);
+    }
 }
