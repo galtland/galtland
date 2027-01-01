@@ -92,6 +92,17 @@ impl Browser {
         detour: Option<UdpSocket>,
     ) -> anyhow::Result<Self> {
         let mut talk = Talk::begin(relays, gateway).await?;
+        Self::connect_through(&mut talk, track, begins, socket, detour).await
+    }
+
+    /// By a conversation that can go on after that.
+    pub async fn connect_through(
+        talk: &mut Talk,
+        track: Track,
+        begins: bool,
+        socket: UdpSocket,
+        detour: Option<UdpSocket>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(talk.has_slot(track).await?, "no slot");
         let (identity, random) = (Identity::generate()?, SecretKey::generate().to_bytes());
         let answer = match talk

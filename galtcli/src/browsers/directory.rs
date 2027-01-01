@@ -11,14 +11,22 @@ use galtcore::id::PeerId;
 use galtcore::random::Random;
 use tokio::time::Instant;
 
+use crate::setups::network;
+
 /// Who said that a gateway is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Publisher,
-    /// The gateway itself, from this address.
+    /// The gateway itself, from this address, or from this network with IPv6.
     Address(IpAddr),
     /// The gateway itself, but only through the relay. All of these count as one.
     Relayed,
+}
+
+impl Source {
+    pub fn at(ip: IpAddr) -> Self {
+        Self::Address(network(ip))
+    }
 }
 
 pub struct Known {
@@ -60,7 +68,8 @@ impl Directory {
         self.known
             .retain(|(known, until)| known.gateway.peer != peer && now < *until);
         if self.known.len() >= Self::MAX_KNOWN {
-            let sources = self.known.iter().map(|(known, _)| known.source);
+            // Of several with as many, the one that was not heard of for longest, which `max_by_key` finds last.
+            let sources = self.known.iter().rev().map(|(known, _)| known.source);
             let crowded = sources.max_by_key(|source| self.count(*source));
             let mut known = self.known.iter();
             let oldest = known.position(|(known, _)| Some(known.source) == crowded);
@@ -174,6 +183,32 @@ mod tests {
             known.any(|(known, _)| known.gateway == gateway(honest, number).gateway)
         };
         assert!(holds(0) && holds(1));
+    }
+
+    #[test]
+    fn a_whole_ipv6_network_counts_as_one_address() {
+        let (mut directory, now) = (Directory::default(), Instant::now());
+        let honest = Source::at("2001:db8:1::1".parse().unwrap());
+        directory.learn(gateway(honest, 0), now);
+        for number in 1..1_000 {
+            let source = Source::at(format!("2001:db8:2::{number:x}").parse().unwrap());
+            directory.learn(gateway(source, number), now);
+        }
+        assert_eq!(directory.known[0].0.gateway, gateway(honest, 0).gateway);
+    }
+
+    #[test]
+    fn if_all_have_one_place_the_oldest_goes() {
+        let (mut directory, now) = (Directory::default(), Instant::now());
+        for number in 0..Directory::MAX_KNOWN as u16 + 2 {
+            let source = Source::at([198, 51, 100, number as u8].into());
+            directory.learn(gateway(source, number), now);
+        }
+        let known = directory
+            .known
+            .iter()
+            .map(|(known, _)| known.gateway.peer.0[1]);
+        assert!(known.eq(2..Directory::MAX_KNOWN as u8 + 2));
     }
 
     #[test]

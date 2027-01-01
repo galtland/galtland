@@ -314,6 +314,8 @@ struct Serving {
     chunks: Option<Chunks>,
     sent: u64,
     confirmed: u64,
+    /// How much of that was confirmed when it last got more time.
+    timely: u64,
     tell_at: Instant,
     copy: Copy,
     /// Since when something waits to be sent.
@@ -386,6 +388,7 @@ impl Browser {
                     chunks: None,
                     sent: 0,
                     confirmed: 0,
+                    timely: 0,
                     tell_at: now,
                     copy: line.begin(),
                     waits_since: None,
@@ -396,7 +399,11 @@ impl Browser {
                 if (serving.confirmed..=serving.sent).contains(&bytes) =>
             {
                 serving.confirmed = bytes;
-                self.deadline = now + UNCONFIRMED;
+                // To say the same again, or nearly, is no reason to keep the slot.
+                if bytes - serving.timely >= CONFIRM_EVERY || !serving.owes() {
+                    serving.timely = bytes;
+                    self.deadline = now + UNCONFIRMED;
+                }
             }
             _ => anyhow::bail!("it broke the protocol"),
         }
@@ -744,7 +751,7 @@ impl Browsers {
                 return;
             }
             Event::Announced { ask, peer, source } => {
-                let source = source.map_or(Source::Relayed, Source::Address);
+                let source = source.map_or(Source::Relayed, Source::at);
                 if let Ask::Announce {
                     track,
                     has_slot,
@@ -870,12 +877,12 @@ impl Browsers {
         begins: bool,
         now: Instant,
     ) -> anyhow::Result<Description> {
-        // It is back, so its old connection is dead or pointless.
+        // If it is back, its old slot is free for it.
         let mut old = self.browsers.iter();
-        if let Some(id) = old.find(|(_, old)| old.peer == peer).map(|(id, _)| *id) {
-            self.leave(id, &anyhow::anyhow!("it came back"));
-        }
-        if self.room(None).is_none() {
+        let old = old.find(|(_, old)| old.peer == peer);
+        let old = old.map(|(id, old)| (*id, old.serving.is_some()));
+        let has_slot = old.is_some_and(|(_, is_serving)| is_serving);
+        if !has_slot && self.room(None).is_none() {
             // Another one was quicker.
             self.config.upload.turn_browser_away();
             anyhow::bail!("no slot");
@@ -907,6 +914,10 @@ impl Browsers {
             addrs,
             ..rtc.description().clone()
         };
+        // Only now, since the old connection may still be good.
+        if let Some((id, _)) = old {
+            self.leave(id, &anyhow::anyhow!("it came back"));
+        }
         self.next += 1;
         self.users.insert(description.user.clone(), self.next);
         let browser = Browser {

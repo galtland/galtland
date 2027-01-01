@@ -135,7 +135,7 @@ impl<S: PartialEq> Places<S> {
 }
 
 /// Whoever has one IPv6 address has billions, so all with the same first 56 bits count as one.
-fn network(ip: IpAddr) -> IpAddr {
+pub fn network(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 72 << 72).into(),
         ip => ip,

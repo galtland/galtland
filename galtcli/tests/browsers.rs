@@ -356,6 +356,61 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
 }
 
 #[tokio::test]
+async fn a_browser_cannot_keep_its_slot_by_confirming_the_same_again() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        let mut browser = gateway.browser().await?;
+        gateway.go_on();
+        browser.say(Up::Start(None))?;
+        // It owes nothing yet.
+        browser.count(Duration::from_secs(1)).await?;
+        let frame = frame(
+            1_000_000,
+            0,
+            Flags::END_OF_GROUP,
+            WINDOW as usize / 2 - 1000,
+        );
+        gateway.cache.push(frame);
+        for second in 0..12 {
+            if browser.say(Up::Confirm(second)).is_err()
+                || browser.count(Duration::from_secs(1)).await.is_err()
+            {
+                break;
+            }
+        }
+        assert!(gateway.has_slot().await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_offer_that_is_refused_leaves_the_old_connection() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        gateway.go_on();
+        let mut talk = gateway.talk().await?;
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let connects = Browser::connect_through(&mut talk, track(), true, socket, None);
+        let mut browser = timeout(Duration::from_secs(5), connects).await??;
+        browser.message().await?;
+        // It can be read, but ICE takes no such address.
+        let mut offer = Identity::generate()?.describe(&[5; 32]);
+        offer.addrs.push("169.254.0.1:9".parse()?);
+        let refused = talk.ask(Ask::Offer(offer.clone(), false)).await?;
+        assert!(matches!(refused, Reply::Welcome { .. }), "{refused:?}");
+        browser.count(Duration::from_millis(500)).await?;
+        assert!(browser.count(Duration::from_secs(1)).await? > 0);
+        // It has the only slot, and may still come back.
+        offer.addrs.clear();
+        let accepted = talk.ask(Ask::Offer(offer, false)).await?;
+        assert!(matches!(accepted, Reply::Answer(_)), "{accepted:?}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn an_address_has_every_slot_only_until_another_one_comes() -> anyhow::Result<()> {
     local(async {
         let (many, other) = ([127, 0, 0, 1], [127, 0, 0, 2]);
