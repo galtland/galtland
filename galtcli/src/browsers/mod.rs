@@ -580,6 +580,9 @@ impl Browsers {
         }
         if let (Some(others), Some(serving)) = (others, &mut browser.serving) {
             serving.tell_at = now + TELL;
+            if !serving.owes() {
+                browser.deadline = now + UNCONFIRMED;
+            }
             serving.send(&mut browser.rtc, others)?;
         }
         let line = &self.config.upload.line;
@@ -766,16 +769,16 @@ impl Browsers {
                 return;
             }
         };
-        // Nobody knows yet where it is.
-        let may_come = self.room(None).is_some() && !self.cache.is_stalled();
         let answer = match ask {
             Ask::Hello(track) | Ask::Announce { track, .. } if track != self.config.track => {
                 Some(Reply::UnknownTrack)
             }
             Ask::Hello(_) => {
-                if self.room(None).is_none() {
+                let may_open = self.may_open(peer);
+                if !may_open {
                     self.config.upload.turn_browser_away();
                 }
+                let may_come = may_open && !self.cache.is_stalled();
                 Some(self.welcome(peer, None, may_come, now))
             }
             Ask::Announce { .. } => Some(self.welcome(peer, self.open, self.has_slot(), now)),
@@ -869,6 +872,14 @@ impl Browsers {
         }
     }
 
+    /// Whether there is a slot for it, as far as one can tell before it is known where it is. If it is back, its old
+    /// one is free for it.
+    fn may_open(&self, peer: PeerId) -> bool {
+        let mut browsers = self.browsers.values();
+        self.room(None).is_some()
+            || browsers.any(|browser| browser.peer == peer && browser.serving.is_some())
+    }
+
     /// Prepares a connection to a browser and says how it finds this gateway.
     fn open(
         &mut self,
@@ -877,25 +888,13 @@ impl Browsers {
         begins: bool,
         now: Instant,
     ) -> anyhow::Result<Description> {
-        // If it is back, its old slot is free for it.
-        let mut old = self.browsers.iter();
-        let old = old.find(|(_, old)| old.peer == peer);
-        let old = old.map(|(id, old)| (*id, old.serving.is_some()));
-        let has_slot = old.is_some_and(|(_, is_serving)| is_serving);
-        if !has_slot && self.room(None).is_none() {
+        if !self.may_open(peer) {
             // Another one was quicker.
             self.config.upload.turn_browser_away();
             anyhow::bail!("no slot");
         }
         anyhow::ensure!(self.offers.has_room(now), "too many in a second");
         self.offers.count();
-        let opening = self.places(false);
-        if opening.len() >= MAX_OPENING {
-            let most = |(id, at): &&(u64, Place)| (count(&opening, *at), Reverse(*id));
-            if let Some((first, _)) = opening.iter().max_by_key(most) {
-                self.leave(*first, &anyhow::anyhow!("too many look for a path"));
-            }
-        }
         let named = offer.addrs.len();
         let addrs = self.addrs();
         // Where packets arrive makes no difference here, but ICE wants to know.
@@ -914,9 +913,17 @@ impl Browsers {
             addrs,
             ..rtc.description().clone()
         };
-        // Only now, since the old connection may still be good.
-        if let Some((id, _)) = old {
-            self.leave(id, &anyhow::anyhow!("it came back"));
+        // Nobody has to leave before this, since the offer could have been of no use.
+        let mut browsers = self.browsers.iter();
+        if let Some((&old, _)) = browsers.find(|(_, browser)| browser.peer == peer) {
+            self.leave(old, &anyhow::anyhow!("it came back"));
+        }
+        let opening = self.places(false);
+        if opening.len() >= MAX_OPENING {
+            let most = |(id, at): &&(u64, Place)| (count(&opening, *at), Reverse(*id));
+            if let Some((first, _)) = opening.iter().max_by_key(most) {
+                self.leave(*first, &anyhow::anyhow!("too many look for a path"));
+            }
         }
         self.next += 1;
         self.users.insert(description.user.clone(), self.next);

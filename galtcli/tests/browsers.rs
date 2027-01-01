@@ -356,7 +356,7 @@ async fn a_browser_that_confirms_nothing_gets_one_window_and_loses_its_slot() ->
 }
 
 #[tokio::test]
-async fn a_browser_cannot_keep_its_slot_by_confirming_the_same_again() -> anyhow::Result<()> {
+async fn a_browser_cannot_keep_its_slot_by_confirming_hardly_anything() -> anyhow::Result<()> {
     local(async {
         let gateway = gateway(1).await?;
         let mut browser = gateway.browser().await?;
@@ -371,8 +371,9 @@ async fn a_browser_cannot_keep_its_slot_by_confirming_the_same_again() -> anyhow
             WINDOW as usize / 2 - 1000,
         );
         gateway.cache.push(frame);
+        // Each twice, so half of them say nothing new.
         for second in 0..12 {
-            if browser.say(Up::Confirm(second)).is_err()
+            if browser.say(Up::Confirm(second / 2)).is_err()
                 || browser.count(Duration::from_secs(1)).await.is_err()
             {
                 break;
@@ -402,6 +403,8 @@ async fn an_offer_that_is_refused_leaves_the_old_connection() -> anyhow::Result<
         browser.count(Duration::from_millis(500)).await?;
         assert!(browser.count(Duration::from_secs(1)).await? > 0);
         // It has the only slot, and may still come back.
+        assert!(!gateway.has_slot().await?);
+        assert!(talk.has_slot(track()).await?);
         offer.addrs.clear();
         let accepted = talk.ask(Ask::Offer(offer, false)).await?;
         assert!(matches!(accepted, Reply::Answer(_)), "{accepted:?}");
