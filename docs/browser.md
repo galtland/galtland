@@ -445,23 +445,29 @@ sound the stream went on. All buttons were on the screen and at least 44 points 
 
 `web-full`: a publisher streams a clip and serves 32 browsers, the most it takes. 31 of them are stand-ins, which take
 and confirm the stream and show nothing. The last is Chromium with the real page. What counts is every frame of all
-groups that the publisher logged from beginning to end within 30 seconds, on 2026-12-31:
+groups that the publisher logged from beginning to end within 30 seconds. With the files that people download, as built
+for 0.1.13, on 2027-01-01:
 
 | | Limit | Seeds 3, 11, 12 |
 |---|---|---|
 | Browsers served, and lost meanwhile | 32, 0 | 32, 0 in each |
 | Frames that each stand-in got, compared by a hash of their content | all | all 2,260 in each |
 | Frames that Chromium got within 3 s of publishing | 99.9% | 100% in each |
-| 95% of them within | | 0.07, 0.16, 0.16 s |
-| First frame in Chromium | 10 s | 1.5, 1.3, 1.3 s |
+| 95% of them within | | 0.14, 0.17, 0.19 s |
+| First frame in Chromium | 10 s | 1.3, 1.4, 1.3 s |
 | Pictures shown | 29 per second | 30.0 in each |
-| Longest stop | 2 s | 0.07, 0.05, 0.05 s |
-| Sent by the publisher | | 137, 136, 136 Mbit/s |
-| Processor and memory of the publisher | | 40, 37, 36% of a core, 33 to 37 MB |
+| Longest stop | 2 s | 0.03, 0.05, 0.05 s |
+| Sent by the publisher | | 136 Mbit/s in each |
+| Processor and memory of the publisher | | 15, 18, 19% of a core, 31 to 35 MB |
 
-Few home lines have so much upload. In earlier runs that do not count, because the simulator itself got too little
-processor time, the publisher left up to 6 of the stand-ins within those 30 seconds. They all share one thread, unlike
-real viewers. Chromium went on meanwhile.
+Few home lines have so much upload. The stand-ins all share one thread, unlike real viewers. If other programs keep it
+from the processor for some seconds, it loses packets, and the publisher leaves stand-ins that make no progress for eight
+seconds. That spoiled three of seven runs with seed 3 on a busy computer. Chromium went on meanwhile.
+
+Before 0.1.13 the publisher needed four times as much of the processor, 74 to 82% of a core, since a library wrote every
+packet as text for a log that nobody asked for. Nine runs with the files of 0.1.12 and seed 14: in seven it left 2 to 19
+stand-ins within those 30 seconds, in one only 27 had a slot at their beginning, and one was without fault. With that
+repair alone, in turn with four of them on the same computer, four of four were.
 
 ### The publisher was offline
 
