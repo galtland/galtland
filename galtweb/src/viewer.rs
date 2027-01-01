@@ -130,6 +130,8 @@ struct Known {
     retry_us: u64,
     /// For what it sent.
     barred: Option<Violation>,
+    /// Whether there was a connection to it, so that it is more than a name.
+    was_open: bool,
 }
 
 struct Connection {
@@ -380,12 +382,16 @@ impl Viewer {
             before_us.is_some_and(|before_us| now_us < before_us + USEFUL_US)
         });
         if let Some(connection) = self.connections.get_mut(&id) {
+            let peer = connection.peer;
             connection.heard_us = now_us;
             let start = start.filter(|_| !connection.begins);
             connection.receiver = Some(Receiver::new(self.track, start));
             if !connection.begins {
                 let start = Up::Start(start).encode();
                 self.actions.push_back(Action::Send(id, start));
+            }
+            if let Some(known) = self.find(peer) {
+                known.was_open = true;
             }
         }
     }
@@ -585,11 +591,15 @@ impl Viewer {
         known.find(|known| known.gateway.peer == peer)
     }
 
-    /// Remembers whom a gateway names, instead of those it named before.
+    /// Remembers whom a gateway names, instead of those it named before. It names only those with a free slot, and this
+    /// viewer may have taken the last one, so whoever was of use stays.
     fn learn(&mut self, source: PeerId, others: Vec<Gateway>) {
+        let connected: Vec<PeerId> = self.connections.values().map(|c| c.peer).collect();
         self.known.retain(|known| {
             known.source != Some(source)
                 || known.barred.is_some()
+                || known.was_open
+                || connected.contains(&known.gateway.peer)
                 || others.contains(&known.gateway)
         });
         for gateway in others {
@@ -598,7 +608,9 @@ impl Viewer {
             }
         }
         while self.known.len() > MAX_KNOWN {
-            let learned = self.known.iter().position(|known| known.source.is_some());
+            let mut known = self.known.iter();
+            let learned =
+                known.position(|k| k.source.is_some() && !connected.contains(&k.gateway.peer));
             self.known.remove(learned.unwrap_or(0));
         }
     }
@@ -633,6 +645,7 @@ impl Known {
             failures: 0,
             retry_us: 0,
             barred: None,
+            was_open: false,
         }
     }
 }
@@ -867,6 +880,25 @@ mod tests {
         send_altered(&mut viewer, 1);
         assert!(viewer.is_lost());
         assert_eq!(viewer.due_us(NOW), None);
+    }
+
+    #[test]
+    fn it_is_not_lost_while_one_that_served_it_may_come_back() {
+        let mut viewer = viewer(1);
+        run(&mut viewer, NOW, NOW);
+        assert!(viewer.greet(1, greeting(vec![gateway(2)], NOW), NOW));
+        viewer.open(1, NOW);
+        // The second one has no other slot, so the first does not name it any more.
+        let now_us = NOW + 1_000 * MS;
+        run(&mut viewer, now_us, now_us);
+        viewer.learn(gateway(1).peer, Vec::new());
+        open(&mut viewer, 2, now_us);
+        viewer.fail(2, now_us);
+        viewer.learn(gateway(1).peer, Vec::new());
+        send_altered(&mut viewer, 1);
+        assert!(!viewer.is_lost());
+        let actions = run(&mut viewer, now_us, now_us + 5_000 * MS);
+        assert!(asked(&actions).iter().any(|(_, gateway)| *gateway == 2));
     }
 
     #[test]

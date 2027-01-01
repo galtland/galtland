@@ -114,7 +114,6 @@ pub enum Down<'a> {
     Others(Vec<Gateway>),
 }
 
-
 fn encode_track(out: &mut Vec<u8>, track: &Track) {
     out.extend_from_slice(&track.channel.0);
     out.extend_from_slice(&track.broadcast.0.to_be_bytes());
@@ -575,7 +574,9 @@ impl WebLink {
             broadcast: BroadcastId(reader.u64()?),
             gateways: reader.gateways()?,
         };
-        reader.finish(link)
+        // Without a gateway there is nobody to ask.
+        let link = reader.finish(link)?;
+        (!link.gateways.is_empty()).then_some(link)
     }
 }
 
@@ -713,8 +714,13 @@ mod tests {
             gateways: vec![gateway; 2],
         };
         let text = link.to_string();
-        assert_eq!(text.parse(), Ok(link));
+        assert_eq!(text.parse().as_ref(), Ok(&link));
         assert!((0..text.len()).all(|len| text[..len].parse::<WebLink>().is_err()));
+        let empty = WebLink {
+            gateways: Vec::new(),
+            ..link
+        };
+        assert!(empty.to_string().parse::<WebLink>().is_err());
     }
 
     #[test]
