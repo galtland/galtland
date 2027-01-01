@@ -3,6 +3,7 @@
 //! Decides which gateways a browser turns to and which it leaves. No I/O and no clock: callers pass both, and carry out
 //! each [`Action`].
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 
 use galtcore::browser::{CONFIRM_EVERY, Gateway, MAX_GATEWAYS, Received, Receiver, Up, WebLink};
@@ -83,6 +84,8 @@ pub enum Trouble {
 pub struct Viewer {
     track: Track,
     known: Vec<Known>,
+    /// Gateways that sent what they must not, and what that was. They are in `known` no more, and never again.
+    barred: Vec<(PeerId, Violation)>,
     connections: BTreeMap<u32, Connection>,
     next: u32,
     timeline: Timeline,
@@ -128,10 +131,8 @@ struct Known {
     source: Option<PeerId>,
     failures: u32,
     retry_us: u64,
-    /// For what it sent.
-    barred: Option<Violation>,
-    /// Whether there was a connection to it, so that it is more than a name.
-    was_open: bool,
+    /// The last connection by which it brought the stream, or 0.
+    served: u32,
 }
 
 struct Connection {
@@ -169,6 +170,7 @@ impl Viewer {
                 track: 0,
             },
             known: known.collect(),
+            barred: Vec::new(),
             connections: BTreeMap::new(),
             next: 0,
             timeline: Timeline::default(),
@@ -244,13 +246,12 @@ impl Viewer {
 
     /// Gateways that sent what they must not, and what that was.
     pub fn barred(&self) -> impl Iterator<Item = (PeerId, Violation)> {
-        let known = self.known.iter();
-        known.filter_map(|known| Some((known.gateway.peer, known.barred?)))
+        self.barred.iter().copied()
     }
 
     /// Whether all that it knows did so. Then there is nobody left to ask.
     pub fn is_lost(&self) -> bool {
-        self.connections.is_empty() && self.known.iter().all(|known| known.barred.is_some())
+        self.connections.is_empty() && self.known.is_empty()
     }
 
     /// Leaves whoever takes too long and looks for others if need be.
@@ -328,7 +329,7 @@ impl Viewer {
         let connections = self.connections.values();
         let is_used = |peer| connections.clone().any(|c| c.peer == peer && !c.is_old);
         let known = self.known.iter().enumerate();
-        let usable = known.filter(|(_, k)| k.barred.is_none() && !is_used(k.gateway.peer));
+        let usable = known.filter(|(_, k)| !is_used(k.gateway.peer));
         let order = |k: &Known| {
             (
                 k.retry_us.max(now_us),
@@ -382,16 +383,12 @@ impl Viewer {
             before_us.is_some_and(|before_us| now_us < before_us + USEFUL_US)
         });
         if let Some(connection) = self.connections.get_mut(&id) {
-            let peer = connection.peer;
             connection.heard_us = now_us;
             let start = start.filter(|_| !connection.begins);
             connection.receiver = Some(Receiver::new(self.track, start));
             if !connection.begins {
                 let start = Up::Start(start).encode();
                 self.actions.push_back(Action::Send(id, start));
-            }
-            if let Some(known) = self.find(peer) {
-                known.was_open = true;
             }
         }
     }
@@ -459,7 +456,8 @@ impl Viewer {
                 // Do not wait to notice that nothing comes any more.
                 self.timely_us = self.timely_us.min(now_us.saturating_sub(STALLED_US));
                 self.attempted_us = 0;
-                self.find(peer)?.barred = Some(violation);
+                self.known.retain(|known| known.gateway.peer != peer);
+                self.barred.push((peer, violation));
                 return None;
             }
         };
@@ -550,6 +548,10 @@ impl Viewer {
         }
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.is_old = false;
+            let peer = connection.peer;
+            if let Some(known) = self.find(peer) {
+                known.served = id;
+            }
         }
         self.serving = Some(id);
     }
@@ -592,26 +594,40 @@ impl Viewer {
     }
 
     /// Remembers whom a gateway names, instead of those it named before. It names only those with a free slot, and this
-    /// viewer may have taken the last one, so whoever was of use stays.
+    /// viewer may have taken the last one. So it keeps those it is connected to, and the last few that served it.
     fn learn(&mut self, source: PeerId, others: Vec<Gateway>) {
         let connected: Vec<PeerId> = self.connections.values().map(|c| c.peer).collect();
-        self.known.retain(|known| {
-            known.source != Some(source)
-                || known.barred.is_some()
-                || known.was_open
+        let mut served: Vec<u32> = self.known.iter().map(|known| known.served).collect();
+        served.retain(|served| *served > 0);
+        served.sort_unstable_by_key(|served| Reverse(*served));
+        served.truncate(MAX_GATEWAYS);
+        let is_kept = |known: &Known| {
+            known.source.is_none()
                 || connected.contains(&known.gateway.peer)
-                || others.contains(&known.gateway)
+                || served.contains(&known.served)
+        };
+        let named = |peer| others.iter().find(|other| other.peer == peer);
+        self.known.retain(|known| {
+            known.source != Some(source) || is_kept(known) || named(known.gateway.peer).is_some()
         });
+        // Only whoever named it first may say that it has another relay now.
+        for known in &mut self.known {
+            if known.source == Some(source)
+                && let Some(gateway) = named(known.gateway.peer)
+            {
+                known.gateway = *gateway;
+            }
+        }
         for gateway in others {
-            if self.find(gateway.peer).is_none() {
+            let is_barred = self.barred.iter().any(|(peer, _)| *peer == gateway.peer);
+            if !is_barred && self.find(gateway.peer).is_none() {
                 self.known.push(Known::new(gateway, Some(source)));
             }
         }
-        while self.known.len() > MAX_KNOWN {
-            let mut known = self.known.iter();
-            let learned =
-                known.position(|k| k.source.is_some() && !connected.contains(&k.gateway.peer));
-            self.known.remove(learned.unwrap_or(0));
+        while self.known.len() > MAX_KNOWN
+            && let Some(first) = self.known.iter().position(|known| !is_kept(known))
+        {
+            self.known.remove(first);
         }
     }
 }
@@ -644,8 +660,7 @@ impl Known {
             source,
             failures: 0,
             retry_us: 0,
-            barred: None,
-            was_open: false,
+            served: 0,
         }
     }
 }
@@ -655,7 +670,7 @@ mod tests {
 
     use galtcore::browser::{Chunks, Down};
     use galtcore::frame::Flags;
-    use galtcore::id::{BroadcastId, ChannelKey};
+    use galtcore::id::{BroadcastId, ChannelKey, RelayId};
 
     use super::*;
 
@@ -887,18 +902,73 @@ mod tests {
         let mut viewer = viewer(1);
         run(&mut viewer, NOW, NOW);
         assert!(viewer.greet(1, greeting(vec![gateway(2)], NOW), NOW));
-        viewer.open(1, NOW);
-        // The second one has no other slot, so the first does not name it any more.
-        let now_us = NOW + 1_500 * MS;
+        let mut now_us = NOW + 1_500 * MS;
         run(&mut viewer, now_us, now_us);
+        // The second one has no other slot, so the first does not name it any more.
         viewer.learn(gateway(1).peer, Vec::new());
         open(&mut viewer, 2, now_us);
+        assert!(send(&mut viewer, 2, 4, now_us).is_some());
         viewer.fail(2, now_us);
         viewer.learn(gateway(1).peer, Vec::new());
-        send_altered(&mut viewer, 1);
-        assert!(!viewer.is_lost());
+        // So the first one is asked alone.
+        viewer.postpone(gateway(2).peer, now_us);
+        drain(&mut viewer);
+        now_us += 1_000 * MS;
+        assert_eq!(asked(&run(&mut viewer, now_us, now_us))[0].1, 1);
+        viewer.open(3, now_us);
+        send_altered(&mut viewer, 3);
+        assert!(viewer.connections.is_empty() && !viewer.is_lost());
         let actions = run(&mut viewer, now_us, now_us + 5_000 * MS);
         assert!(asked(&actions).iter().any(|(_, gateway)| *gateway == 2));
+    }
+
+    #[test]
+    fn no_number_of_names_makes_it_forget_who_cheated_or_who_served_it() {
+        let mut viewer = viewer(1);
+        let source = gateway(1).peer;
+        viewer.learn(source, vec![gateway(2), gateway(3)]);
+        viewer.connect(false, NOW);
+        viewer.connect(false, NOW);
+        drain(&mut viewer);
+        let peer = |viewer: &Viewer, id: u32| viewer.connections[&id].peer;
+        let (cheat, honest) = (peer(&viewer, 1), peer(&viewer, 2));
+        viewer.open(1, NOW);
+        send_altered(&mut viewer, 1);
+        open(&mut viewer, 2, NOW);
+        assert!(send(&mut viewer, 2, 4, NOW).is_some());
+        viewer.fail(2, NOW);
+        for other in 10..100 {
+            // From many sources, since each only replaces what it named itself.
+            viewer.learn(PeerId([other; 32]), vec![gateway(other)]);
+        }
+        viewer.learn(
+            source,
+            vec![Gateway {
+                peer: cheat,
+                relay: None,
+            }],
+        );
+        assert!(viewer.known.len() <= MAX_KNOWN);
+        let knows = |peer| viewer.known.iter().any(|known| known.gateway.peer == peer);
+        assert!(knows(honest) && knows(gateway(1).peer) && !knows(cheat));
+        assert_eq!(viewer.barred().count(), 1);
+    }
+
+    #[test]
+    fn whoever_named_a_gateway_may_say_that_it_moved() {
+        let mut viewer = viewer(1);
+        let at = |relay| Gateway {
+            relay: Some(RelayId([relay; 8])),
+            ..gateway(2)
+        };
+        let (old, new) = (at(1), at(2));
+        viewer.learn(gateway(1).peer, vec![old]);
+        viewer.postpone(old.peer, NOW);
+        viewer.learn(gateway(3).peer, vec![new]);
+        assert_eq!(viewer.known[1].gateway, old);
+        viewer.learn(gateway(1).peer, vec![new]);
+        assert_eq!(viewer.known[1].gateway, new);
+        assert_eq!((viewer.known.len(), viewer.known[1].failures), (2, 1));
     }
 
     #[test]
