@@ -139,7 +139,7 @@ impl WaitProbe {
         Ok(Self::worst(&looks))
     }
 
-    /// A stretch counts as long as it can have been, so that no failed run is called invalid because the probe was late.
+    /// A stretch counts as long as it can have been, so that no failed run is invalid because the probe was late.
     fn worst(looks: &[Look]) -> f64 {
         let stretches = looks.iter().enumerate().filter_map(|(first, before)| {
             let mut later = looks[first..].iter();
