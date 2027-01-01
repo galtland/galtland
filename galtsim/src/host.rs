@@ -91,6 +91,56 @@ impl HostProbe {
     }
 }
 
+/// How long a program, all its threads together, was ready to go on while others had the processors.
+pub struct WaitProbe {
+    stop: Arc<AtomicBool>,
+    waited_ms: JoinHandle<Vec<u64>>,
+}
+
+impl WaitProbe {
+    /// In seconds.
+    const SPAN: usize = 8;
+
+    pub fn start(process: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let waited_ms = thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let mut waited_ms = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    waited_ms.push(waited(process));
+                    thread::sleep(Duration::from_secs(1));
+                }
+                waited_ms
+            }
+        });
+        Self { stop, waited_ms }
+    }
+
+    /// Seconds of each second, in the worst stretch of a few.
+    pub fn finish(self) -> anyhow::Result<f64> {
+        self.stop.store(true, Ordering::Relaxed);
+        let waited_ms = self.waited_ms.join();
+        let waited_ms = waited_ms.map_err(|_| anyhow::anyhow!("the wait probe crashed"))?;
+        let spans = waited_ms.windows(Self::SPAN + 1);
+        let worst = spans
+            .map(|span| span[Self::SPAN].saturating_sub(span[0]))
+            .max();
+        Ok(worst.unwrap_or(0) as f64 / 1e3 / Self::SPAN as f64)
+    }
+}
+
+/// In milliseconds since it started, without threads that ended.
+fn waited(process: u32) -> u64 {
+    let threads = fs::read_dir(format!("/proc/{process}/task"));
+    let waited_ns = threads.into_iter().flatten().flatten().map(|thread| {
+        let schedule = fs::read_to_string(thread.path().join("schedstat")).unwrap_or_default();
+        let waited = schedule.split_whitespace().nth(1);
+        waited.map_or(0, |waited| waited.parse().unwrap_or(0))
+    });
+    waited_ns.sum::<u64>() / 1_000_000
+}
+
 fn load() -> String {
     fs::read_to_string("/proc/loadavg")
         .unwrap_or_default()

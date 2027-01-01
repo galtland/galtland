@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::Context;
 use tokio::time::sleep;
 
 use super::broadcast::Broadcast;
 use super::browser::{Browser, Kind, View};
 use super::home;
 use crate::Verdict;
-use crate::host::HostProbe;
+use crate::host::{HostProbe, WaitProbe};
 use crate::measure::Entry;
 use crate::network::{Access, Link, Network};
 use crate::relay::Relay;
@@ -26,6 +27,9 @@ const SLOTS: usize = 32;
 const LEAST_FRAMES: usize = 28 * 30;
 const FIRST_FRAME_MS: u64 = 10_000;
 const IN_TIME_MS: f64 = 3_000.0;
+/// The stand-ins need a processor for a fifth of each second. If they wait for it longer than this for a while, they lose
+/// packets and the gateway leaves them, as it should. That says nothing about the gateway.
+const MOST_WAITED: f64 = 0.5;
 /// For the stand-ins to get their slots, and then for Chromium to get going.
 const SETTLING: Duration = Duration::from_secs(15);
 const WATCHING: Duration = Duration::from_secs(30);
@@ -62,6 +66,7 @@ pub async fn run(
     args.extend(["--attack", &link, "--crowd", &count]);
     args.extend(relay_args.iter().map(String::as_str));
     others.start(&hostile, &args)?;
+    let waits = WaitProbe::start(others.process().context("it has just begun")?);
     sleep(SETTLING).await;
     watcher.open(page, &[&relay], &link, View::Page).await?;
     sleep(SETTLING).await;
@@ -79,6 +84,7 @@ pub async fn run(
     let lost = gateway.browsers_gone() - gone;
     let (sent, usage) = (gateway.traffic.sent, gateway.usage);
     let until_us = crate::now_us();
+    let waited = waits.finish()?;
     sleep(REPORTING).await;
 
     // All groups that began and ended within that time. One has ended if the log goes on with the next.
@@ -137,7 +143,8 @@ pub async fn run(
         "{served} served, {lost} lost, {sent_mbit:.1} Mbit/s, {cpu_percent:.1}% of a core, {memory_mb:.0} MB; of \
          {expected} frames each stand-in got at least {least_got} whole and unaltered; Chromium: {:.2}% in time, first frame \
          {first_ms:?} ms, {pictures_per_s:.1} pictures per second, longest stop {longest_stop_ms:.0} ms, half of \
-         the frames within {:?} ms, 95% within {:?} ms",
+         the frames within {:?} ms, 95% within {:?} ms; at worst the stand-ins waited {waited:.2} s of each second for a \
+         processor",
         in_time * 100.0,
         delay_ms(0.5),
         delay_ms(0.95),
@@ -154,6 +161,8 @@ pub async fn run(
         && in_time >= 0.999
     {
         Verdict::Pass
+    } else if waited > MOST_WAITED {
+        Verdict::Invalid
     } else {
         Verdict::Fail
     };
@@ -165,6 +174,7 @@ pub async fn run(
         "sent_mbit_per_s": sent_mbit,
         "gateway_cpu_percent": cpu_percent,
         "gateway_memory_mb": memory_mb,
+        "stand_ins_waited": waited,
         "first_frame_ms": first_ms,
         "pictures_per_s": pictures_per_s,
         "longest_stop_ms": longest_stop_ms,

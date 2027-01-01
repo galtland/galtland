@@ -452,8 +452,13 @@ impl Node {
 
     fn used(&mut self) -> anyhow::Result<Usage> {
         self.look_after()?;
-        let process = self.process.as_ref().and_then(Child::id);
-        process.map_or_else(|| Ok(Usage::default()), Usage::read)
+        self.process()
+            .map_or_else(|| Ok(Usage::default()), Usage::read)
+    }
+
+    /// Its number, while the program runs.
+    pub fn process(&self) -> Option<u32> {
+        self.process.as_ref().and_then(Child::id)
     }
 
     /// Notices if the program ended by itself.
