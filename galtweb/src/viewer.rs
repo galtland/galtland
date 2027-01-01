@@ -88,6 +88,8 @@ pub struct Viewer {
     timeline: Timeline,
     /// When the last frame came in time.
     timely_us: u64,
+    /// The same, but a rest does not change it.
+    seen_us: u64,
     attempted_us: u64,
     has_ended: bool,
     /// Whether nobody is watching.
@@ -169,6 +171,7 @@ impl Viewer {
             next: 0,
             timeline: Timeline::default(),
             timely_us: 0,
+            seen_us: 0,
             attempted_us: 0,
             has_ended: false,
             is_resting: false,
@@ -414,7 +417,9 @@ impl Viewer {
 
     /// Does not ask this one again soon.
     fn postpone(&mut self, peer: PeerId, now_us: u64) {
-        let longest_us = if self.timely_us > 0 && now_us < self.timely_us + LOST_US {
+        // If the clock was set back since, nobody knows how long ago that was.
+        let since_us = now_us.checked_sub(self.seen_us);
+        let longest_us = if since_us.is_some_and(|since_us| since_us < LOST_US) {
             LOST_RETRY_US
         } else {
             LONGEST_RETRY_US
@@ -512,7 +517,7 @@ impl Viewer {
 
     /// This gateway brings what is next in time, so no other is needed.
     fn settle(&mut self, id: u32, now_us: u64) {
-        self.timely_us = now_us;
+        (self.timely_us, self.seen_us) = (now_us, now_us);
         self.trouble = None;
         // Whatever time it got to begin is over.
         self.attempted_us = self.attempted_us.min(now_us);
@@ -776,7 +781,12 @@ mod tests {
         open(&mut viewer, 1, NOW);
         assert!(send(&mut viewer, 1, 4, NOW).is_some());
         let (lost, much_later) = (NOW + LOST_US, NOW + 2 * LOST_US);
-        let actions = run(&mut viewer, NOW, lost);
+        let actions = run(&mut viewer, NOW, NOW + LOST_US / 2);
+        assert_eq!(longest_ms(&actions), Some(8_000));
+        // The page rests when it finds the way too slow.
+        viewer.rest();
+        viewer.wake();
+        let actions = run(&mut viewer, NOW + LOST_US / 2, lost);
         assert_eq!(longest_ms(&actions), Some(8_000));
         let actions = run(&mut viewer, lost, much_later);
         assert_eq!(longest_ms(&actions), Some(36_000));
