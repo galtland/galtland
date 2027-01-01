@@ -168,8 +168,9 @@ could be heard before and the sound is still on. There is one quality, so it has
 
 After one second without a frame that it can use, a browser asks three gateways at once, one from its link and two that
 it heard of. It keeps listening to the old one meanwhile and goes on at the frame it lacks. A gateway that sends
-anything invalid is left at once and never asked again. The exceptions are frames that seem too old or from the
-future, since that happens to an honest gateway when the device was asleep or its clock is wrong. A gateway without a stream of its own offers no slot.
+anything invalid is left at once and never asked again, whoever names it. The exceptions are frames that seem too old or
+from the future, since that happens to an honest gateway when the device was asleep or its clock is wrong. A gateway
+without a stream of its own offers no slot.
 
 If an attempt with a gateway fails, it asks that one again after a second, then after two, and so on up to 30 seconds. In
 the five minutes after the last frame that came in time this pause is 2 seconds at most, since a publisher whose router
@@ -446,7 +447,8 @@ sound the stream went on. All buttons were on the screen and at least 44 points 
 `web-full`: a publisher streams a clip and serves 32 browsers, the most it takes. 31 of them are stand-ins, which take
 and confirm the stream and show nothing. The last is Chromium with the real page. What counts is every frame of all
 groups that the publisher logged from beginning to end within 30 seconds. Three runs without fault on 2027-01-01, with
-the code of 0.1.13 built like the files that people download:
+commit f017c01, built like the files that people download. It has the change of 0.1.13 that matters here, but not its
+last repairs of the page and the gateway:
 
 | | Limit | Seeds 3, 11, 12 |
 |---|---|---|
@@ -462,13 +464,14 @@ the code of 0.1.13 built like the files that people download:
 
 Few home lines have so much upload.
 
-Of all eleven runs that day, with seeds 3, 11, 12 and 14 on a busy computer, eight were without fault, at 15 to 20% of a
-core. The other three had seed 3, which was without fault in four. The stand-ins all share one thread, unlike real
-viewers. If other programs keep it from the processor for some seconds, it loses packets, and the publisher leaves
-stand-ins that make no progress for eight seconds. In two of the three it had to wait that much: in one 16 stand-ins
-were left, and in the other none, but some missed frames. In the third, 6 were left, and the reason is not known. With
-such a shortage made on purpose, all of four runs failed, and so did four of 0.1.12 with only the repair below. In all
-of the eleven, Chromium got every frame within those 3 seconds.
+Of all eleven ordinary runs of it that day, with seeds 3, 11, 12 and 14 on a busy computer, eight were without fault, at
+15 to 20% of a core. The other three had seed 3, which was without fault in four. The stand-ins all share one thread,
+unlike real viewers. If other programs keep it from the processor for too long, it loses packets, and the publisher
+leaves stand-ins that make no progress for eight seconds. In one of the three the stand-ins waited for a processor for
+0.66 seconds of each second on average, and 16 were left. In another it was 0.74 in the worst eight seconds, and none
+was left, but some missed frames. In the third, 6 were left, and the reason is not known. When the stand-ins were held
+back on purpose for eight seconds, for 185 of every 200 ms, all of four runs failed, and so did four of 0.1.12 with only
+the repair below. In all of the eleven, Chromium got every frame within those 3 seconds.
 
 0.1.12 needed 74 to 82% of a core for this, since a library wrote every packet as text for a log that nobody asked for.
 Nine runs with its files and seed 14: in seven the publisher left 2 to 19 stand-ins within those 30 seconds, in one only
