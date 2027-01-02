@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! People watch in a browser while the publisher's line is dead for a minute or more, as when its router starts again.
+//! People watch in a browser while the publisher's line is dead for some seconds, or for minutes, as when its router
+//! starts again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -24,7 +25,7 @@ use crate::{Verdict, now_us};
 const BEFORE: Duration = Duration::from_secs(20);
 const AFTER: Duration = Duration::from_secs(60);
 const MAX_BACK_MS: f64 = 15_000.0;
-/// How long the page may still show what it had when the line died.
+/// How long the page may still show what it had when the line died, but never more than half of the outage.
 const REST_MS: f64 = 15_000.0;
 /// How long before the outage the picture has to move, and the longest that it may stand still then and after it is back.
 const PROOF_MS: f64 = 5_000.0;
@@ -50,10 +51,17 @@ struct Viewer {
 pub async fn run(galt: &Path, page: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     let host = HostProbe::start();
     let mut measuring = JoinSet::new();
-    for seconds in [60, 180] {
-        let dir = dir.join(seconds.to_string());
-        let (galt, page) = (galt.to_owned(), page.to_owned());
-        measuring.spawn(async move { measure(seconds, &galt, &page, &dir).await });
+    // No more than two at a time, so that the computer keeps up.
+    for outages in [vec![180], vec![60, 4]] {
+        let (galt, page, dir) = (galt.to_owned(), page.to_owned(), dir.to_owned());
+        measuring.spawn(async move {
+            let mut viewers = Vec::new();
+            for seconds in outages {
+                let dir = dir.join(seconds.to_string());
+                viewers.extend(measure(seconds, &galt, &page, &dir).await?);
+            }
+            anyhow::Ok(viewers)
+        });
     }
     let mut viewers = Vec::new();
     while let Some(measured) = measuring.join_next().await {
@@ -128,7 +136,9 @@ async fn measure(
         let mut pictures: Vec<f64> = pictures.map(|picture| picture.0).collect();
         pictures.sort_by(f64::total_cmp);
         let back = pictures.iter().copied().find(|at| *at >= restored);
-        let dead = died + REST_MS..restored;
+        // A short outage has to show that it stopped the picture, too.
+        let rest = REST_MS.min(outage_s as f64 * 500.0);
+        let dead = died + rest..restored;
         // The last second may not have been reported.
         let end = end - 2_000.0;
         let count = |span: Range<f64>| pictures.iter().filter(|at| span.contains(at)).count();

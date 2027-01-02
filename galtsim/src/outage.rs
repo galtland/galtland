@@ -30,7 +30,8 @@ const BEFORE: Duration = Duration::from_secs(15);
 const NEWCOMER: Duration = Duration::from_secs(3);
 const AFTER: Duration = Duration::from_secs(40);
 const MAX_BACK_MS: u64 = 10_000;
-/// How long before the outage everybody has to watch without a gap, and how long after its start frames may still arrive.
+/// How long before the outage everybody has to watch without a gap, and how long after its start frames may still
+/// arrive, but never more than half of it.
 const PROOF_US: u64 = 5_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -62,7 +63,7 @@ pub async fn run(galt: &Path, dir: &Path) -> anyhow::Result<(Verdict, Value)> {
     let host = HostProbe::start();
     let mut measuring = JoinSet::new();
     for who in [Who::Publisher, Who::Viewer] {
-        for seconds in [10, 30, 60] {
+        for seconds in [4, 10, 30, 60] {
             let dir = dir.join(format!("{who:?}{seconds}").to_lowercase());
             let galt = galt.to_owned();
             measuring.spawn(async move { measure(who, seconds, &galt, &dir).await });
@@ -153,7 +154,7 @@ async fn measure(who: Who, seconds: u64, galt: &Path, dir: &Path) -> anyhow::Res
         let log = viewer.log()?;
         before_ms = before_ms.max(log.longest_gap_us(&(died - PROOF_US..died)) / 1_000);
         let mut arrivals = log.frames.iter().map(|frame| frame.logged_us);
-        let dead = died + PROOF_US..restored;
+        let dead = died + PROOF_US.min(seconds * 500_000)..restored;
         during += arrivals.clone().filter(|at| dead.contains(at)).count();
         let back = arrivals.find(|at| *at >= restored);
         back_ms.push(back.map(|at| (at - restored) / 1_000));
