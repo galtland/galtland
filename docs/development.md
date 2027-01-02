@@ -17,8 +17,8 @@ Everything runs in the Nix dev shell:
 
 ```sh
 nix develop
-scripts/ci-local.sh        # formatting, clippy, tests and the checks for the browser
-scripts/ci-local.sh fmt    # only one of them: fmt, clippy, test, wasm or page
+scripts/ci-local.sh        # formatting, clippy, tests, the browser, and the changed libraries
+scripts/ci-local.sh fmt    # only one of them: fmt, clippy, test, wasm, page or vendor
 scripts/sim.sh links       # do the simulated links limit rate, delay and loss?
 scripts/sim.sh control     # 50 viewers on one publisher: must fail to get the full stream
 scripts/sim.sh small       # 2 viewers on one publisher: must get it in time
@@ -58,6 +58,8 @@ machine: a run is invalid if the simulator itself fell behind, and `web-full` al
 for a processor for more than half a second of each second, all their threads together, in some stretch of eight seconds
 or a little more. `phone` and most of those with browsers use cgroups, which works without root in a unit of your own:
 `systemd-run --user --pty -d -p Delegate=yes scripts/sim.sh phone`.
+
+`vendor` downloads the published versions of the two libraries in `vendor/` from crates.io.
 
 GitHub runs the parts of `scripts/ci-local.sh` for the last commit of a push to `master`, and for a pull request as it
 would be merged, unless it was told to skip them or waits for an approval. The simulations do not run there.

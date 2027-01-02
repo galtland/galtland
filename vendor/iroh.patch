@@ -1,0 +1,508 @@
+Left out: .cargo_vcs_info.json
+Left out: Cargo.lock
+Left out: Cargo.toml.orig
+Left out: DEVELOPMENT.md
+Left out: docs/local_relays.md
+Left out: docs/relays.md
+Left out: examples/0rtt.rs
+Left out: examples/auth-hook.rs
+Left out: examples/connect-unreliable.rs
+Left out: examples/connect.rs
+Left out: examples/custom-transport.rs
+Left out: examples/echo-no-router.rs
+Left out: examples/echo.rs
+Left out: examples/home-relay-status.rs
+Left out: examples/incoming-filter.rs
+Left out: examples/listen-unreliable.rs
+Left out: examples/listen.rs
+Left out: examples/monitor-connections.rs
+Left out: examples/pq-only-key-exchange.rs
+Left out: examples/prefer-pq-key-exchange.rs
+Left out: examples/remote-info.rs
+Left out: examples/screening-connection.rs
+Left out: examples/search.rs
+Left out: examples/stream_affinity_direct.rs
+Left out: examples/transfer.rs
+Left out: release.toml
+Left out: tests/integration.rs
+Left out: tests/patchbay.rs
+Left out: tests/patchbay/degrade.rs
+Left out: tests/patchbay/nat.rs
+Left out: tests/patchbay/network-switch-no-wan.rs
+Left out: tests/patchbay/relay.rs
+Left out: tests/patchbay/stream-affinity.rs
+Left out: tests/patchbay/switch-uplink.rs
+Left out: tests/patchbay/util.rs
+diff --git published/iroh/Cargo.toml vendor/iroh/Cargo.toml
+index 943abbe303008af9cec77059a14ddd8b3d60ae28..fa4e7c29a047921d98e85474f43aa2acce31561a 100644
+--- published/iroh/Cargo.toml
++++ vendor/iroh/Cargo.toml
+@@ -112,108 +112,6 @@ crate-type = [
+ ]
+ path = "src/lib.rs"
+ 
+-[[example]]
+-name = "0rtt"
+-path = "examples/0rtt.rs"
+-required-features = []
+-
+-[[example]]
+-name = "auth-hook"
+-path = "examples/auth-hook.rs"
+-
+-[[example]]
+-name = "connect"
+-path = "examples/connect.rs"
+-required-features = []
+-
+-[[example]]
+-name = "connect-unreliable"
+-path = "examples/connect-unreliable.rs"
+-required-features = []
+-
+-[[example]]
+-name = "custom-transport"
+-path = "examples/custom-transport.rs"
+-required-features = [
+-    "test-utils",
+-    "unstable-custom-transports",
+-]
+-
+-[[example]]
+-name = "echo"
+-path = "examples/echo.rs"
+-required-features = []
+-
+-[[example]]
+-name = "echo-no-router"
+-path = "examples/echo-no-router.rs"
+-required-features = []
+-
+-[[example]]
+-name = "home-relay-status"
+-path = "examples/home-relay-status.rs"
+-required-features = []
+-
+-[[example]]
+-name = "incoming-filter"
+-path = "examples/incoming-filter.rs"
+-required-features = []
+-
+-[[example]]
+-name = "listen"
+-path = "examples/listen.rs"
+-required-features = []
+-
+-[[example]]
+-name = "listen-unreliable"
+-path = "examples/listen-unreliable.rs"
+-required-features = []
+-
+-[[example]]
+-name = "monitor-connections"
+-path = "examples/monitor-connections.rs"
+-
+-[[example]]
+-name = "pq-only-key-exchange"
+-path = "examples/pq-only-key-exchange.rs"
+-required-features = ["tls-aws-lc-rs"]
+-
+-[[example]]
+-name = "prefer-pq-key-exchange"
+-path = "examples/prefer-pq-key-exchange.rs"
+-required-features = ["tls-aws-lc-rs"]
+-
+-[[example]]
+-name = "remote-info"
+-path = "examples/remote-info.rs"
+-
+-[[example]]
+-name = "screening-connection"
+-path = "examples/screening-connection.rs"
+-
+-[[example]]
+-name = "search"
+-path = "examples/search.rs"
+-required-features = []
+-
+-[[example]]
+-name = "stream_affinity_direct"
+-path = "examples/stream_affinity_direct.rs"
+-required-features = []
+-
+-[[example]]
+-name = "transfer"
+-path = "examples/transfer.rs"
+-required-features = []
+-
+-[[test]]
+-name = "integration"
+-path = "tests/integration.rs"
+-
+-[[test]]
+-name = "patchbay"
+-path = "tests/patchbay.rs"
+-
+ [dependencies.axum]
+ version = "0.8"
+ optional = true
+diff --git vendor/iroh/LICENSE-APACHE vendor/iroh/LICENSE-APACHE
+new file mode 100644
+index 0000000000000000000000000000000000000000..885ed2846ee03e243cbdd6769336769fbfb4be7e
+--- /dev/null
++++ vendor/iroh/LICENSE-APACHE
+@@ -0,0 +1,201 @@
++                              Apache License
++                        Version 2.0, January 2004
++                     http://www.apache.org/licenses/
++
++TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++1. Definitions.
++
++   "License" shall mean the terms and conditions for use, reproduction,
++   and distribution as defined by Sections 1 through 9 of this document.
++
++   "Licensor" shall mean the copyright owner or entity authorized by
++   the copyright owner that is granting the License.
++
++   "Legal Entity" shall mean the union of the acting entity and all
++   other entities that control, are controlled by, or are under common
++   control with that entity. For the purposes of this definition,
++   "control" means (i) the power, direct or indirect, to cause the
++   direction or management of such entity, whether by contract or
++   otherwise, or (ii) ownership of fifty percent (50%) or more of the
++   outstanding shares, or (iii) beneficial ownership of such entity.
++
++   "You" (or "Your") shall mean an individual or Legal Entity
++   exercising permissions granted by this License.
++
++   "Source" form shall mean the preferred form for making modifications,
++   including but not limited to software source code, documentation
++   source, and configuration files.
++
++   "Object" form shall mean any form resulting from mechanical
++   transformation or translation of a Source form, including but
++   not limited to compiled object code, generated documentation,
++   and conversions to other media types.
++
++   "Work" shall mean the work of authorship, whether in Source or
++   Object form, made available under the License, as indicated by a
++   copyright notice that is included in or attached to the work
++   (an example is provided in the Appendix below).
++
++   "Derivative Works" shall mean any work, whether in Source or Object
++   form, that is based on (or derived from) the Work and for which the
++   editorial revisions, annotations, elaborations, or other modifications
++   represent, as a whole, an original work of authorship. For the purposes
++   of this License, Derivative Works shall not include works that remain
++   separable from, or merely link (or bind by name) to the interfaces of,
++   the Work and Derivative Works thereof.
++
++   "Contribution" shall mean any work of authorship, including
++   the original version of the Work and any modifications or additions
++   to that Work or Derivative Works thereof, that is intentionally
++   submitted to Licensor for inclusion in the Work by the copyright owner
++   or by an individual or Legal Entity authorized to submit on behalf of
++   the copyright owner. For the purposes of this definition, "submitted"
++   means any form of electronic, verbal, or written communication sent
++   to the Licensor or its representatives, including but not limited to
++   communication on electronic mailing lists, source code control systems,
++   and issue tracking systems that are managed by, or on behalf of, the
++   Licensor for the purpose of discussing and improving the Work, but
++   excluding communication that is conspicuously marked or otherwise
++   designated in writing by the copyright owner as "Not a Contribution."
++
++   "Contributor" shall mean Licensor and any individual or Legal Entity
++   on behalf of whom a Contribution has been received by Licensor and
++   subsequently incorporated within the Work.
++
++2. Grant of Copyright License. Subject to the terms and conditions of
++   this License, each Contributor hereby grants to You a perpetual,
++   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++   copyright license to reproduce, prepare Derivative Works of,
++   publicly display, publicly perform, sublicense, and distribute the
++   Work and such Derivative Works in Source or Object form.
++
++3. Grant of Patent License. Subject to the terms and conditions of
++   this License, each Contributor hereby grants to You a perpetual,
++   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++   (except as stated in this section) patent license to make, have made,
++   use, offer to sell, sell, import, and otherwise transfer the Work,
++   where such license applies only to those patent claims licensable
++   by such Contributor that are necessarily infringed by their
++   Contribution(s) alone or by combination of their Contribution(s)
++   with the Work to which such Contribution(s) was submitted. If You
++   institute patent litigation against any entity (including a
++   cross-claim or counterclaim in a lawsuit) alleging that the Work
++   or a Contribution incorporated within the Work constitutes direct
++   or contributory patent infringement, then any patent licenses
++   granted to You under this License for that Work shall terminate
++   as of the date such litigation is filed.
++
++4. Redistribution. You may reproduce and distribute copies of the
++   Work or Derivative Works thereof in any medium, with or without
++   modifications, and in Source or Object form, provided that You
++   meet the following conditions:
++
++   (a) You must give any other recipients of the Work or
++       Derivative Works a copy of this License; and
++
++   (b) You must cause any modified files to carry prominent notices
++       stating that You changed the files; and
++
++   (c) You must retain, in the Source form of any Derivative Works
++       that You distribute, all copyright, patent, trademark, and
++       attribution notices from the Source form of the Work,
++       excluding those notices that do not pertain to any part of
++       the Derivative Works; and
++
++   (d) If the Work includes a "NOTICE" text file as part of its
++       distribution, then any Derivative Works that You distribute must
++       include a readable copy of the attribution notices contained
++       within such NOTICE file, excluding those notices that do not
++       pertain to any part of the Derivative Works, in at least one
++       of the following places: within a NOTICE text file distributed
++       as part of the Derivative Works; within the Source form or
++       documentation, if provided along with the Derivative Works; or,
++       within a display generated by the Derivative Works, if and
++       wherever such third-party notices normally appear. The contents
++       of the NOTICE file are for informational purposes only and
++       do not modify the License. You may add Your own attribution
++       notices within Derivative Works that You distribute, alongside
++       or as an addendum to the NOTICE text from the Work, provided
++       that such additional attribution notices cannot be construed
++       as modifying the License.
++
++   You may add Your own copyright statement to Your modifications and
++   may provide additional or different license terms and conditions
++   for use, reproduction, or distribution of Your modifications, or
++   for any such Derivative Works as a whole, provided Your use,
++   reproduction, and distribution of the Work otherwise complies with
++   the conditions stated in this License.
++
++5. Submission of Contributions. Unless You explicitly state otherwise,
++   any Contribution intentionally submitted for inclusion in the Work
++   by You to the Licensor shall be under the terms and conditions of
++   this License, without any additional terms or conditions.
++   Notwithstanding the above, nothing herein shall supersede or modify
++   the terms of any separate license agreement you may have executed
++   with Licensor regarding such Contributions.
++
++6. Trademarks. This License does not grant permission to use the trade
++   names, trademarks, service marks, or product names of the Licensor,
++   except as required for reasonable and customary use in describing the
++   origin of the Work and reproducing the content of the NOTICE file.
++
++7. Disclaimer of Warranty. Unless required by applicable law or
++   agreed to in writing, Licensor provides the Work (and each
++   Contributor provides its Contributions) on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++   implied, including, without limitation, any warranties or conditions
++   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++   PARTICULAR PURPOSE. You are solely responsible for determining the
++   appropriateness of using or redistributing the Work and assume any
++   risks associated with Your exercise of permissions under this License.
++
++8. Limitation of Liability. In no event and under no legal theory,
++   whether in tort (including negligence), contract, or otherwise,
++   unless required by applicable law (such as deliberate and grossly
++   negligent acts) or agreed to in writing, shall any Contributor be
++   liable to You for damages, including any direct, indirect, special,
++   incidental, or consequential damages of any character arising as a
++   result of this License or out of the use or inability to use the
++   Work (including but not limited to damages for loss of goodwill,
++   work stoppage, computer failure or malfunction, or any and all
++   other commercial damages or losses), even if such Contributor
++   has been advised of the possibility of such damages.
++
++9. Accepting Warranty or Additional Liability. While redistributing
++   the Work or Derivative Works thereof, You may choose to offer,
++   and charge a fee for, acceptance of support, warranty, indemnity,
++   or other liability obligations and/or rights consistent with this
++   License. However, in accepting such obligations, You may act only
++   on Your own behalf and on Your sole responsibility, not on behalf
++   of any other Contributor, and only if You agree to indemnify,
++   defend, and hold each Contributor harmless for any liability
++   incurred by, or claims asserted against, such Contributor by reason
++   of your accepting any such warranty or additional liability.
++
++END OF TERMS AND CONDITIONS
++
++APPENDIX: How to apply the Apache License to your work.
++
++   To apply the Apache License to your work, attach the following
++   boilerplate notice, with the fields enclosed by brackets "[]"
++   replaced with your own identifying information. (Don't include
++   the brackets!)  The text should be enclosed in the appropriate
++   comment syntax for the file format. We also recommend that a
++   file or class name and description of purpose be included on the
++   same "printed page" as the copyright notice for easier
++   identification within third-party archives.
++
++Copyright [2025] [N0, INC]
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++	http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
+diff --git vendor/iroh/LICENSE-MIT vendor/iroh/LICENSE-MIT
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7edc9fff2baf277d2f796df3a9fc85dbf90d69b
+--- /dev/null
++++ vendor/iroh/LICENSE-MIT
+@@ -0,0 +1,25 @@
++Copyright 2025 N0, INC.
++
++Permission is hereby granted, free of charge, to any
++person obtaining a copy of this software and associated
++documentation files (the "Software"), to deal in the
++Software without restriction, including without
++limitation the rights to use, copy, modify, merge,
++publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software
++is furnished to do so, subject to the following
++conditions:
++
++The above copyright notice and this permission notice
++shall be included in all copies or substantial portions
++of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
++ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
++TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
++PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
++SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
++OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
++IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++DEALINGS IN THE SOFTWARE.
+diff --git vendor/iroh/NOTICE vendor/iroh/NOTICE
+new file mode 100644
+index 0000000000000000000000000000000000000000..80b91e912617eec5ff885d9d1eef1dd80aab5025
+--- /dev/null
++++ vendor/iroh/NOTICE
+@@ -0,0 +1,5 @@
++This contains a changed copy of iroh 1.7.0, https://github.com/n0-computer/iroh, under the licenses below: MIT or
++Apache-2.0, and BSD-3-Clause for the parts that iroh took from Tailscale.
++
++Changed for galtland on 2026-12-30: src/socket/transports/relay/actor.rs waits a shorter time before it tries to reach a
++relay again. The changed sources are in https://github.com/galtland/galtland, in the folder vendor/iroh.
+diff --git published/iroh/src/socket/remote_map/remote_state.rs vendor/iroh/src/socket/remote_map/remote_state.rs
+index 3e476588621a7ba1c35c9f218966eb9c1a2f3425..38dc68d90bd43f2f71b035e78a9af0bbc92575c1 100644
+--- published/iroh/src/socket/remote_map/remote_state.rs
++++ vendor/iroh/src/socket/remote_map/remote_state.rs
+@@ -489,6 +489,20 @@ impl RemoteStateActor {
+             trace!("last connection closed - clearing selected_path");
+             self.state.selected_path = None;
+         }
++        // Changed for galtland: an attempt to find a direct path ends with the connection that made it. Whoever is left,
++        // or comes next, does not wait for the end of the pause after it. The selected path can be one that only the
++        // closed connection had.
++        self.state
++            .last_holepunch
++            .take_if(|last| last.conn_id == conn_id);
++        let selected = self.state.selected_path.as_ref();
++        let direct = selected.filter(|path| !path.is_relay());
++        let has_direct = |state: &ConnectionState| {
++            state.open_handle().is_some() && state.paths.values().any(|path| Some(path) == direct)
++        };
++        if !self.connections.values().any(has_direct) {
++            self.trigger_holepunching();
++        }
+     }
+ 
+     /// Updates the local [`DirectAddr`]s to all connections.
+@@ -511,6 +525,8 @@ impl RemoteStateActor {
+     ///   client.
+     ///   - Both endpoints may initiate holepunching if both have a client connection.
+     ///   - Any opened paths are opened on all other connections without holepunching.
++    ///   - Changed for galtland: the one that made the last attempt goes first, so that no
++    ///     other begins while that one may still go on. Closed ones are left out.
+     /// - If there are no changes in local or remote candidate addresses since the
+     ///   last attempt **and** there was a recent attempt, a trigger_holepunching call
+     ///   will be scheduled instead.
+@@ -520,12 +536,13 @@ impl RemoteStateActor {
+             return;
+         }
+ 
++        let last = self.state.last_holepunch.as_ref().map(|last| last.conn_id);
+         let Some(conn) = self
+             .connections
+             .iter()
+-            .filter_map(|(id, state)| state.handle.upgrade().map(|conn| (*id, conn)))
++            .filter_map(|(id, state)| state.open_handle().map(|conn| (*id, conn)))
+             .filter(|(_, conn)| conn.side().is_client())
+-            .min_by_key(|(id, _)| *id)
++            .min_by_key(|(id, _)| (Some(*id) != last, *id))
+             .map(|(_, conn)| conn)
+         else {
+             trace!("not holepunching: no client connection");
+@@ -959,6 +976,7 @@ impl State {
+                 );
+                 self.last_holepunch = Some(HolepunchAttempt {
+                     when: Instant::now(),
++                    conn_id: ConnId(conn.stable_id()),
+                     local_candidates,
+                     remote_candidates,
+                 });
+@@ -967,13 +985,13 @@ impl State {
+                 debug!("failed to initiate NAT traversal: {err:#}");
+                 use noq_proto::n0_nat_traversal::Error;
+                 match err {
+-                    Error::Closed
+-                    | Error::TooManyAddresses
++                    Error::TooManyAddresses
+                     | Error::WrongConnectionSide
+                     | Error::ExtensionNotNegotiated => {
+                         // Fatal, no need to retry for now
+                     }
+-                    Error::Multipath(_) | Error::NotEnoughAddresses => {
++                    // Changed for galtland: if this one was just closed, there can be another.
++                    Error::Closed | Error::Multipath(_) | Error::NotEnoughAddresses => {
+                         // Retry in a bit
+                         let now = Instant::now();
+                         let next_hp = now + Duration::from_millis(100);
+@@ -1228,6 +1246,8 @@ pub(crate) enum RemoteStateMessage {
+ #[derive(Debug)]
+ struct HolepunchAttempt {
+     when: Instant,
++    /// Changed for galtland: the connection that made it.
++    conn_id: ConnId,
+     /// The set of local addresses which could take part in holepunching.
+     ///
+     /// This does not mean every address here participated in the holepunching.  E.g. we
+@@ -1282,6 +1302,12 @@ struct ConnectionState {
+ }
+ 
+ impl ConnectionState {
++    /// Changed for galtland: the connection, unless it is closed, which can be known here before the event comes.
++    fn open_handle(&self) -> Option<noq::Connection> {
++        let conn = self.handle.upgrade()?;
++        conn.close_reason().is_none().then_some(conn)
++    }
++
+     /// Tracks an open path for the connection.
+     fn add_open_path(
+         &mut self,
+diff --git published/iroh/src/socket/transports/relay/actor.rs vendor/iroh/src/socket/transports/relay/actor.rs
+index 7658238f18ade147cbd37e9a981c7e1fbaf861d6..b81047e14f578747ae308f92eed33e12aad2a450 100644
+--- published/iroh/src/socket/transports/relay/actor.rs
++++ vendor/iroh/src/socket/transports/relay/actor.rs
+@@ -433,7 +433,8 @@ impl ActiveRelayActor {
+     fn build_backoff() -> impl Backoff {
+         ExponentialBuilder::new()
+             .with_min_delay(Duration::from_millis(10))
+-            .with_max_delay(Duration::from_secs(16))
++            // Changed for galtland: 16 before. A node that was offline cannot be found until this has passed.
++            .with_max_delay(Duration::from_secs(3))
+             .with_jitter()
+             .without_max_times()
+             .build()

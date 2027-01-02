@@ -3,15 +3,16 @@
 #
 # ci-local.sh [NAME...]
 #
-# The whole gate: formatting, clippy, tests and the checks for the browser, each in its own target directory so that they
-# run at the same time. With names, only those: fmt, clippy, test, wasm, page. Exits nonzero if any of them fails.
+# The whole gate: formatting, clippy, tests, the checks for the browser and the comparison of the changed libraries, each in
+# its own target directory so that they run at the same time. With names, only those: fmt, clippy, test, wasm, page, vendor.
+# Exits nonzero if any of them fails.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 [ -n "${IN_NIX_SHELL:-}" ] || exec nix develop -c "$0" "$@"
 
-[ $# -gt 0 ] || set -- fmt clippy test wasm page
+[ $# -gt 0 ] || set -- fmt clippy test wasm page vendor
 for name; do
-    case $name in fmt | clippy | test | wasm | page) ;; *) echo "there is no check named '$name'" >&2; exit 2 ;; esac
+    case $name in fmt | clippy | test | wasm | page | vendor) ;; *) echo "there is no check named '$name'" >&2; exit 2 ;; esac
 done
 wanted=" $* "
 
@@ -33,6 +34,7 @@ run test cargo test --locked --workspace &
 run wasm cargo check --locked -p galtcore --target wasm32-unknown-unknown &
 # Its shell has a C compiler for the browser.
 run page nix develop .#web -c cargo clippy --locked -p galtweb --target wasm32-unknown-unknown -- -D warnings &
+run vendor scripts/vendor.sh &
 wait
 
 failed=0

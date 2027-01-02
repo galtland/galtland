@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at};
 use tracing::debug;
 
-use crate::cache::{GroupFrames, LiveCache};
+use crate::cache::{GroupFrames, InVain, LiveCache};
 use crate::line::{Line, Owed};
 use crate::net::{
     CLOSE_DONE, CLOSE_VIOLATION, Quiet, SETUP_TIMEOUT, SessionError, becomes_direct, direct_addr,
@@ -159,6 +159,8 @@ async fn talk(
     let (mut answers, mut requests) = tokio::select! {
         streams = streams => streams.context("no request in time")?.context("no request")?,
         _ = commands.recv() => return Err(barred(conn)),
+        // A stranger could leave a lot of it unread.
+        error = unexpected_uni(conn) => return Err(error),
     };
     let mut requests = pin!(read_requests(conn, &mut requests, id, events));
     let mut path = shared.path.clone();
@@ -328,10 +330,17 @@ async fn send_groups(
     // Groups that left the cache do not come back, so only held ones have to be remembered.
     let mut opened = BTreeSet::new();
     let mut sending = JoinSet::new();
+    let mut in_vain = InVain::new(updates.newest(), Instant::now());
     loop {
         let end = *end_before.borrow_and_update();
-        let (mut groups, finished) = updates.groups(start);
-        let is_last = finished || groups.last().is_some_and(|(group, _)| *group >= end);
+        let (mut groups, newest, finished) = updates.groups(start);
+        let is_last = finished || newest.is_some_and(|newest| newest >= end);
+        in_vain.see(newest, Instant::now());
+        if newest.is_some_and(|newest| newest >= start) {
+            in_vain.end(Instant::now());
+        } else if in_vain.is_over() {
+            return Err(anyhow::anyhow!("it wants nothing of what comes").into());
+        }
         groups.retain(|(group, _)| *group < end);
         opened.retain(|group| groups.iter().any(|(held, _)| held == group));
         for (group, frames) in groups {

@@ -3,6 +3,13 @@
 `musl` has only the license of the C library that Rust puts into `galt` and `galt-server`, and in `NOTICES` what single
 files of its sources say about their authors, for x86-64 and 64-bit ARM.
 
+`dcsctp.patch` and `iroh.patch` say how the two differ from the published versions. `scripts/vendor.sh` downloads those,
+checks their sums, and fails if the patches say anything else than what it finds. It compares text by the line and other
+files by their hash, also the files that only we have, and which are links or can be run. It is part of the gate. After a
+change on purpose, `scripts/vendor.sh --write` writes both anew. So a changed file in `dcsctp` or `iroh` also shows in
+these files, or in the script. Whether such a change is good only a review can say. What else decides what is built, such
+as `musl`, `Cargo.toml` and `Cargo.lock`, is not compared.
+
 ## dcsctp
 
 The sources of [dcsctp](https://github.com/webrtc/dcsctp) 0.1.18 as published on crates.io, without its examples and
