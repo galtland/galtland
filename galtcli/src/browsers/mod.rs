@@ -43,7 +43,7 @@ use self::discovery::Located;
 use self::introduction::{Asked, Event, MAX_INTRODUCTIONS};
 pub use self::router::Router;
 use self::rtc::{BATCH, End, Identity, Rtc};
-use crate::cache::LiveCache;
+use crate::cache::{InVain, LiveCache};
 use crate::line::{Copy, Line, Upload};
 use crate::net::{is_own, now_us};
 use crate::relays::Relays;
@@ -310,6 +310,8 @@ struct Browser {
 struct Serving {
     /// The group and the frame that it wants first.
     start: (u64, u32),
+    /// Nothing can be sent to it if no group is for it, or if it takes nothing in.
+    in_vain: InVain,
     taken: BTreeMap<u64, u32>,
     chunks: Option<Chunks>,
     sent: u64,
@@ -384,6 +386,7 @@ impl Browser {
                 let start = resume.unwrap_or_else(newest);
                 *serving = Some(Serving {
                     start,
+                    in_vain: InVain::new(cache.newest(), now),
                     taken: BTreeMap::new(),
                     chunks: None,
                     sent: 0,
@@ -420,6 +423,7 @@ impl Browser {
         let Some(serving) = &mut self.serving else {
             return Ok(());
         };
+        let before = serving.sent;
         while self.rtc.queued() < QUEUE
             && serving.sent - serving.confirmed <= WINDOW - MAX_CHUNK as u64
         {
@@ -441,6 +445,10 @@ impl Browser {
                     None => chunk,
                 },
             )?;
+        }
+        serving.in_vain.see(cache.newest(), now);
+        if serving.sent > before {
+            serving.in_vain.end(now);
         }
         Ok(())
     }
@@ -607,6 +615,10 @@ impl Browsers {
                 break;
             }
         }
+        // Only now, since what it just said may have made room.
+        let is_in_vain =
+            (browser.serving.as_ref()).is_some_and(|serving| serving.in_vain.is_over());
+        anyhow::ensure!(!is_in_vain, "nothing can be sent to it");
         browser.report(now);
         let (rtc, sources) = (&browser.rtc, &mut self.sources);
         for old in (browser.sources).extract_if(.., |old| !rtc.sources().contains(old)) {

@@ -3,8 +3,10 @@
 //! A gateway against browsers that behave and that do not. A simulated browser has only the relay for iroh, like a real
 //! one, and speaks WebRTC over loopback or not at all.
 
+use std::cell::Cell;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use galtcli::line::Upload;
 use galtcli::net::{NetConfig, bind, home_relay, is_located, now_us, read_control};
 use galtcli::node;
 use galtcli::relays::Relays;
-use galtcore::browser::{self, Ask, CONFIRM_EVERY, Received, Receiver, Reply, Up, WINDOW};
+use galtcore::browser::{self, Ask, CONFIRM_EVERY, Down, Received, Receiver, Reply, Up, WINDOW};
 use galtcore::frame::{Flags, Frame, Position};
 use galtcore::id::{BroadcastId, ChannelKey, PeerId, Track};
 use iroh::RelayUrl;
@@ -161,6 +163,20 @@ impl Gateway {
         timeout(Duration::from_secs(5), browser.message()).await??;
         Ok(browser)
     }
+}
+
+/// Goes on watching, and returns when something of the stream came last.
+fn watches(mut browser: Browser) -> Rc<Cell<Instant>> {
+    let heard = Rc::new(Cell::new(Instant::now()));
+    let hears = heard.clone();
+    tokio::task::spawn_local(async move {
+        while let Ok(message) = browser.message().await {
+            if matches!(Down::decode(&message), Some(Down::Frame { .. })) {
+                hears.set(Instant::now());
+            }
+        }
+    });
+    heard
 }
 
 async fn local(test: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
@@ -385,6 +401,94 @@ async fn a_browser_cannot_keep_its_slot_by_confirming_hardly_anything() -> anyho
     .await
 }
 
+/// It would cost nothing to keep a slot that way. This one asks before there is a stream.
+#[tokio::test]
+async fn a_browser_cannot_keep_its_slot_by_waiting_for_what_never_comes() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        let mut browser = gateway.browser().await?;
+        browser.say(Up::Start(Some((1_000_000, 0))))?;
+        browser.count(Duration::from_secs(1)).await?;
+        assert!(!gateway.has_slot().await?);
+        gateway.go_on();
+        for _ in 0..10 {
+            let _ = browser.say(Up::Confirm(0));
+            let _ = browser.count(Duration::from_secs(1)).await;
+        }
+        assert!(gateway.has_slot().await?, "it still has the slot");
+        Ok(())
+    })
+    .await
+}
+
+/// It answers every check of the path, and takes in nothing that comes by it.
+#[tokio::test]
+async fn a_browser_cannot_keep_its_slot_by_taking_nothing_in() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_nonblocking(true)?;
+        let (own, socket) = (socket.try_clone()?, UdpSocket::from_std(socket)?);
+        let connects =
+            Browser::connect_by(&gateway.relays, gateway.name, track(), true, socket, None);
+        let mut browser = timeout(Duration::from_secs(5), connects).await??;
+        gateway.cache.push(frame(0, 0, Flags::END_OF_GROUP, 10_000));
+        timeout(Duration::from_secs(5), browser.message()).await??;
+        let is_check = |packet: &[u8]| packet.first().is_some_and(|first| *first < 4);
+        let mut buffer = [0; 2048];
+        for step in 1..=1200 {
+            if step % 10 == 0 {
+                let frame = frame(step / 10, 0, Flags::END_OF_GROUP, 10_000);
+                gateway.cache.push(frame);
+            }
+            if step == 500 {
+                assert!(!gateway.has_slot().await?);
+            }
+            let now = Instant::now().into_std();
+            while let Ok((len, source)) = own.recv_from(&mut buffer) {
+                if is_check(&buffer[..len]) {
+                    browser.rtc.receive(&buffer[..len], source, now)?;
+                }
+            }
+            for (to, packet) in &browser.rtc.poll(now)?.packets {
+                if is_check(packet) {
+                    own.send_to(packet, to)?;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gateway.has_slot().await?, "it still has the slot");
+        Ok(())
+    })
+    .await
+}
+
+/// After a change of gateway, the new one can be a little behind. Then the publisher's line can be dead for a while.
+#[tokio::test]
+async fn a_browser_that_is_ahead_gets_what_it_asked_for() -> anyhow::Result<()> {
+    local(async {
+        let gateway = gateway(1).await?;
+        let push = |group| {
+            let frame = frame(group, 0, Flags::END_OF_GROUP, 1000);
+            gateway.cache.push(frame);
+        };
+        push(0);
+        let mut browser = gateway.browser().await?;
+        browser.say(Up::Start(Some((3, 0))))?;
+        for (group, pause) in [(1, 500), (2, 9_000), (3, 500)] {
+            // Only names of other gateways.
+            let bytes = browser.count(Duration::from_millis(pause)).await?;
+            assert!(bytes < 1000, "{bytes} before group {group}");
+            push(group);
+        }
+        let message = timeout(Duration::from_secs(5), browser.message()).await??;
+        let down = Down::decode(&message);
+        assert!(matches!(down, Some(Down::Frame { group: 3, .. })));
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn an_offer_that_is_refused_leaves_the_old_connection() -> anyhow::Result<()> {
     local(async {
@@ -419,22 +523,24 @@ async fn an_address_has_every_slot_only_until_another_one_comes() -> anyhow::Res
         let (many, other) = ([127, 0, 0, 1], [127, 0, 0, 2]);
         let gateway = gateway(3).await?;
         gateway.go_on();
-        let mut first = gateway.watcher(many).await?;
-        let _second = gateway.watcher(many).await?;
-        let mut third = gateway.watcher(many).await?;
+        let first = watches(gateway.watcher(many).await?);
+        let second = watches(gateway.watcher(many).await?);
+        let third = watches(gateway.watcher(many).await?);
         assert!(!gateway.upload.has_turned_browser_away());
         assert!(gateway.watcher(many).await.is_err());
         assert!(gateway.upload.has_turned_browser_away());
         assert_eq!(gateway.upload.most_browsers(), Some(3));
-        let _fourth = gateway.watcher(other).await?;
+        let fourth = watches(gateway.watcher(other).await?);
         // Now it is one against two, and nobody gains by a change.
         assert!(gateway.watcher(other).await.is_err());
         assert!(gateway.watcher(many).await.is_err());
         // The last to come had to leave.
-        first.count(Duration::from_secs(1)).await?;
-        assert!(first.count(Duration::from_secs(1)).await? > 0);
-        third.count(Duration::from_secs(1)).await?;
-        assert_eq!(third.count(Duration::from_secs(1)).await?, 0);
+        let begun = Instant::now();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for heard in [first, second, fourth] {
+            assert!(heard.get() > begun);
+        }
+        assert!(third.get() < begun);
         Ok(())
     })
     .await

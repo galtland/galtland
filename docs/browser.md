@@ -33,8 +33,9 @@ Open `http://localhost:PORT/#...`. Browsers send what follows the `#` to nobody.
 On any host but `localhost` the page needs HTTPS.
 
 - `--browsers=N` serves N browsers at most, and never more than 32. A browser takes one of the node's slots.
-- `--browsers` alone gives browsers all slots that nodes leave. If browsers have them all, up to two nodes that come
-  later still get one, and a browser goes elsewhere for each, so that the tree can still grow.
+- `--browsers` alone gives browsers all slots that nodes leave. If browsers have them all, nodes that come later still
+  get half of them, rounded down and at most two, and a browser goes elsewhere for each, so that the tree can still
+  grow. If there is only one slot, they get none.
 - `--browsers=0` serves none and only tells browsers of gateways. That is the right choice for a publisher with little
   upload.
 - Without browsers a node does not offer the protocol for browsers at all, and asks its router for nothing.
@@ -252,9 +253,14 @@ gateway never bars anybody for what a browser did. It can:
 
 - spoil one attempt of somebody else to connect, if it can forge sender addresses and guess the port of that browser at
   the right moment. The page tries again from another port;
-- take slots that nobody else wants, for as long as it really receives the stream. One attacker can be many browsers,
-  but each newcomer from another address takes a slot from it until it has only one. To hold all slots against them it
-  needs as many addresses as there are slots. Slots for nodes are not affected;
+- take slots that nobody else wants, for as long as it takes in at least a little of the stream every few seconds. Up to
+  0.1.14 it could also ask for a part that never comes, or take in nothing more and only answer the checks of the path,
+  and keep the slot at next to no cost. Now it loses the slot when new groups have come for 8 seconds and nothing could
+  be sent to it. Of a longer pause between two groups only 2 seconds count, so nobody goes for an outage. An honest
+  browser can also lose its slot if its line takes nothing in for so long. It then connects again. One attacker can be
+  many browsers, but each newcomer from another address takes a slot from it until it has only one. To hold all slots
+  against them it needs as many addresses as there are slots. Nodes still get [what `--browsers` keeps for
+  them](#try-it);
 - make somebody leave who shares an address with others that watch at the same gateway: each address that it has gets a
   slot from the address with the most. Whoever leaves goes on with another gateway;
 - hide a gateway. One without a free slot is not named to other browsers, even if it would make room for them. Those

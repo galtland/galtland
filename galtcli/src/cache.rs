@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::mem;
+use std::time::Duration;
 
 use galtcore::frame::Frame;
 use galtcore::receive::{FORWARD_AGE_US, GROUP_WINDOW};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::net::now_us;
 
@@ -34,6 +37,46 @@ struct Group {
     begun_us: u64,
     newest_us: u64,
     arrived_us: u64,
+}
+
+/// How long groups have come of which somebody with a slot got nothing. Without a limit it would cost nothing to keep the
+/// slot. An honest viewer can be a little ahead of this node after a change, or its line can stand still.
+pub struct InVain {
+    newest: Option<u64>,
+    since: Instant,
+    waited: Duration,
+}
+
+impl InVain {
+    const LIMIT: Duration = Duration::from_secs(8);
+    /// A longer pause between two groups counts as this much, since nobody can be sent anything in an outage.
+    const MAX_PAUSE: Duration = Duration::from_secs(2);
+
+    /// `newest` is the newest group that is here, as in [`Self::see`].
+    pub fn new(newest: Option<u64>, now: Instant) -> Self {
+        Self {
+            newest,
+            since: now,
+            waited: Duration::ZERO,
+        }
+    }
+
+    pub fn see(&mut self, newest: Option<u64>, now: Instant) {
+        if mem::replace(&mut self.newest, newest) != newest {
+            self.waited += (now - self.since).min(Self::MAX_PAUSE);
+            self.since = now;
+        }
+    }
+
+    /// It got something.
+    pub fn end(&mut self, now: Instant) {
+        self.since = now;
+        self.waited = Duration::ZERO;
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.waited >= Self::LIMIT
+    }
 }
 
 impl LiveCache {
@@ -101,6 +144,10 @@ impl LiveCache {
         last_us > 0 && now_us() > last_us.saturating_add(STALLED_US)
     }
 
+    pub fn newest(&self) -> Option<u64> {
+        self.state.borrow().newest()
+    }
+
     /// The next frame for somebody who gets one after the other: the oldest group from `start` on that has one more than
     /// `taken` counts. As on other connections, the rest of a group is given up with the first frame that is too old.
     /// `start` is a group and the first frame of it that is wanted, which may still be on its way here.
@@ -163,6 +210,10 @@ impl LiveCache {
 }
 
 impl State {
+    fn newest(&self) -> Option<u64> {
+        self.groups.last_key_value().map(|(group, _)| *group)
+    }
+
     /// How long the last complete group was.
     fn group_us(&self) -> u64 {
         const USUAL_US: u64 = 1_000_000;
@@ -186,8 +237,7 @@ pub struct Updates(watch::Receiver<State>);
 
 impl Updates {
     pub fn newest(&self) -> Option<u64> {
-        let state = self.0.borrow();
-        state.groups.last_key_value().map(|(group, _)| *group)
+        self.0.borrow().newest()
     }
 
     /// Where a child that has nothing yet should start: at the newest group if that has only just begun, or else at
@@ -222,14 +272,14 @@ impl Updates {
         }
     }
 
-    /// The groups held from `start` on, and whether the broadcast has ended.
-    pub fn groups(&mut self, start: u64) -> (Vec<(u64, GroupFrames)>, bool) {
+    /// The groups held from `start` on, the newest of all, and whether the broadcast has ended.
+    pub fn groups(&mut self, start: u64) -> (Vec<(u64, GroupFrames)>, Option<u64>, bool) {
         let state = self.0.borrow_and_update();
         let groups = state.groups.range(start..);
         let groups = groups
             .map(|(number, group)| (*number, group.frames.subscribe()))
             .collect();
-        (groups, state.finished)
+        (groups, state.newest(), state.finished)
     }
 
     pub async fn changed(&mut self) {
@@ -248,8 +298,6 @@ impl Updates {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use bytes::Bytes;
     use galtcore::frame::{Flags, Position};
     use galtcore::id::{BroadcastId, ChannelKey, Track};
@@ -270,6 +318,36 @@ mod tests {
             flags,
         };
         Frame::sign(&key, &track, position, Bytes::new())
+    }
+
+    #[test]
+    fn an_outage_is_not_waiting_in_vain() {
+        /// Groups come after these times, in milliseconds. Returns how many until the slot is lost.
+        fn lasts(pauses: impl IntoIterator<Item = u64>) -> Option<usize> {
+            let mut now = Instant::now();
+            let mut in_vain = InVain::new(None, now);
+            pauses.into_iter().enumerate().position(|(group, pause)| {
+                now += Duration::from_millis(pause);
+                in_vain.see(Some(group as u64), now);
+                // Nothing new, however late.
+                in_vain.see(Some(group as u64), now + Duration::from_secs(60));
+                in_vain.is_over()
+            })
+        }
+
+        assert_eq!(lasts([1_000; 20]), Some(7));
+        assert_eq!(lasts([250; 40]), Some(31));
+        assert_eq!(lasts([600_000, 1_000, 9_000, 1_000, 1_000]), None);
+        let now = Instant::now();
+        let mut in_vain = InVain::new(None, now);
+        for group in 1..100 {
+            let at = now + Duration::from_secs(group);
+            in_vain.see(Some(group), at);
+            assert!(!in_vain.is_over());
+            if group % 7 == 0 {
+                in_vain.end(at);
+            }
+        }
     }
 
     #[test]

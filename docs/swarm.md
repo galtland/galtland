@@ -159,7 +159,9 @@ Every node applies these rules on its own. Nobody sees the whole tree.
   parent, it asks the standbys first.
 - **Leeches.** A newcomer that can serve others takes the slot of a child that cannot. An open viewer spares confined
   children. The publisher spares nobody, since anyone can claim to be confined.
-  The old child gets its last groups from the node while it moves below the newcomer, which holds a slot for it.
+  The old child gets its last groups from the node while it moves below the newcomer, which holds a slot for it. If the
+  newcomer fails before it has the stream, the old child gets no more than those all the same, and may have to look for
+  another parent.
 - **Standbys.** A node keeps two other nodes connected that have a free slot. They do not depend on each other, on its
   parent (unless that is the publisher) or on the node itself. A node that shares nothing asks four others at a time for
   them, and then pauses, for 2 seconds at first and up to 32. In a full tree the search would never end otherwise, since
@@ -242,6 +244,9 @@ A stream or connection that ends early for any other reason is no violation eith
   them until the slots are won back, which takes up to about 2 seconds. Some viewers further down then fall more than 5
   seconds behind and lose frames. This is an open defect: see [Attackers next to the
   publisher](#attackers-next-to-the-publisher).
+- **Slots for nothing.** A child can keep a slot and refuse the media on it. Up to 0.1.14 it was enough to ask for a part
+  that never comes. Now a child loses its slot when new groups have come for 8 seconds and none was for it. Of a longer
+  pause between two groups only 2 seconds count, so nobody goes for an outage.
 - **Delay.** A peer can hold live media back by seconds. A node moves only once a standby is a second ahead.
 - **False accusations.** Two liars can push a node down by a level, once. In the tests of the decision logic one or two
   liars cost nobody a frame. Five that work together do cost frames, for 5 to 25 seconds in all, until nobody believes

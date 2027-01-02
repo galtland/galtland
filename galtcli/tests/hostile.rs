@@ -26,7 +26,7 @@ use iroh::endpoint::{
     SendStream, presets,
 };
 use iroh::{Endpoint, EndpointAddr, RelayMode};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -549,8 +549,80 @@ async fn publishers_reject_bad_children() -> anyhow::Result<()> {
         conn.closed().await;
         Ok(conn)
     });
-    tokio::try_join!(malformed, oversized, pushing_media)?;
+    let media_before_all = assert_publisher_rejects(async |conn| {
+        conn.open_uni().await?.write_all(b"media").await?;
+        let closed = conn.closed().await.to_string();
+        let why = Violation::UnexpectedStream.to_string();
+        anyhow::ensure!(closed.contains(&why), "{closed}");
+        Ok(conn)
+    });
+    tokio::try_join!(malformed, oversized, pushing_media, media_before_all)?;
     Ok(())
+}
+
+/// A child that asks for this group first. Returns what must stay open.
+async fn resume_at(
+    publisher: &Endpoint,
+    group: u64,
+) -> anyhow::Result<(Endpoint, Connection, Control)> {
+    let child = endpoint().await?;
+    let conn = dial(&child, publisher).await?;
+    let (mut request, mut reply) = conn.open_bi().await?;
+    let body = Request::decode(&subscribe()).context("malformed")?;
+    let resume = Some((group, 0));
+    write_control(&mut request, &Request { resume, ..body }.encode()).await?;
+    let answer = Notice::decode(&read_control(&mut reply).await?);
+    let kind = answer.map(|answer| answer.kind);
+    anyhow::ensure!(kind == Some(NoticeKind::Accepted), "{kind:?}");
+    Ok((child, conn, (request, reply)))
+}
+
+/// It would cost nothing to keep a slot that way. This one asks before there is a stream.
+#[tokio::test]
+async fn a_child_cannot_keep_its_slot_by_waiting_for_what_never_comes() -> anyhow::Result<()> {
+    with_child(async |cache, publisher| {
+        let (_child, conn, _control) = resume_at(&publisher, 1_000_000).await?;
+        let goes_on = async {
+            for group in 0.. {
+                cache.push(frame(group, 0, Flags::END_OF_GROUP));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let begun = Instant::now();
+        let closed = tokio::select! {
+            closed = timeout(Duration::from_secs(12), conn.closed()) => closed?,
+            () = goes_on => anyhow::bail!("the stream ended"),
+        };
+        assert!(
+            matches!(&closed, ConnectionError::ApplicationClosed(why) if why.error_code == CLOSE_DONE),
+            "{closed}"
+        );
+        assert!(begun.elapsed() > Duration::from_secs(7));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The publisher has only one slot.
+        resume_at(&publisher, 0).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// After a change of parent, the new one can be a little behind. Then the line to both can be dead for a while.
+#[tokio::test]
+async fn a_child_that_is_ahead_gets_what_it_asked_for() -> anyhow::Result<()> {
+    with_child(async |cache, publisher| {
+        cache.push(frame(0, 0, Flags::END_OF_GROUP));
+        let (_child, conn, _control) = resume_at(&publisher, 3).await?;
+        for (group, pause) in [(1, 500), (2, 9_000), (3, 500)] {
+            let early = timeout(Duration::from_millis(pause), conn.accept_uni()).await;
+            assert!(early.is_err(), "something came before group {group}");
+            cache.push(frame(group, 0, Flags::END_OF_GROUP));
+        }
+        let mut header = [0; 13];
+        conn.accept_uni().await?.read_exact(&mut header).await?;
+        assert_eq!(header, encode_group_header(0, 3, 0));
+        Ok(())
+    })
+    .await
 }
 
 /// One child subscribes and then never reads. The other still gets every group at once, and the parent gives up on
