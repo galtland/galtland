@@ -132,9 +132,8 @@ async fn talk(
             request = requests.recv() => {
                 let Some(request) = request else {
                     if !is_direct(conn) {
-                        // The next connection to this peer can use a path that is found now. If this one closed first,
-                        // iroh would not look for a path again for 5 seconds. The other side leaves when the streams
-                        // end, so they stay open as well.
+                        // The next connection to this peer can use a path that is found now, and need not look for one
+                        // itself. The other side leaves when the streams end, so they stay open as well.
                         let _ = timeout(LINGER, becomes_direct(conn)).await;
                     }
                     return Ok(());

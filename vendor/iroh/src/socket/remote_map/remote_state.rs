@@ -489,6 +489,20 @@ impl RemoteStateActor {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
         }
+        // Changed for galtland: an attempt to find a direct path ends with the connection that made it. Whoever is left,
+        // or comes next, does not wait for the end of the pause after it. The selected path can be one that only the
+        // closed connection had.
+        self.state
+            .last_holepunch
+            .take_if(|last| last.conn_id == conn_id);
+        let selected = self.state.selected_path.as_ref();
+        let direct = selected.filter(|path| !path.is_relay());
+        let has_direct = |state: &ConnectionState| {
+            state.open_handle().is_some() && state.paths.values().any(|path| Some(path) == direct)
+        };
+        if !self.connections.values().any(has_direct) {
+            self.trigger_holepunching();
+        }
     }
 
     /// Updates the local [`DirectAddr`]s to all connections.
@@ -511,6 +525,8 @@ impl RemoteStateActor {
     ///   client.
     ///   - Both endpoints may initiate holepunching if both have a client connection.
     ///   - Any opened paths are opened on all other connections without holepunching.
+    ///   - Changed for galtland: the one that made the last attempt goes first, so that no
+    ///     other begins while that one may still go on. Closed ones are left out.
     /// - If there are no changes in local or remote candidate addresses since the
     ///   last attempt **and** there was a recent attempt, a trigger_holepunching call
     ///   will be scheduled instead.
@@ -520,12 +536,13 @@ impl RemoteStateActor {
             return;
         }
 
+        let last = self.state.last_holepunch.as_ref().map(|last| last.conn_id);
         let Some(conn) = self
             .connections
             .iter()
-            .filter_map(|(id, state)| state.handle.upgrade().map(|conn| (*id, conn)))
+            .filter_map(|(id, state)| state.open_handle().map(|conn| (*id, conn)))
             .filter(|(_, conn)| conn.side().is_client())
-            .min_by_key(|(id, _)| *id)
+            .min_by_key(|(id, _)| (Some(*id) != last, *id))
             .map(|(_, conn)| conn)
         else {
             trace!("not holepunching: no client connection");
@@ -959,6 +976,7 @@ impl State {
                 );
                 self.last_holepunch = Some(HolepunchAttempt {
                     when: Instant::now(),
+                    conn_id: ConnId(conn.stable_id()),
                     local_candidates,
                     remote_candidates,
                 });
@@ -967,13 +985,13 @@ impl State {
                 debug!("failed to initiate NAT traversal: {err:#}");
                 use noq_proto::n0_nat_traversal::Error;
                 match err {
-                    Error::Closed
-                    | Error::TooManyAddresses
+                    Error::TooManyAddresses
                     | Error::WrongConnectionSide
                     | Error::ExtensionNotNegotiated => {
                         // Fatal, no need to retry for now
                     }
-                    Error::Multipath(_) | Error::NotEnoughAddresses => {
+                    // Changed for galtland: if this one was just closed, there can be another.
+                    Error::Closed | Error::Multipath(_) | Error::NotEnoughAddresses => {
                         // Retry in a bit
                         let now = Instant::now();
                         let next_hp = now + Duration::from_millis(100);
@@ -1228,6 +1246,8 @@ pub(crate) enum RemoteStateMessage {
 #[derive(Debug)]
 struct HolepunchAttempt {
     when: Instant,
+    /// Changed for galtland: the connection that made it.
+    conn_id: ConnId,
     /// The set of local addresses which could take part in holepunching.
     ///
     /// This does not mean every address here participated in the holepunching.  E.g. we
@@ -1282,6 +1302,12 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
+    /// Changed for galtland: the connection, unless it is closed, which can be known here before the event comes.
+    fn open_handle(&self) -> Option<noq::Connection> {
+        let conn = self.handle.upgrade()?;
+        conn.close_reason().is_none().then_some(conn)
+    }
+
     /// Tracks an open path for the connection.
     fn add_open_path(
         &mut self,

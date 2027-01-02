@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::Context;
 use galtcli::cache::LiveCache;
 use galtcli::net::{
-    CLOSE_DONE, CLOSE_VIOLATION, NetConfig, bind, home_relay, is_located, now_us, read_control,
-    write_control,
+    CLOSE_DONE, CLOSE_VIOLATION, NetConfig, becomes_direct, bind, home_relay, is_located, now_us,
+    read_control, write_control,
 };
 use galtcli::node::{self, Config, Observed};
 use galtcli::relays::Relays;
@@ -19,10 +19,11 @@ use galtcore::frame::{Flags, Frame, Position};
 use galtcore::id::{BroadcastId, ChannelKey, PeerId, RelayId, Track};
 use galtcore::link::Candidate;
 use galtcore::wire::{ALPN, Ask, Notice, NoticeKind, Reach, Request, Want, encode_group_header};
-use iroh::endpoint::{ConnectionError, presets};
+use iroh::endpoint::{Connection, ConnectionError, IncomingAddr, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl};
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
-use tokio::time::timeout;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
 
 fn key() -> ChannelKey {
     ChannelKey::from_bytes(&[1; 32])
@@ -179,7 +180,7 @@ async fn a_viewer_takes_no_media_through_a_relay() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Otherwise the next attempts to find a direct path to the same node would fail.
+/// The next connection to the same node can then use that path.
 #[tokio::test]
 async fn a_refused_viewer_stays_until_there_is_a_path() -> anyhow::Result<()> {
     let (_server, url) = relay().await?;
@@ -205,6 +206,100 @@ async fn a_refused_viewer_stays_until_there_is_a_path() -> anyhow::Result<()> {
     tokio::select! {
         ended = node::run(&viewer, config(&url, Some(&parent)), Arc::default(), |_| {}) => ended,
         refused = refuses => refused,
+    }
+}
+
+/// Takes connections only through the relay, and says when each is gone. The viewer also tries the way that it found
+/// before, and at a real line the relay can be faster.
+async fn accept_relayed(parent: &Endpoint, gone: mpsc::UnboundedSender<()>) -> anyhow::Result<()> {
+    while let Some(incoming) = parent.accept().await {
+        if matches!(incoming.remote_addr(), IncomingAddr::Ip(_)) {
+            incoming.ignore();
+            continue;
+        }
+        let gone = gone.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = incoming.await {
+                conn.closed().await;
+                let _ = gone.send(());
+            }
+        });
+    }
+    anyhow::bail!("the parent takes no more connections")
+}
+
+/// Ends the connection, and waits until both sides know.
+async fn end(conn: &Connection, gone: &mut mpsc::UnboundedReceiver<()>) -> anyhow::Result<()> {
+    conn.close(CLOSE_DONE, b"");
+    let both = async { tokio::join!(conn.closed(), gone.recv()) };
+    let (_, heard) = timeout(Duration::from_secs(5), both).await?;
+    heard.context("the parent is gone")?;
+    // iroh hears of it a little later.
+    sleep(Duration::from_millis(200)).await;
+    Ok(())
+}
+
+/// A node whose line was dead for a moment gives up on the first connection, and needs the next one at once.
+#[tokio::test]
+async fn the_next_connection_finds_a_direct_path_as_soon() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let (parent, viewer) = (node(&url).await?, node(&url).await?);
+    let (sender, mut gone) = mpsc::unbounded_channel();
+    let connects = async {
+        let addr = EndpointAddr::new(parent.id()).with_relay_url(url.clone());
+        for attempt in 0..3 {
+            let conn = viewer.connect(addr.clone(), ALPN).await?;
+            let direct = timeout(Duration::from_secs(2), becomes_direct(&conn)).await;
+            direct.with_context(|| format!("attempt {attempt} has no direct path"))?;
+            end(&conn, &mut gone).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = accept_relayed(&parent, sender) => ended,
+        done = connects => done,
+    }
+}
+
+/// The next ones can be there before the first one is given up, and then they must not depend on what that one began. The
+/// other side has no address here, so each attempt is in vain, and only their number says who made one.
+#[tokio::test]
+async fn a_connection_that_is_left_looks_for_a_direct_path_at_once() -> anyhow::Result<()> {
+    let (_server, url) = relay().await?;
+    let (parent, viewer) = (relay_only(&url).await?, node(&url).await?);
+    let (sender, mut gone) = mpsc::unbounded_channel();
+    let attempts = || viewer.metrics().socket.holepunch_attempts.get();
+    let connects = async {
+        let addr = EndpointAddr::new(parent.id()).with_relay_url(url.clone());
+        let connect = || viewer.connect(addr.clone(), ALPN);
+        for round in 0..5 {
+            let first = connect().await?;
+            sleep(Duration::from_millis(300)).await;
+            let before = attempts();
+            let (second, third) = (connect().await?, connect().await?);
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(attempts(), before, "round {round}: one is enough");
+            first.close(CLOSE_DONE, b"");
+            second.close(CLOSE_DONE, b"");
+            // Well before the pause after the first attempt is over.
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(attempts(), before + 1, "round {round}: after the first one");
+            // Only if the one that is left made it, and not a closed one in vain, is it enough for the next as well.
+            let fourth = connect().await?;
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(attempts(), before + 1, "round {round}: for the next");
+            for _ in 0..2 {
+                let heard = timeout(Duration::from_secs(5), gone.recv()).await?;
+                heard.context("the parent is gone")?;
+            }
+            end(&third, &mut gone).await?;
+            end(&fourth, &mut gone).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = accept_relayed(&parent, sender) => ended,
+        done = connects => done,
     }
 }
 
