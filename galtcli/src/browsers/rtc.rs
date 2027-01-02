@@ -33,6 +33,9 @@ const MIN_WINDOW: u64 = 100;
 /// How soon everything on the way may count as lost, in round trips. A phone's line often holds packets back that long, and
 /// repeating them all makes it worse.
 const PATIENCE: u32 = 3;
+/// The longest pause between repeats while nothing is confirmed, unless the first one is longer. Without a limit they get
+/// twice as long each time, and a line that is back has to wait for the next.
+const MAX_PAUSE: Duration = Duration::from_secs(1);
 /// A round trip counts as no longer than this. Whoever answers late to look far away gets no more than that.
 const FARTHEST: Duration = Duration::from_millis(500);
 /// How many ways to a browser are remembered.
@@ -377,6 +380,7 @@ fn channel(end: End, window: u64, round_trip: Duration) -> Box<dyn DcSctpSocket>
         max_burst: 32,
         rto_initial: (PATIENCE * round_trip).max(Duration::from_millis(500)),
         rto_min: (PATIENCE * round_trip).max(Duration::from_millis(400)),
+        max_timer_backoff_duration: Some(MAX_PAUSE),
         max_retransmissions: None,
         max_init_retransmits: None,
         ..Options::default()
@@ -572,6 +576,64 @@ mod tests {
             assert!(behind < Duration::from_secs(3), "{way}: {behind:?}");
             assert!(last < Duration::from_millis(way + 50), "{way}: {last:?}");
         }
+        Ok(())
+    }
+
+    /// The line of a home was dead for some seconds, and the stream stayed away for several more.
+    #[test]
+    fn the_stream_is_back_soon_after_the_line() -> anyhow::Result<()> {
+        for way in [25, 50, 100, 165, 250] {
+            for outage in 1..=8 {
+                let outage = Duration::from_secs(outage);
+                let way = Duration::from_millis(way);
+                let mut route = Route::new(way)?;
+                route.open(|_| false)?;
+                let dead = Duration::from_secs(3)..Duration::from_secs(3) + outage;
+                let is_lost = |elapsed: Duration| dead.contains(&elapsed);
+                let time = dead.end + Duration::from_secs(30);
+                let (behind, last) = stream(&mut route, time, is_lost)?;
+                let pause = MAX_PAUSE.max(PATIENCE * 2 * way);
+                // What it measured at the start can ask for a little more than three round trips.
+                let soon = outage + pause + 2 * way + Duration::from_millis(500);
+                assert!(behind < soon, "{way:?}, {outage:?}: {behind:?}");
+                assert!(last < way + Duration::from_millis(50), "{way:?}: {last:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends the browser something small every now and then. Returns how many packets were repeated since the start.
+    fn send_little(route: &mut Route, time: Duration, every: Duration) -> anyhow::Result<u64> {
+        let (until, mut next) = (route.now + time, route.now);
+        while route.now < until {
+            if route.now >= next {
+                // With its headers two packets. The browser confirms the second at once, and would wait after a third.
+                route.ends[0].send(Bytes::from(vec![0; PACKET]))?;
+                next += every;
+            }
+            route.poll(&mut |_| false)?;
+            route.wait(until.min(next))?;
+        }
+        let metrics = route.ends[0].sctp.get_metrics().context("it is open")?;
+        Ok(metrics.rtx_packets_count as u64)
+    }
+
+    /// The route became longer since the start, as on phones, and what is confirmed late was not lost.
+    #[test]
+    fn nothing_is_repeated_too_soon_on_a_route_that_got_longer() -> anyhow::Result<()> {
+        const OFTEN: Duration = Duration::from_millis(50);
+
+        let mut route = Route::new(Duration::from_millis(50))?;
+        route.open(|_| false)?;
+        for way in (50..=700).step_by(25) {
+            route.way = Duration::from_millis(way);
+            send_little(&mut route, Duration::from_secs(3), OFTEN)?;
+        }
+        // By now it knows that a round trip takes 1.4 seconds, which is more than the limit.
+        let before = send_little(&mut route, Duration::from_secs(10), OFTEN)?;
+        let after = send_little(&mut route, Duration::from_secs(20), Duration::from_secs(4))?;
+        // Five messages. Without any limit, too, the first that is confirmed later than all before is repeated.
+        assert!(after <= before + 1, "{}", after - before);
         Ok(())
     }
 

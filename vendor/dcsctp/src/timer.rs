@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::api::SocketTime;
-use std::cmp::min;
+use std::cmp::{max, min};
 use std::time::Duration;
 
 /// An unreasonable long time, for SCTP purposes. Mainly used as upper bound.
@@ -75,7 +75,8 @@ impl Timer {
                 self.base_duration.saturating_mul(1 << backoff_count)
             }
         };
-        min(duration, self.max_backoff_duration)
+        // Changed for galtland: never sooner than without any backoff. The round trip can be longer than the limit by now.
+        min(duration, max(self.max_backoff_duration, self.base_duration))
     }
 
     fn compute_expiry(&self, from_time: SocketTime) -> Option<SocketTime> {
