@@ -95,8 +95,10 @@ messages on. Then both send, and the connection moves to the direct path. The ir
   when a connection on that path has just begun or ended. Up to 0.1.7 neither did so, and in the scenario `ways` nothing
   reached the viewers for up to 8 seconds.
 - **Refused through a relay.** A node that was refused before there was a direct path keeps the connection for up to 1.5
-  seconds, until there is one. iroh looks for a path to the same node only every 5 seconds, so without this the next
-  requests to that node had no chance.
+  seconds, until there is one, which the next connection to that node can use. As published, iroh leaves 5 seconds between
+  two attempts to find a path to the same node if no address is new, also if the connection that made the last one is
+  gone. In [our copy](../vendor/README.md#iroh) that pause ends when this connection is closed. If there is no direct
+  path then, another connection that this node has opened to the other one, or the next, makes an attempt at once.
 - **Slots for confined nodes.** Each node remembers the last six open nodes that asked it for something, and names those
   to confined ones. An open viewer gives a confined node the slot of a child that can go elsewhere. The publisher makes
   no such exception.
@@ -851,6 +853,9 @@ line is back. On 2026-12-30 it ran five times with iroh as published, and three 
 The times for frames are counted from the moment the line was back, and those of the newcomer from its own start 3 seconds
 later. The scenario allows 10 seconds for each, and then 3 seconds without a frame. It drops all packets on a simulated
 line. The router and the source of the stream keep running, unlike in some real outages.
+
+Since 0.1.14 there is also an outage of 4 seconds. In three runs each on 2027-01-02 frames came again 0.38 to 0.92 seconds
+after the line with 0.1.13, and 0.37 to 1.02 seconds with a build on the way to 0.1.14.
 
 ## What was not tested
 

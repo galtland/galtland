@@ -143,7 +143,9 @@ else on that line waits behind them.
 A phone's line often holds packets back for a while and then lets them through at once, or loses all of them for a
 moment. The gateway takes everything on the way for lost, and repeats it, only when nothing new was confirmed for at
 least three of the round trips measured at the start, and for 400 ms at least. A longer pause still has that effect.
-After that it sends a single packet until one is confirmed. The library for this, dcsctp, did not get going again after
+After that it sends a single packet until one is confirmed. The pauses between them grow up to one second, or up to the
+time that the round trips measured since ask for, whichever is longer. Up to 0.1.13 they grew on, and a browser
+whose line was back had to wait for the end of it. The library for this, dcsctp, did not get going again after
 two such pauses in a row, so `galt` carries [a changed copy](../vendor/README.md). These are simulations of 30 to 60
 seconds of a stream of 4 Mbit/s between two ends of the gateway's own code, without a browser or a player. They show how
 late the bytes arrive, compared to when they were made:
@@ -483,7 +485,7 @@ same computer, four of four were.
 `web-outage`: the publisher's line is dead for one and for three minutes while Chromium and Firefox watch. From when the
 line is back until the picture moves again, nobody touching anything, on 2026-12-30 and 31:
 
-| Offline for | Before 0.1.9, one run | 0.1.9, five runs | Now, five runs |
+| Offline for | Before 0.1.9, one run | 0.1.9, five runs | 0.1.10, five runs |
 |---|---|---|---|
 | 1 minute | 4.0 and 4.3 s | 3.5 to 10.3 s | 3.7 to 5.1 s |
 | 3 minutes | 26.0 and 26.0 s | 2.1 to 11.3 s | 3.7 to 6.3 s |
@@ -491,6 +493,11 @@ line is back until the picture moves again, nobody touching anything, on 2026-12
 The publisher can be reached 1.5 to 4 seconds after its line is back. If an attempt of the page ends just before, the
 page pauses first. Before 0.1.9 it did so for up to 30 seconds, in 0.1.9 for 5, and now for 2. The line drops all packets
 here. The router and the source of the stream keep running, unlike in some real outages.
+
+Since 0.1.14 there is also an outage of 4 seconds. On 2027-01-02, in three runs each with both browsers, the picture was
+back 4.0 to 4.3 seconds after the line with 0.1.13, and 0.7 to 1.0 seconds with a build on the way to 0.1.14, which has
+the shorter pauses between [repeats](#a-connection-that-is-too-slow). How much there is to gain depends on when the pause
+under way would have ended.
 
 ### A line of 3 Mbit/s
 
