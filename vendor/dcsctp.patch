@@ -1,0 +1,108 @@
+Left out: .cargo_vcs_info.json
+Left out: .clang-format
+Left out: .github/dependabot.yml
+Left out: .github/workflows/ci.yml
+Left out: .github/workflows/codeql.yml
+Left out: .github/workflows/scorecard.yml
+Left out: .gitignore
+Left out: AGENTS.md
+Left out: CHANGELOG.md
+Left out: CODE_OF_CONDUCT.md
+Left out: CONTRIBUTING.md
+Left out: Cargo.lock
+Left out: Cargo.toml.orig
+Left out: SECURITY.md
+Left out: clippy.toml
+Left out: examples/pingpong/Makefile
+Left out: examples/pingpong/main.cc
+Left out: rust-toolchain.toml
+Left out: rustfmt.toml
+diff --git published/dcsctp/src/api/mod.rs vendor/dcsctp/src/api/mod.rs
+index 6fdaafcf64fb04d09de6989e0f86db40860f4ba7..6ed7de5a28b361179146c37be7c31b080e9f77b6 100644
+--- published/dcsctp/src/api/mod.rs
++++ vendor/dcsctp/src/api/mod.rs
+@@ -380,7 +380,7 @@ pub struct Options {
+ 
+     /// The minimum congestion window size, in number of MTUs, upon detection of packet loss by
+     /// SACK. Note that if the retransmission timer expires, the congestion window will be as small
+-    /// as one MTU. See <https://datatracker.ietf.org/doc/html/rfc9260#section-7.2.3>.
++    /// as one MTU, until more data is acknowledged (changed for galtland). See <https://datatracker.ietf.org/doc/html/rfc9260#section-7.2.3>.
+     pub cwnd_mtus_min: usize,
+ 
+     /// When the congestion window is at or above this number of MTUs, the congestion control
+diff --git published/dcsctp/src/lib.rs vendor/dcsctp/src/lib.rs
+index e3f497a607efeb02a2e9f0d824bba3d86ee1e2a1..6c5da5446d9b9663f7e6d116408eae7a6003fd5d 100644
+--- published/dcsctp/src/lib.rs
++++ vendor/dcsctp/src/lib.rs
+@@ -63,6 +63,11 @@ pub(crate) mod logging {
+     use std::string::String;
+ 
+     pub fn log_packet(name: &str, ts: SocketTime, sent: bool, data: &[u8]) {
++        // Changed for galtland: to write a packet as text takes longer than all else that is done with it.
++        #[cfg(not(test))]
++        if !log::log_enabled!(log::Level::Info) {
++            return;
++        }
+         let s = data.iter().fold(String::new(), |mut output, c| {
+             let _ = write!(output, " {c:02x}");
+             output
+diff --git published/dcsctp/src/socket/socket_tests.rs vendor/dcsctp/src/socket/socket_tests.rs
+index fd478eaa2a63d3eca1cf438da77b289076c06df2..c29feabab339b2a30a1a5b1e4e4cf560282b5112 100644
+--- published/dcsctp/src/socket/socket_tests.rs
++++ vendor/dcsctp/src/socket/socket_tests.rs
+@@ -4451,6 +4451,8 @@ mod tests {
+         // This test verifies the option `immediate_sack_under_cwnd_mtus`.
+         let options = Options {
+             cwnd_mtus_initial: 4,
++            // Changed for galtland: the window stays below the limit after the timeout.
++            cwnd_mtus_min: 1,
+             immediate_sack_under_cwnd_mtus: 2,
+             ..default_options()
+         };
+diff --git published/dcsctp/src/timer.rs vendor/dcsctp/src/timer.rs
+index ec8e682dcbfa727e8199d629410d8201cbd584c4..c9e3ecaa14bf633d58f0c522499b3b3926665f44 100644
+--- published/dcsctp/src/timer.rs
++++ vendor/dcsctp/src/timer.rs
+@@ -13,7 +13,7 @@
+ // limitations under the License.
+ 
+ use crate::api::SocketTime;
+-use std::cmp::min;
++use std::cmp::{max, min};
+ use std::time::Duration;
+ 
+ /// An unreasonable long time, for SCTP purposes. Mainly used as upper bound.
+@@ -75,7 +75,8 @@ impl Timer {
+                 self.base_duration.saturating_mul(1 << backoff_count)
+             }
+         };
+-        min(duration, self.max_backoff_duration)
++        // Changed for galtland: never sooner than without any backoff. The round trip can be longer than the limit by now.
++        min(duration, max(self.max_backoff_duration, self.base_duration))
+     }
+ 
+     fn compute_expiry(&self, from_time: SocketTime) -> Option<SocketTime> {
+diff --git published/dcsctp/src/tx/retransmission_queue.rs vendor/dcsctp/src/tx/retransmission_queue.rs
+index 829619235664c586ca05ae1da8fcdca08976be14..e79dd0b5d9aff65e88c8585d80a80e88ec49d4cf 100644
+--- published/dcsctp/src/tx/retransmission_queue.rs
++++ vendor/dcsctp/src/tx/retransmission_queue.rs
+@@ -386,6 +386,10 @@ impl RetransmissionQueue {
+             // Note: It may be started again in a bit further down.
+             self.t3_rtx.stop();
+ 
++            // Changed for galtland: data arrives, so the minimum of the options holds again after a timeout. Without
++            // this, a second timeout in a row leaves a window that grows by one packet per round trip from four on.
++            self.cwnd = max(self.cwnd, self.cwnd_mtus_min * self.mtu);
++
+             self.handle_increased_cumulative_tsn_ack(
+                 old_unacked_packet_bytes,
+                 ack_info.packet_bytes_acked,
+@@ -2475,6 +2479,8 @@ mod tests {
+         let mut rtx = create_queue(/* supports_partial_reliability */ true, false, events);
+         const CWND: usize = 1200;
+ 
++        // Changed for galtland: otherwise the window rises to the minimum at once.
++        rtx.cwnd_mtus_min = 1;
+         rtx.set_cwnd(CWND);
+ 
+         sq.add(
